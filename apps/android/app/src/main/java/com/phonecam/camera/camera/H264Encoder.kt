@@ -70,11 +70,12 @@ class H264Encoder(
     val codecName: String?
         get() = runCatching { codec?.name }.getOrNull() ?: configuredCodecName
 
-    private data class EncodeCandidate(
+    internal data class EncodeCandidate(
         val width: Int,
         val height: Int,
         val fps: Int,
         val bitrate: Int,
+        val codecName: String? = null,
     )
 
     fun start(): Surface? {
@@ -82,39 +83,22 @@ class H264Encoder(
 
         Log.i(TAG, "requesting encoder: ${width}x${height} @ ${fps}fps, bitrate=$bitrate")
 
-        val candidates = buildList {
-            add(EncodeCandidate(width, height, fps, bitrate))
-            if (width > 1280 || height > 720) {
-                add(EncodeCandidate(1280, 720, fps.coerceAtMost(30), bitrate.coerceAtMost(4_000_000)))
-            }
-            if (width > 854 || height > 480) {
-                add(EncodeCandidate(854, 480, fps.coerceAtMost(30), bitrate.coerceAtMost(2_000_000)))
-            }
-            if (width > 640 || height > 480) {
-                add(EncodeCandidate(640, 480, fps.coerceAtMost(30), bitrate.coerceAtMost(1_500_000)))
-            }
-        }.distinctBy { it.width to it.height }
-
-        for ((index, cand) in candidates.withIndex()) {
-            val isFallback = index > 0
-            // First try default/hardware encoder, then software fallback
-            val codecAttempts = listOf<String?>(null, "c2.android.avc.encoder", "OMX.google.h264.encoder")
-
-            for (codecName in codecAttempts) {
-                val surface = tryConfigureAndStart(cand, codecName, isFallback)
-                if (surface != null) {
-                    configuredWidth = cand.width
-                    configuredHeight = cand.height
-                    configuredFps = cand.fps
-                    configuredBitrate = cand.bitrate
-                    isSubstituted = isFallback
-                    Log.i(
-                        TAG,
-                        "encoder successfully active: ${configuredWidth}x${configuredHeight}@${configuredFps} " +
-                            "(${configuredCodecName}, substituted=$isSubstituted)"
-                    )
-                    return surface
-                }
+        val plan = buildEncodePlan(width, height, fps, bitrate)
+        for (cand in plan) {
+            val isFallback = cand.width != width || cand.height != height || cand.fps != fps
+            val surface = tryConfigureAndStart(cand, cand.codecName, isFallback)
+            if (surface != null) {
+                configuredWidth = cand.width
+                configuredHeight = cand.height
+                configuredFps = cand.fps
+                configuredBitrate = cand.bitrate
+                isSubstituted = isFallback
+                Log.i(
+                    TAG,
+                    "encoder successfully active: ${configuredWidth}x${configuredHeight}@${configuredFps} " +
+                        "(${configuredCodecName}, substituted=$isSubstituted)"
+                )
+                return surface
             }
         }
 
@@ -142,12 +126,22 @@ class H264Encoder(
             val isCbr = caps?.encoderCapabilities?.isBitrateModeSupported(
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
             ) ?: true
+            val baselineLevels = caps?.profileLevels
+                ?.filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline }
+                ?.map { it.level }
+            val avcLevel = selectAvcLevelFor(
+                width = cand.width,
+                height = cand.height,
+                fps = cand.fps,
+                supportedBaselineLevels = baselineLevels,
+            )
 
             val format = configureMediaFormat(
                 cand = cand,
                 isCbr = isCbr,
                 specificCodecName = specificCodecName,
                 includeOperatingRate = true,
+                avcLevel = avcLevel,
             )
 
             var configured = false
@@ -155,7 +149,7 @@ class H264Encoder(
                 created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 configured = true
             } catch (e: Throwable) {
-                Log.w(TAG, "configure failed on ${created.name} (${cand.width}x${cand.height}, operatingRate): ${e.message}")
+                Log.w(TAG, "configure failed on ${created.name} (${cand.width}x${cand.height}@${cand.fps}, operatingRate): ${e.message}")
                 runCatching { created.release() }
                 created = null
             }
@@ -173,6 +167,7 @@ class H264Encoder(
                     isCbr = isCbr,
                     specificCodecName = specificCodecName,
                     includeOperatingRate = false,
+                    avcLevel = avcLevel,
                 )
                 try {
                     created.configure(noOpRateFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -185,7 +180,7 @@ class H264Encoder(
             }
 
             if (!configured) {
-                // Try a clean fallback instance with simplest profile
+                // Clean basic fallback: omit KEY_PROFILE/KEY_LEVEL so OEM DSP picks a valid profile/level.
                 created = if (specificCodecName != null) {
                     runCatching { MediaCodec.createByCodecName(specificCodecName) }.getOrNull() ?: return null
                 } else {
@@ -387,6 +382,7 @@ class H264Encoder(
         specificCodecName: String? = null,
         iFrameInterval: Int = I_FRAME_INTERVAL_SECONDS,
         includeOperatingRate: Boolean = true,
+        avcLevel: Int? = null,
     ): MediaFormat = configureMediaFormat(
         width = cand.width,
         height = cand.height,
@@ -396,6 +392,7 @@ class H264Encoder(
         specificCodecName = specificCodecName,
         iFrameInterval = iFrameInterval,
         includeOperatingRate = includeOperatingRate,
+        avcLevel = avcLevel,
     )
 
     companion object {
@@ -406,6 +403,101 @@ class H264Encoder(
         private const val DRAIN_JOIN_TIMEOUT_MS = 500L
 
         internal fun operatingRateFor(fps: Int): Int = (fps * 2).coerceAtLeast(60)
+
+        /**
+         * Builds the ordered encoder fallback plan:
+         * 1. Hardware (`codecName = null`):
+         *    `target@fps` -> `1280x720@fps` (preserving 60 fps!) -> `target@30` -> `1280x720@30` -> `854x480@30` -> `640x480@30`.
+         * 2. Software (`c2.android.avc.encoder`, then `OMX.google.h264.encoder`) only after all HW attempts fail.
+         */
+        internal fun buildEncodePlan(
+            width: Int,
+            height: Int,
+            fps: Int,
+            bitrate: Int,
+        ): List<EncodeCandidate> {
+            val shapes = buildList {
+                add(EncodeCandidate(width, height, fps, bitrate))
+                if (width > 1280 || height > 720) {
+                    val hdBitrate = if (fps >= 60) bitrate.coerceAtMost(8_000_000) else bitrate.coerceAtMost(4_000_000)
+                    add(EncodeCandidate(1280, 720, fps, hdBitrate))
+                }
+                if (fps > 30) {
+                    add(EncodeCandidate(width, height, 30, bitrate.coerceAtMost(VideoConfigResolver.recommendedBitrate(width, height, 30))))
+                    if (width > 1280 || height > 720) {
+                        add(EncodeCandidate(1280, 720, 30, bitrate.coerceAtMost(4_000_000)))
+                    }
+                }
+                if (width > 854 || height > 480) {
+                    add(EncodeCandidate(854, 480, fps.coerceAtMost(30), bitrate.coerceAtMost(2_000_000)))
+                }
+                if (width > 640 || height > 480) {
+                    add(EncodeCandidate(640, 480, fps.coerceAtMost(30), bitrate.coerceAtMost(1_500_000)))
+                }
+            }.distinctBy { Triple(it.width, it.height, it.fps) }
+
+            val codecs = listOf<String?>(null, "c2.android.avc.encoder", "OMX.google.h264.encoder")
+            return buildList {
+                for (codecName in codecs) {
+                    for (shape in shapes) {
+                        add(shape.copy(codecName = codecName))
+                    }
+                }
+            }
+        }
+
+        private data class AvcLevelSpec(
+            val level: Int,
+            val maxMbPerFrame: Int,
+            val maxMbPerSec: Long,
+        )
+
+        private val AVC_LEVEL_TABLE = listOf(
+            AvcLevelSpec(MediaCodecInfo.CodecProfileLevel.AVCLevel3, 1_620, 40_500L),
+            AvcLevelSpec(MediaCodecInfo.CodecProfileLevel.AVCLevel31, 3_600, 108_000L),
+            AvcLevelSpec(MediaCodecInfo.CodecProfileLevel.AVCLevel32, 5_120, 216_000L),
+            AvcLevelSpec(MediaCodecInfo.CodecProfileLevel.AVCLevel4, 8_192, 245_760L),
+            AvcLevelSpec(MediaCodecInfo.CodecProfileLevel.AVCLevel41, 8_192, 245_760L),
+            AvcLevelSpec(MediaCodecInfo.CodecProfileLevel.AVCLevel42, 8_704, 522_240L),
+            AvcLevelSpec(MediaCodecInfo.CodecProfileLevel.AVCLevel5, 22_080, 589_824L),
+            AvcLevelSpec(MediaCodecInfo.CodecProfileLevel.AVCLevel51, 36_864, 983_040L),
+            AvcLevelSpec(MediaCodecInfo.CodecProfileLevel.AVCLevel52, 36_864, 2_073_600L),
+        )
+
+        /**
+         * Returns the minimum AVC level required for `(width, height, fps)`, validated
+         * against [supportedBaselineLevels] when provided by `MediaCodecInfo.CodecCapabilities`.
+         * Returns `null` if the codec does not advertise Baseline at a sufficient level.
+         */
+        internal fun selectAvcLevelFor(
+            width: Int,
+            height: Int,
+            fps: Int,
+            supportedBaselineLevels: List<Int>? = null,
+        ): Int? {
+            val mbW = (width + 15) / 16
+            val mbH = (height + 15) / 16
+            val mbFrame = mbW * mbH
+            val mbPerSec = mbFrame.toLong() * fps.coerceAtLeast(1)
+            val requiredSpec = AVC_LEVEL_TABLE.firstOrNull {
+                it.maxMbPerFrame >= mbFrame && it.maxMbPerSec >= mbPerSec
+            } ?: AVC_LEVEL_TABLE.last()
+
+            if (supportedBaselineLevels == null) {
+                return requiredSpec.level
+            }
+            if (supportedBaselineLevels.isEmpty()) {
+                return null
+            }
+            val requiredIndex = AVC_LEVEL_TABLE.indexOfFirst { it.level == requiredSpec.level }
+            for (idx in requiredIndex until AVC_LEVEL_TABLE.size) {
+                val candidate = AVC_LEVEL_TABLE[idx].level
+                if (supportedBaselineLevels.contains(candidate)) {
+                    return candidate
+                }
+            }
+            return null
+        }
 
         internal fun createBasicMediaFormat(
             width: Int,
@@ -422,10 +514,7 @@ class H264Encoder(
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_CAPTURE_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                setInteger(
-                    MediaFormat.KEY_PROFILE,
-                    MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
-                )
+                // Omit KEY_PROFILE and KEY_LEVEL on basic fallback so OEM DSPs pick a valid level.
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 }
@@ -444,6 +533,7 @@ class H264Encoder(
             specificCodecName: String? = null,
             iFrameInterval: Int = I_FRAME_INTERVAL_SECONDS,
             includeOperatingRate: Boolean = true,
+            avcLevel: Int? = selectAvcLevelFor(width, height, fps),
         ): MediaFormat {
             val format = MediaFormat.createVideoFormat(MIME, width, height).apply {
                 setInteger(
@@ -463,11 +553,15 @@ class H264Encoder(
                 }
                 setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
 
-                // Set AVC Baseline profile to strictly forbid B-frames and eliminate frame reordering latency across all OEMs
-                setInteger(
-                    MediaFormat.KEY_PROFILE,
-                    MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
-                )
+                // Always pair KEY_PROFILE with an explicit KEY_LEVEL matching (width, height, fps)
+                // so OEM DSPs never reject 1080p60/4K with an implicitly low default level.
+                if (avcLevel != null) {
+                    setInteger(
+                        MediaFormat.KEY_PROFILE,
+                        MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
+                    )
+                    setInteger(MediaFormat.KEY_LEVEL, avcLevel)
+                }
 
                 // Keep hardware encoder DSP clocked up for real-time low latency (API 23+).
                 if (includeOperatingRate && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {

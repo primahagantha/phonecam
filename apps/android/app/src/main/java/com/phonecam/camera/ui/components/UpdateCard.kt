@@ -32,6 +32,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.phonecam.camera.R
 import com.phonecam.camera.ui.theme.PhoneCamShapes
@@ -175,13 +181,10 @@ fun UpdateCard(
                             .heightIn(max = 220.dp)
                             .verticalScroll(changelogScroll),
                     ) {
-                        Text(
-                            text = release.body.ifBlank {
-                                stringResource(R.string.updates_changelog_empty)
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        val rawBody = release.body.ifBlank {
+                            stringResource(R.string.updates_changelog_empty)
+                        }
+                        ChangelogMarkdown(body = rawBody)
                     }
 
                     Button(
@@ -243,6 +246,122 @@ fun UpdateCard(
             )
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.action_check_updates))
+        }
+    }
+}
+
+internal sealed interface ChangelogBlock {
+    data class Heading(val text: String) : ChangelogBlock
+    data class Bullet(val text: String) : ChangelogBlock
+    data class Paragraph(val text: String) : ChangelogBlock
+}
+
+/**
+ * Lightweight parser for GitHub Releases Markdown notes: strips raw `#` heading
+ * prefixes and `-`/`*` bullet markers into structured blocks.
+ */
+internal fun parseChangelogBlocks(body: String): List<ChangelogBlock> {
+    val result = mutableListOf<ChangelogBlock>()
+    for (rawLine in body.replace("\r\n", "\n").lineSequence()) {
+        val line = rawLine.trim()
+        if (line.isEmpty()) continue
+        when {
+            line.startsWith("#") -> {
+                val title = line.dropWhile { it == '#' }.trim()
+                if (title.isNotEmpty()) result += ChangelogBlock.Heading(title)
+            }
+            line.startsWith("- ") || line.startsWith("* ") || line.startsWith("• ") -> {
+                val item = line.drop(2).trim()
+                if (item.isNotEmpty()) result += ChangelogBlock.Bullet(item)
+            }
+            else -> result += ChangelogBlock.Paragraph(line)
+        }
+    }
+    return result
+}
+
+/**
+ * Renders inline `**bold**` and `` `code` `` markdown spans without showing raw syntax.
+ */
+@Composable
+private fun renderInlineMarkdown(text: String): AnnotatedString {
+    val boldColor = MaterialTheme.colorScheme.onSurface
+    val codeBg = MaterialTheme.colorScheme.surface
+    return buildAnnotatedString {
+        var i = 0
+        while (i < text.length) {
+            if (text.startsWith("**", i)) {
+                val end = text.indexOf("**", i + 2)
+                if (end > i + 2) {
+                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = boldColor)) {
+                        append(text.substring(i + 2, end))
+                    }
+                    i = end + 2
+                    continue
+                }
+            }
+            if (text[i] == '`') {
+                val end = text.indexOf('`', i + 1)
+                if (end > i + 1) {
+                    withStyle(
+                        SpanStyle(
+                            fontFamily = FontFamily.Monospace,
+                            color = boldColor,
+                            background = codeBg,
+                        ),
+                    ) {
+                        append(text.substring(i + 1, end))
+                    }
+                    i = end + 1
+                    continue
+                }
+            }
+            append(text[i])
+            i++
+        }
+    }
+}
+
+@Composable
+private fun ChangelogMarkdown(body: String) {
+    val blocks = parseChangelogBlocks(body)
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        blocks.forEach { block ->
+            when (block) {
+                is ChangelogBlock.Heading -> {
+                    Text(
+                        text = renderInlineMarkdown(block.text),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                is ChangelogBlock.Bullet -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Text(
+                            text = "•",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = renderInlineMarkdown(block.text),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                is ChangelogBlock.Paragraph -> {
+                    Text(
+                        text = renderInlineMarkdown(block.text),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
         }
     }
 }

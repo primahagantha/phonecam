@@ -19,6 +19,7 @@ import com.phonecam.camera.session.rememberedTransport
 import com.phonecam.camera.session.withCameras
 import com.phonecam.camera.service.CameraStreamService
 import com.phonecam.camera.transport.DiscoveredServer
+import com.phonecam.camera.ui.components.cameraLabel
 import com.phonecam.camera.update.GitHubUpdateChecker
 import com.phonecam.camera.update.UpdateCheckState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -299,6 +300,18 @@ class PhoneCamViewModel(application: Application) : AndroidViewModel(application
         dispatch(SessionIntents.selectCamera(getApplication(), cameraId))
     }
 
+    /** Changes target resolution (`"auto"` or `"WxH"`) and/or frame rate (`null` for auto) locally. */
+    fun setVideo(resolution: String, fps: Int?) {
+        Log.i("user selected video ${resolution}@${fps ?: "auto"} on the phone")
+        dispatch(SessionIntents.setVideo(getApplication(), resolution, fps))
+    }
+
+    /** Cancels an active dial or disconnects the current PC without stopping the foreground service. */
+    fun disconnectSession() {
+        Log.i("user disconnected session on the phone")
+        dispatch(SessionIntents.disconnect(getApplication()))
+    }
+
     /**
      * The retry affordance on the error card.
      *
@@ -366,7 +379,7 @@ class PhoneCamViewModel(application: Application) : AndroidViewModel(application
         // capability probe lands and turns "no camera" into the first one. See
         // [cameraSwitchedTo].
         cameraSwitchedTo(before, after)?.let { camera ->
-            _toast.value = app.getString(R.string.toast_camera_switched, cameraName(app, camera))
+            _toast.value = app.getString(R.string.toast_camera_switched, cameraLabel(app, camera, after.capabilities))
             return
         }
 

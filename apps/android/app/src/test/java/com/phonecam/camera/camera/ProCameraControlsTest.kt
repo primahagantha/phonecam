@@ -3,6 +3,7 @@ package com.phonecam.camera.camera
 import com.phonecam.camera.protocol.ControlCodec
 import com.phonecam.camera.protocol.DesktopMessage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -334,39 +335,181 @@ class ProCameraControlsTest {
     }
 
     @Test
-    fun `selectHighSpeedRangeFromPairs prefers 60_60 then 30_60 then 30_120 over 120_120`() {
-        // Prefers [60, 60] when available
+    fun `selectHighSpeedRangeFromPairs enforces single-surface contract and rejects 120fps`() {
+        // Fixed [60, 60] is always preferred and valid without preview surface.
         assertEquals(
             60 to 60,
             CameraController.selectHighSpeedRangeFromPairs(
                 listOf(30 to 120, 120 to 120, 30 to 60, 60 to 60),
+                attachPreview = false,
             ),
         )
-        // Prefers [30, 60] when [60, 60] is absent
+        // Without preview surface, variable [30, 60] MUST NOT be selected (Camera2 contract).
+        assertNull(
+            CameraController.selectHighSpeedRangeFromPairs(
+                listOf(30 to 120, 120 to 120, 30 to 60),
+                attachPreview = false,
+            ),
+        )
+        // With matching preview surface attached, variable [30, 60] is permitted.
         assertEquals(
             30 to 60,
             CameraController.selectHighSpeedRangeFromPairs(
                 listOf(30 to 120, 120 to 120, 30 to 60),
+                attachPreview = true,
             ),
         )
-        // Snapdragon 680 / Redmi Note 11: [30, 120] preferred over [120, 120] and [30, 240]
-        assertEquals(
-            30 to 120,
+        // 120/240 fps slow-motion ranges MUST NOT be fed blindly into a 60 fps encoder.
+        assertNull(
             CameraController.selectHighSpeedRangeFromPairs(
                 listOf(120 to 120, 30 to 120, 30 to 240),
+                attachPreview = false,
             ),
         )
-        // Only fixed [120, 120] available
-        assertEquals(
-            120 to 120,
-            CameraController.selectHighSpeedRangeFromPairs(listOf(120 to 120)),
+        assertNull(
+            CameraController.selectHighSpeedRangeFromPairs(
+                listOf(120 to 120, 30 to 120, 30 to 240),
+                attachPreview = true,
+            ),
         )
     }
 
     @Test
-    fun `H264Encoder uses 2ms dequeue timeout and high operating rate`() {
+    fun `preferFast ISP modes select FAST over HIGH_QUALITY at 60fps`() {
+        val nrBoth = intArrayOf(
+            android.hardware.camera2.CaptureRequest.NOISE_REDUCTION_MODE_FAST,
+            android.hardware.camera2.CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY,
+        )
+        assertEquals(
+            android.hardware.camera2.CaptureRequest.NOISE_REDUCTION_MODE_FAST,
+            CameraController.resolveNoiseReductionModeFromModes(nrBoth, preferFast = true),
+        )
+
+        val edgeBoth = intArrayOf(
+            android.hardware.camera2.CaptureRequest.EDGE_MODE_FAST,
+            android.hardware.camera2.CaptureRequest.EDGE_MODE_HIGH_QUALITY,
+        )
+        assertEquals(
+            android.hardware.camera2.CaptureRequest.EDGE_MODE_FAST,
+            CameraController.resolveEdgeModeFromModes(edgeBoth, preferFast = true),
+        )
+
+        val hpBoth = intArrayOf(
+            android.hardware.camera2.CaptureRequest.HOT_PIXEL_MODE_FAST,
+            android.hardware.camera2.CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY,
+        )
+        assertEquals(
+            android.hardware.camera2.CaptureRequest.HOT_PIXEL_MODE_FAST,
+            CameraController.resolveHotPixelModeFromModes(hpBoth, preferFast = true),
+        )
+    }
+
+    @Test
+    fun `computeMaxFpsForSize and supportsNormalAe60ForDuration accurately check per-size limits`() {
+        // 4K@30 (33.33ms min frame duration) MUST stay 30 fps even when camera AE max is 60!
+        assertEquals(
+            30,
+            CameraCapabilityProbe.computeMaxFpsForSize(
+                minFrameDurationNs = 33_333_333L,
+                aeMaxFps = 60,
+                highSpeedRangesForSize = emptyList(),
+            ),
+        )
+        assertFalse(CameraController.supportsNormalAe60ForDuration(aeMaxFps = 60, minFrameDurationNs = 33_333_333L))
+
+        // 1080p@60 (16_666_667 ns rounded 1e9/60) with AE max 60 -> 60 fps!
+        assertEquals(
+            60,
+            CameraCapabilityProbe.computeMaxFpsForSize(
+                minFrameDurationNs = 16_666_667L,
+                aeMaxFps = 60,
+                highSpeedRangesForSize = emptyList(),
+            ),
+        )
+        assertTrue(CameraController.supportsNormalAe60ForDuration(aeMaxFps = 60, minFrameDurationNs = 16_666_667L))
+
+        // 720p with 30fps normal AE + 120fps-only high-speed slow-mo MUST NOT advertise 60fps!
+        assertEquals(
+            30,
+            CameraCapabilityProbe.computeMaxFpsForSize(
+                minFrameDurationNs = 33_333_333L,
+                aeMaxFps = 30,
+                highSpeedRangesForSize = listOf(30 to 120, 120 to 120),
+            ),
+        )
+        // 720p with 30fps normal AE + exact 60fps high-speed range -> 60 fps!
+        assertEquals(
+            60,
+            CameraCapabilityProbe.computeMaxFpsForSize(
+                minFrameDurationNs = 33_333_333L,
+                aeMaxFps = 30,
+                highSpeedRangesForSize = listOf(60 to 60),
+            ),
+        )
+
+        // computeSupportedFrameRates omits 60 when no offered size supports 60fps
+        assertEquals(
+            listOf(24, 25, 30),
+            CameraCapabilityProbe.computeSupportedFrameRates(
+                aeRanges = listOf(15 to 30, 30 to 60),
+                resolutionMaxFps = mapOf("3840x2160" to 30, "1920x1080" to 30),
+            ),
+        )
+        assertEquals(
+            listOf(24, 25, 30, 60),
+            CameraCapabilityProbe.computeSupportedFrameRates(
+                aeRanges = listOf(15 to 30, 30 to 60),
+                resolutionMaxFps = mapOf("3840x2160" to 30, "1920x1080" to 60),
+            ),
+        )
+    }
+
+    @Test
+    fun `H264Encoder selects accurate AVC levels and preserves 60fps before SW fallback`() {
         assertEquals(2_000L, H264Encoder.DEQUEUE_TIMEOUT_US)
         assertEquals(60, H264Encoder.operatingRateFor(30))
         assertEquals(120, H264Encoder.operatingRateFor(60))
+
+        assertEquals(
+            android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel42,
+            H264Encoder.selectAvcLevelFor(1920, 1080, 60),
+        )
+        assertEquals(
+            android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel4,
+            H264Encoder.selectAvcLevelFor(1920, 1080, 30),
+        )
+        assertEquals(
+            android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel51,
+            H264Encoder.selectAvcLevelFor(3840, 2160, 30),
+        )
+        assertEquals(
+            android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel32,
+            H264Encoder.selectAvcLevelFor(1280, 720, 60),
+        )
+        // Returns null if codec only supports Baseline up to Level 4 for 1080p60
+        assertNull(
+            H264Encoder.selectAvcLevelFor(
+                1920,
+                1080,
+                60,
+                supportedBaselineLevels = listOf(
+                    android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel31,
+                    android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel4,
+                ),
+            ),
+        )
+
+        // Fallback order: HW 1080p60 -> HW 720p60 -> HW 1080p30 -> HW 720p30 -> ... -> SW c2.android.avc.encoder
+        val plan = H264Encoder.buildEncodePlan(1920, 1080, 60, 12_000_000)
+        assertNull(plan[0].codecName)
+        assertEquals(Triple(1920, 1080, 60), Triple(plan[0].width, plan[0].height, plan[0].fps))
+        assertNull(plan[1].codecName)
+        assertEquals(Triple(1280, 720, 60), Triple(plan[1].width, plan[1].height, plan[1].fps))
+        assertNull(plan[2].codecName)
+        assertEquals(Triple(1920, 1080, 30), Triple(plan[2].width, plan[2].height, plan[2].fps))
+        assertNull(plan[3].codecName)
+        assertEquals(Triple(1280, 720, 30), Triple(plan[3].width, plan[3].height, plan[3].fps))
+        val firstSwIndex = plan.indexOfFirst { it.codecName == "c2.android.avc.encoder" }
+        assertTrue("SW codec must only appear after all HW candidates", firstSwIndex >= 6)
     }
 }

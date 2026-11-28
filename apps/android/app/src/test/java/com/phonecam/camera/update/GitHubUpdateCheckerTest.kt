@@ -228,6 +228,38 @@ class GitHubUpdateCheckerTest {
         assertNull(GitHubUpdateChecker.parseReleaseJson("{invalid json"))
     }
 
+    @Test
+    fun `isSafeReleaseUrl strictly enforces official GitHub repository allowlist`() {
+        assertTrue(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/primahagantha/phonecam/releases/tag/v1.5.2"))
+        assertTrue(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/primahagantha/phonecam/releases/latest"))
+
+        // Reject non-HTTPS, foreign hosts, other repos, userinfo spoofing, and path traversal
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("http://github.com/primahagantha/phonecam/releases/tag/v1.5.2"))
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://evil.example/primahagantha/phonecam/releases/tag/v1.5.2"))
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/otheruser/phonecam/releases/tag/v1.5.2"))
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/primahagantha/phonecam-evil/releases/tag/v1.5.2"))
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/primahagantha/phonecam/../../evil"))
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://user@github.com/primahagantha/phonecam/releases/tag/v1.5.2"))
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com:8443/primahagantha/phonecam/releases/tag/v1.5.2"))
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("javascript:alert(1)"))
+    }
+
+    @Test
+    fun `parseChangelogBlocks strips markdown headings and bullets cleanly`() {
+        val md = """
+            ### What's New
+            - Fixed **60 fps** pipeline
+            * Fixed landscape preview
+            Plain summary line
+        """.trimIndent()
+        val blocks = com.phonecam.camera.ui.components.parseChangelogBlocks(md)
+        assertEquals(4, blocks.size)
+        assertEquals(com.phonecam.camera.ui.components.ChangelogBlock.Heading("What's New"), blocks[0])
+        assertEquals(com.phonecam.camera.ui.components.ChangelogBlock.Bullet("Fixed **60 fps** pipeline"), blocks[1])
+        assertEquals(com.phonecam.camera.ui.components.ChangelogBlock.Bullet("Fixed landscape preview"), blocks[2])
+        assertEquals(com.phonecam.camera.ui.components.ChangelogBlock.Paragraph("Plain summary line"), blocks[3])
+    }
+
     // --------------------------------------------------------- HTTP client behavior
 
     @Test

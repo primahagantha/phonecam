@@ -68,7 +68,15 @@ data class ResolvedVideoConfig(
     val substituted: Boolean,
     /** The user-facing explanation, or `null` when the request was honoured. */
     val notice: String?,
-)
+    /** Capture FPS mode: `"normal_ae"`, `"high_speed"`, or `"fallback"`. */
+    val fpsMode: String = FPS_MODE_NORMAL_AE,
+) {
+    companion object {
+        const val FPS_MODE_NORMAL_AE = "normal_ae"
+        const val FPS_MODE_HIGH_SPEED = "high_speed"
+        const val FPS_MODE_FALLBACK = "fallback"
+    }
+}
 
 /**
  * Capability-aware selection.
@@ -81,8 +89,9 @@ object VideoConfigResolver {
 
     /**
      * Resolves [requestedResolution] / [requestedFps] / [requestedBitrate] to a
-     * supported configuration, preferring the largest size that fits the request
-     * and the closest frame rate at or below it.
+     * supported configuration, consulting per-size [resolutionMaxFps] and
+     * [highSpeedSizes] cleanly and generating a clear fallback notice when a
+     * requested `(resolution, fps)` pair isn't supported together.
      */
     fun resolve(
         requestedResolution: String?,
@@ -91,15 +100,20 @@ object VideoConfigResolver {
         supportedSizes: List<Pair<Int, Int>>,
         supportedFps: List<Int>,
         /**
-         * Sizes the camera can do in a high speed session. When normal AE does
-         * not support 60 fps, a 60 fps request is snapped to one of these sizes.
+         * Sizes the camera can do at 60 fps in a constrained high-speed session.
          */
         highSpeedSizes: List<Pair<Int, Int>> = emptyList(),
         /**
          * True when normal AE ranges support 60 fps (e.g. `[60, 60]` or `[30, 60]`),
-         * allowing 1080p60 without constraining to `highSpeedSizes`.
+         * allowing normal-session 60 fps on sizes whose minFrameDuration supports 60 fps.
          */
         supportsNormalAe60: Boolean = false,
+        /**
+         * Verified per-size max FPS map (`"WxH" -> maxFps`) from [CameraCapabilityProbe].
+         * When populated, resolution + FPS compatibility is checked per size so e.g.
+         * 4K@30 lenses never silently misreport 4K@60.
+         */
+        resolutionMaxFps: Map<String, Int> = emptyMap(),
     ): ResolvedVideoConfig {
         if (supportedSizes.isEmpty()) {
             // No capability data yet: fall back to the most conservative preset
@@ -111,52 +125,136 @@ object VideoConfigResolver {
                 bitrate = VideoPreset.LOW.targetBitrate,
                 substituted = true,
                 notice = "This camera didn't report its supported sizes. Using 480p.",
+                fpsMode = ResolvedVideoConfig.FPS_MODE_FALLBACK,
             )
         }
 
+        val normalizedHighSpeed = highSpeedSizes
+            .map { (w, h) -> maxOf(w, h) to minOf(w, h) }
+            .distinct()
         val target = requestedResolution?.let { VideoPreset.parseResolution(it) }
+            ?.let { (w, h) -> maxOf(w, h) to minOf(w, h) }
+        val requested = requestedFps?.takeIf { it > 0 }
+
+        val effectiveSupportedFps = if (!supportsNormalAe60 && normalizedHighSpeed.isNotEmpty()) {
+            (supportedFps + 60).distinct().sorted()
+        } else {
+            supportedFps.distinct().sorted()
+        }
+
+        // Per-size resolutionMaxFps path: honour explicit resolution vs explicit FPS
+        // honestly with clear notices when a resolution + FPS pair isn't supported together.
+        if (resolutionMaxFps.isNotEmpty()) {
+            val normalizedMaxFps = resolutionMaxFps.entries.associate { (k, v) ->
+                val parsed = VideoPreset.parseResolution(k)
+                val key = if (parsed != null) "${maxOf(parsed.first, parsed.second)}x${minOf(parsed.first, parsed.second)}" else k
+                key to v
+            }
+
+            val chosenSize = when {
+                target != null -> nearestSize(target.first, target.second, supportedSizes)
+                requested != null && requested >= 60 -> {
+                    val sizesSupporting60 = supportedSizes
+                        .map { (w, h) -> maxOf(w, h) to minOf(w, h) }
+                        .distinct()
+                        .filter { (w, h) -> (normalizedMaxFps["${w}x$h"] ?: 0) >= 60 }
+                    if (sizesSupporting60.isNotEmpty()) largest(sizesSupporting60) else largest(supportedSizes)
+                }
+                else -> largest(supportedSizes)
+            }
+
+            val sizeKey = "${chosenSize.first}x${chosenSize.second}"
+            val sizeMaxFps = normalizedMaxFps[sizeKey]
+                ?: if (normalizedHighSpeed.contains(chosenSize) || supportsNormalAe60) 60 else 30
+            val allowedFpsForSize = effectiveSupportedFps.filter { it <= sizeMaxFps }.ifEmpty {
+                listOf(sizeMaxFps.coerceAtMost(30))
+            }
+
+            val chosenFps = when (requested) {
+                null -> allowedFpsForSize.maxOrNull()?.coerceAtMost(30) ?: 30
+                else -> nearestFps(requested, allowedFpsForSize)
+            }
+
+            val resolutionSubstituted = target != null && target != chosenSize
+            val fpsSubstituted = requested != null && requested != chosenFps
+            val requiresHighSpeed = chosenFps >= 60 && !supportsNormalAe60 && normalizedHighSpeed.contains(chosenSize)
+            val fpsMode = when {
+                fpsSubstituted -> ResolvedVideoConfig.FPS_MODE_FALLBACK
+                requiresHighSpeed -> ResolvedVideoConfig.FPS_MODE_HIGH_SPEED
+                else -> ResolvedVideoConfig.FPS_MODE_NORMAL_AE
+            }
+
+            val best60Size = normalizedMaxFps.entries
+                .filter { it.value >= 60 }
+                .mapNotNull { VideoPreset.parseResolution(it.key) }
+                .maxByOrNull { it.first.toLong() * it.second }
+
+            val notice = when {
+                resolutionSubstituted && fpsSubstituted ->
+                    "${label(target!!.first, target.second)}@${requested} fps isn't supported by this camera. " +
+                        "Using ${label(chosenSize.first, chosenSize.second)} at $chosenFps fps instead."
+                resolutionSubstituted ->
+                    "${label(target!!.first, target.second)} isn't supported by this camera. " +
+                        "Using ${label(chosenSize.first, chosenSize.second)} instead."
+                fpsSubstituted && requested >= 60 && best60Size != null ->
+                    "${label(chosenSize.first, chosenSize.second)}@${requested} fps isn't supported on this lens " +
+                        "(max $sizeMaxFps fps at ${label(chosenSize.first, chosenSize.second)}, " +
+                        "60 fps up to ${label(best60Size.first, best60Size.second)}). " +
+                        "Using ${label(chosenSize.first, chosenSize.second)} at $chosenFps fps."
+                fpsSubstituted ->
+                    "${requested}fps isn't supported at ${label(chosenSize.first, chosenSize.second)} on this lens. " +
+                        "Using $chosenFps fps instead."
+                else -> null
+            }
+
+            val bitrate = requestedBitrate ?: recommendedBitrate(chosenSize.first, chosenSize.second, chosenFps)
+            return ResolvedVideoConfig(
+                width = chosenSize.first,
+                height = chosenSize.second,
+                fps = chosenFps,
+                bitrate = bitrate,
+                substituted = resolutionSubstituted || fpsSubstituted,
+                notice = notice,
+                fpsMode = fpsMode,
+            )
+        }
+
         val chosenSize = when {
             target == null -> largest(supportedSizes)
             else -> nearestSize(target.first, target.second, supportedSizes)
         }
 
-        val requested = requestedFps?.takeIf { it > 0 }
-        val effectiveSupportedFps = if (!supportsNormalAe60 && highSpeedSizes.isNotEmpty()) {
-            (supportedFps + 60).distinct()
-        } else {
-            supportedFps
-        }
         val chosenFps = when {
             requested == null -> effectiveSupportedFps.maxOrNull()?.coerceAtMost(30) ?: 30
             effectiveSupportedFps.isEmpty() -> requested
             else -> nearestFps(requested, effectiveSupportedFps)
         }
 
+        // Legacy fallback path when per-size resolutionMaxFps was not provided:
         // Only constrain to high-speed sizes when normal AE 60 fps is not available.
-        // Pick the largest high-speed resolution at or below the requested size (e.g.
-        // 1080p60 -> 720p60 high-speed) so 60 fps succeeds instead of dropping to 30 fps.
-        val finalSize = if (chosenFps >= 60 && !supportsNormalAe60 && highSpeedSizes.isNotEmpty()) {
-            largestHighSpeedAtOrBelow(chosenSize.first, chosenSize.second, highSpeedSizes)
+        val finalSize = if (chosenFps >= 60 && !supportsNormalAe60 && normalizedHighSpeed.isNotEmpty()) {
+            largestHighSpeedAtOrBelow(chosenSize.first, chosenSize.second, normalizedHighSpeed)
         } else {
             chosenSize
         }
 
-        val preset = VideoPreset.entries.firstOrNull {
-            it.width == finalSize.first && it.height == finalSize.second && it.fps == chosenFps
-        }
-        val defaultBitrate = preset?.targetBitrate
-            ?: bitrateFor(finalSize.first, finalSize.second, chosenFps)
-        val bitrate = requestedBitrate ?: defaultBitrate
+        val bitrate = requestedBitrate ?: recommendedBitrate(finalSize.first, finalSize.second, chosenFps)
 
         val resolutionSubstituted = target != null && target != finalSize
         val fpsSubstituted = requested != null && requested != chosenFps
+        val requiresHighSpeed = chosenFps >= 60 && !supportsNormalAe60 && normalizedHighSpeed.contains(finalSize)
+        val fpsMode = when {
+            fpsSubstituted -> ResolvedVideoConfig.FPS_MODE_FALLBACK
+            requiresHighSpeed -> ResolvedVideoConfig.FPS_MODE_HIGH_SPEED
+            else -> ResolvedVideoConfig.FPS_MODE_NORMAL_AE
+        }
 
         val notice = when {
             resolutionSubstituted && fpsSubstituted ->
-                "${label(target.first, target.second)}${requested}fps isn't supported by this camera. " +
+                "${label(target!!.first, target.second)}${requested}fps isn't supported by this camera. " +
                     "Using ${label(finalSize.first, finalSize.second)}$chosenFps instead."
             resolutionSubstituted ->
-                "${label(target.first, target.second)} isn't supported by this camera. " +
+                "${label(target!!.first, target.second)} isn't supported by this camera. " +
                     "Using ${label(finalSize.first, finalSize.second)} instead."
             fpsSubstituted ->
                 "${requested}fps isn't supported by this camera. Using $chosenFps fps instead."
@@ -170,7 +268,22 @@ object VideoConfigResolver {
             bitrate = bitrate,
             substituted = resolutionSubstituted || fpsSubstituted,
             notice = notice,
+            fpsMode = fpsMode,
         )
+    }
+
+    /** Recommended target bitrate for a resolution & frame rate. */
+    fun recommendedBitrate(width: Int, height: Int, fps: Int): Int {
+        val w = maxOf(width, height)
+        val h = minOf(width, height)
+        val highFps = fps >= 60
+        return when {
+            h >= 2160 -> if (highFps) 20_000_000 else 16_000_000
+            h >= 1440 -> if (highFps) 16_000_000 else 12_000_000
+            h >= 1080 -> if (highFps) 12_000_000 else 8_000_000
+            h >= 720 -> if (highFps) 6_000_000 else 4_000_000
+            else -> if (highFps) 2_500_000 else 1_500_000
+        }
     }
 
     /** The largest supported size, preferring landscape orientation, capped at 1080p for streaming. */

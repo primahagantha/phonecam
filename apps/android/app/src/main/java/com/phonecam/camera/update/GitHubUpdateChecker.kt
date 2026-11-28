@@ -225,8 +225,22 @@ object GitHubUpdateChecker {
         )
     }
 
-    internal fun isSafeReleaseUrl(url: String): Boolean =
-        url.startsWith("https://", ignoreCase = true)
+    internal const val ALLOWED_RELEASE_URL_PREFIX = "https://github.com/primahagantha/phonecam/"
+
+    internal fun isSafeReleaseUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith(ALLOWED_RELEASE_URL_PREFIX, ignoreCase = true)) return false
+        return runCatching {
+            val uri = java.net.URI(trimmed)
+            uri.scheme.equals("https", ignoreCase = true) &&
+                uri.host.equals("github.com", ignoreCase = true) &&
+                uri.userInfo == null &&
+                uri.port == -1 &&
+                uri.path != null &&
+                uri.path.startsWith("/primahagantha/phonecam/", ignoreCase = true) &&
+                !uri.path.contains("..")
+        }.getOrDefault(false)
+    }
 
     /**
      * Queries GitHub Releases for the latest version and compares it with [currentVersion].

@@ -170,6 +170,12 @@ class CameraStreamService : Service() {
                 }
             }
 
+            SessionIntents.ACTION_SET_VIDEO -> {
+                val resolution = intent.getStringExtra(SessionIntents.EXTRA_RESOLUTION) ?: "auto"
+                val fps = intent.getIntExtra(SessionIntents.EXTRA_FPS, -1).takeIf { it > 0 }
+                active.setVideoLocally(resolution, fps)
+            }
+
             SessionIntents.ACTION_ACKNOWLEDGE_NOTICE -> active.acknowledgeNotice()
 
             SessionIntents.ACTION_SET_PREVIEW -> {

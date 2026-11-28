@@ -160,8 +160,13 @@ class CameraController(private val context: Context) {
     val resolvedConfig: ResolvedVideoConfig?
         get() = activeConfig
 
+    /** True when the live capture session is a constrained high-speed session. */
+    val isHighSpeedSession: Boolean
+        get() = session is CameraConstrainedHighSpeedCaptureSession
+
     /**
-     * Sizes this camera can capture at >= 60 fps in a constrained high-speed session.
+     * Sizes this camera can capture at exact 60 fps in a constrained high-speed session.
+     * Only includes sizes with an actual `upper == 60` high-speed range (never 120/240 fps slow-mo).
      */
     fun highSpeedSizes(cameraId: String): List<Pair<Int, Int>> {
         val map = getCharacteristics(cameraId)
@@ -169,45 +174,61 @@ class CameraController(private val context: Context) {
         val sizes = map.highSpeedVideoSizes ?: return emptyList()
         return sizes
             .filter { size ->
-                runCatching { map.getHighSpeedVideoFpsRangesFor(size)?.any { it.upper >= 60 } == true }
+                runCatching { map.getHighSpeedVideoFpsRangesFor(size)?.any { it.upper == 60 } == true }
                     .getOrDefault(false)
             }
-            .map { it.width to it.height }
-    }
-
-    /** True when normal AE ranges support 60 fps (e.g. `[60, 60]` or `[30, 60]`). */
-    fun supportsNormalAe60(cameraId: String): Boolean {
-        val ranges = getCharacteristics(cameraId)
-            ?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-            ?: return false
-        return ranges.any { it.upper >= 60 }
+            .map { if (it.width >= it.height) it.width to it.height else it.height to it.width }
+            .distinct()
     }
 
     /**
-     * Frame rates this camera genuinely supports (via normal AE ranges or high-speed configs).
+     * True when normal AE ranges support 60 fps AND (when [targetSize] is supplied)
+     * `getOutputMinFrameDuration(targetSize) <= 16_666_667` ns (so 4K@30 lenses don't
+     * falsely request normal-AE 60 fps).
+     */
+    fun supportsNormalAe60(cameraId: String, targetSize: Size? = null): Boolean {
+        val characteristics = getCharacteristics(cameraId) ?: return false
+        val ranges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?: return false
+        val aeMax = ranges.maxOfOrNull { it.upper } ?: return false
+        if (aeMax < 60) return false
+        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return false
+        if (targetSize != null) {
+            val durationNs = CameraCapabilityProbe.minFrameDurationForSize(map, targetSize.width, targetSize.height)
+            return supportsNormalAe60ForDuration(aeMax, durationNs)
+        }
+        val sizes = supportedSizes(cameraId)
+        if (sizes.isEmpty()) return false
+        return sizes.any { (w, h) ->
+            val durationNs = CameraCapabilityProbe.minFrameDurationForSize(map, w, h)
+            supportsNormalAe60ForDuration(aeMax, durationNs)
+        }
+    }
+
+    /** Verified per-size maximum FPS map (`"WxH" -> maxFps`) for [cameraId]. */
+    fun resolutionMaxFps(cameraId: String): Map<String, Int> {
+        val characteristics = getCharacteristics(cameraId) ?: return emptyMap()
+        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return emptyMap()
+        val aeMax = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.maxOfOrNull { it.upper } ?: 30
+        val out = linkedMapOf<String, Int>()
+        for ((w, h) in supportedSizes(cameraId)) {
+            val durationNs = CameraCapabilityProbe.minFrameDurationForSize(map, w, h)
+            val hsPairs = CameraCapabilityProbe.highSpeedRangesForSize(map, w, h)
+            out["${w}x$h"] = CameraCapabilityProbe.computeMaxFpsForSize(durationNs, aeMax, hsPairs)
+        }
+        return out
+    }
+
+    /**
+     * Frame rates this camera genuinely supports (via normal AE ranges and verified per-size max FPS).
      */
     fun supportedFrameRates(cameraId: String): List<Int> {
         val characteristics = getCharacteristics(cameraId) ?: return emptyList()
         val ranges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-        val out = linkedSetOf<Int>()
-        ranges?.forEach { range ->
-            if (range.upper in 1..120) out += range.upper
-            if (range.lower in 1..120) out += range.lower
-        }
-        val normal = listOf(24, 25, 30).filter { candidate -> out.any { it >= candidate } }
-        val supports60 = out.any { it >= 60 } || supportsHighSpeedFps(characteristics, 60)
-        return (normal + if (supports60) listOf(60) else emptyList())
-            .distinct()
-            .ifEmpty { listOf(30) }
-    }
-
-    /** True when some high speed configuration reaches [fps]. */
-    private fun supportsHighSpeedFps(characteristics: CameraCharacteristics, fps: Int): Boolean {
-        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return false
-        val sizes = map.highSpeedVideoSizes ?: return false
-        return sizes.any { size ->
-            map.getHighSpeedVideoFpsRangesFor(size)?.any { it.upper >= fps } == true
-        }
+        val aePairs = ranges?.map { it.lower to it.upper } ?: emptyList()
+        val perSizeMax = resolutionMaxFps(cameraId)
+        return CameraCapabilityProbe.computeSupportedFrameRates(aePairs, perSizeMax)
     }
     /** Output sizes for encoder surfaces, with fallbacks across MediaRecorder,
      * generic Surface, and SurfaceTexture classes to capture actual supported sizes (including 4K). */
@@ -282,19 +303,23 @@ class CameraController(private val context: Context) {
 
         val sizes = supportedSizes(cameraId)
         val fps = supportedFrameRates(cameraId)
+        val perSizeMaxFps = resolutionMaxFps(cameraId)
+        val hsSizes = highSpeedSizes(cameraId)
         val resolved = VideoConfigResolver.resolve(
             requestedResolution = requestedResolution,
             requestedFps = requestedFps,
             requestedBitrate = requestedBitrate,
             supportedSizes = sizes,
             supportedFps = fps,
-            highSpeedSizes = highSpeedSizes(cameraId),
+            highSpeedSizes = hsSizes,
             supportsNormalAe60 = supportsNormalAe60(cameraId),
+            resolutionMaxFps = perSizeMaxFps,
         )
         activeConfig = resolved
 
         val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val useHighSpeedSizeMatch = !supportsNormalAe60(cameraId) && resolved.fps >= 60
+        val normalAe60ForResolved = supportsNormalAe60(cameraId, Size(resolved.width, resolved.height))
+        val useHighSpeedSizeMatch = !normalAe60ForResolved && resolved.fps >= 60
         val highSpeedExact = if (useHighSpeedSizeMatch) {
             map?.highSpeedVideoSizes?.firstOrNull { size ->
                 size.width == resolved.width && size.height == resolved.height
@@ -397,16 +422,20 @@ class CameraController(private val context: Context) {
     /**
      * Frame rate range for a constrained high-speed session.
      *
-     * Camera2 only accepts a range the high-speed configuration itself advertises
-     * for [size]. Prefers `[60, 60]`, then `[30, 60]`, then `[30, 120]` / lowest
-     * upper bound `>= 60` so devices whose AE ranges top out at 30 fps (e.g.
-     * Snapdragon 680 exposing 1280x720 `[30, 120]` / `[120, 120]`) run reliably.
+     * Respects Camera2's single-surface contract:
+     * - When [attachPreview] is false (single encoder surface), ONLY fixed `[60, 60]` is valid.
+     * - When [attachPreview] is true (matching preview + encoder surface), `[30, 60]` is also valid.
+     * - Never selects 120/240 fps slow-motion ranges for a 60 fps encoder; returns `null` so
+     *   the caller falls back honestly to 30 fps.
      */
-    private fun selectHighSpeedRange(characteristics: CameraCharacteristics, size: Size): Range<Int> {
-        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val ranges = runCatching { map?.getHighSpeedVideoFpsRangesFor(size) }.getOrNull() ?: emptyArray()
-        val pairs = ranges.map { (it.lower ?: 0) to (it.upper ?: 0) }
-        val chosen = selectHighSpeedRangeFromPairs(pairs)
+    private fun selectHighSpeedRange(
+        characteristics: CameraCharacteristics,
+        size: Size,
+        attachPreview: Boolean,
+    ): Range<Int>? {
+        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
+        val pairs = CameraCapabilityProbe.highSpeedRangesForSize(map, size.width, size.height)
+        val chosen = selectHighSpeedRangeFromPairs(pairs, attachPreview = attachPreview) ?: return null
         return Range(chosen.first, chosen.second)
     }
 
@@ -490,27 +519,39 @@ class CameraController(private val context: Context) {
     }
 
     /**
-     * Selects optimal noise reduction mode: HIGH_QUALITY with FAST fallback.
+     * Selects optimal noise reduction mode.
+     * When [preferFast] is true (`>= 60` fps), uses FAST to avoid ISP throttling.
      */
-    internal fun resolveNoiseReductionMode(characteristics: CameraCharacteristics): Int? {
+    internal fun resolveNoiseReductionMode(
+        characteristics: CameraCharacteristics,
+        preferFast: Boolean = false,
+    ): Int? {
         val modes = characteristics.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: intArrayOf()
-        return resolveNoiseReductionModeFromModes(modes)
+        return resolveNoiseReductionModeFromModes(modes, preferFast = preferFast)
     }
 
     /**
-     * Selects optimal edge enhancement mode: HIGH_QUALITY with FAST fallback.
+     * Selects optimal edge enhancement mode.
+     * When [preferFast] is true (`>= 60` fps), uses FAST to avoid ISP throttling.
      */
-    internal fun resolveEdgeMode(characteristics: CameraCharacteristics): Int? {
+    internal fun resolveEdgeMode(
+        characteristics: CameraCharacteristics,
+        preferFast: Boolean = false,
+    ): Int? {
         val modes = characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: intArrayOf()
-        return resolveEdgeModeFromModes(modes)
+        return resolveEdgeModeFromModes(modes, preferFast = preferFast)
     }
 
     /**
-     * Selects optimal hot pixel correction mode: HIGH_QUALITY with FAST fallback.
+     * Selects optimal hot pixel correction mode.
+     * When [preferFast] is true (`>= 60` fps), uses FAST to avoid ISP throttling.
      */
-    internal fun resolveHotPixelMode(characteristics: CameraCharacteristics): Int? {
+    internal fun resolveHotPixelMode(
+        characteristics: CameraCharacteristics,
+        preferFast: Boolean = false,
+    ): Int? {
         val modes = characteristics.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: intArrayOf()
-        return resolveHotPixelModeFromModes(modes)
+        return resolveHotPixelModeFromModes(modes, preferFast = preferFast)
     }
 
     /**
@@ -545,26 +586,90 @@ class CameraController(private val context: Context) {
                 ?: resolveAntibandingModeFallback(configuredAntibanding)
             val hasValidPreview = previewSurface != null && previewSurface.isValid
 
-            // Query AE target FPS ranges. When the camera supports 60 FPS in its AE ranges
-            // (e.g. [60, 60] or [30, 60]), use standard session configuration with
-            // CONTROL_AE_TARGET_FPS_RANGE rather than constrained high speed.
+            // Verify normal AE 60 fps against BOTH AE ranges AND per-size minFrameDuration <= 16_666_667 ns.
             val streamMap = characteristics?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val aeRanges = characteristics?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
-            val hasAe60 = aeRanges.any { it.upper >= 60 }
-            val highSpeed = allowHighSpeed && !hasAe60 && resolved.fps >= 60 && streamMap?.highSpeedVideoSizes?.any { size ->
-                size.width == targetSize.width && size.height == targetSize.height
-            } == true
+            val hasNormalAe60 = supportsNormalAe60(camera.id, targetSize)
+            val canUseHighSpeed = allowHighSpeed &&
+                !hasNormalAe60 &&
+                resolved.fps >= 60 &&
+                characteristics != null &&
+                streamMap?.highSpeedVideoSizes?.any { size ->
+                    (size.width == targetSize.width && size.height == targetSize.height) ||
+                        (size.width == targetSize.height && size.height == targetSize.width)
+                } == true
 
-            // Constrained high-speed sessions strictly reject surfaces whose dimensions do
-            // not match the high-speed video configuration (such as the UI TextureView).
-            // Omit the viewfinder surface in high-speed mode so 60 FPS capture succeeds reliably.
-            val attachPreview = hasValidPreview && !highSpeed
+            // Constrained high-speed contract:
+            // 1. Prefer fixed [60, 60] without preview surface (safest across OEMs).
+            // 2. Only use variable [30, 60] when a matching-size preview surface is attached.
+            // 3. Otherwise fall back honestly to 30 fps regular session.
+            var effectiveResolved = resolved
+            var highSpeed = false
+            var attachPreview = hasValidPreview
+            var fpsRange: Range<Int>
 
-            val fpsRange = when {
-                highSpeed -> selectHighSpeedRange(characteristics!!, targetSize)
-                characteristics != null -> selectFpsRange(characteristics, resolved.fps)
-                else -> Range(resolved.fps, resolved.fps)
+            if (canUseHighSpeed) {
+                val fixedRange = selectHighSpeedRange(characteristics!!, targetSize, attachPreview = false)
+                if (fixedRange != null) {
+                    highSpeed = true
+                    attachPreview = false
+                    fpsRange = fixedRange
+                    effectiveResolved = resolved.copy(fpsMode = ResolvedVideoConfig.FPS_MODE_HIGH_SPEED)
+                } else {
+                    val dualSurfaceRange = if (hasValidPreview) {
+                        selectHighSpeedRange(characteristics, targetSize, attachPreview = true)
+                    } else {
+                        null
+                    }
+                    if (dualSurfaceRange != null) {
+                        highSpeed = true
+                        attachPreview = true
+                        fpsRange = dualSurfaceRange
+                        effectiveResolved = resolved.copy(fpsMode = ResolvedVideoConfig.FPS_MODE_HIGH_SPEED)
+                    } else {
+                        val fallbackFps = resolved.fps.coerceAtMost(30)
+                        Log.w(
+                            TAG,
+                            "no valid 60 fps high-speed range for ${targetSize.width}x${targetSize.height} " +
+                                "(preview=$hasValidPreview); falling back honestly to ${fallbackFps}fps",
+                        )
+                        effectiveResolved = resolved.copy(
+                            fps = fallbackFps,
+                            substituted = true,
+                            fpsMode = ResolvedVideoConfig.FPS_MODE_FALLBACK,
+                            notice = "60 fps isn't supported at ${targetSize.width}x${targetSize.height} on this camera. Using $fallbackFps fps instead.",
+                        )
+                        fpsRange = selectFpsRange(characteristics, fallbackFps)
+                    }
+                }
+            } else if (resolved.fps >= 60 && !hasNormalAe60) {
+                val fallbackFps = resolved.fps.coerceAtMost(30)
+                Log.w(
+                    TAG,
+                    "60 fps unavailable for ${targetSize.width}x${targetSize.height} via normal AE or high-speed; " +
+                        "falling back honestly to ${fallbackFps}fps",
+                )
+                effectiveResolved = resolved.copy(
+                    fps = fallbackFps,
+                    substituted = true,
+                    fpsMode = ResolvedVideoConfig.FPS_MODE_FALLBACK,
+                    notice = "60 fps isn't supported at ${targetSize.width}x${targetSize.height} on this camera. Using $fallbackFps fps instead.",
+                )
+                fpsRange = characteristics?.let { selectFpsRange(it, fallbackFps) } ?: Range(fallbackFps, fallbackFps)
+            } else {
+                effectiveResolved = resolved.copy(
+                    fpsMode = if (resolved.fpsMode == ResolvedVideoConfig.FPS_MODE_FALLBACK) {
+                        ResolvedVideoConfig.FPS_MODE_FALLBACK
+                    } else {
+                        ResolvedVideoConfig.FPS_MODE_NORMAL_AE
+                    },
+                )
+                fpsRange = characteristics?.let { selectFpsRange(it, effectiveResolved.fps) }
+                    ?: Range(effectiveResolved.fps, effectiveResolved.fps)
             }
+            activeConfig = effectiveResolved
+            sessionRequest = SessionRequest(targetSurface, targetSize, effectiveResolved, onError)
+
+            val preferFastIsp = effectiveResolved.fps >= 60
 
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                 addTarget(targetSurface)
@@ -630,15 +735,15 @@ class CameraController(private val context: Context) {
                 if (torchEnabled) {
                     set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
                 }
-                // Minimize video noise: high quality noise reduction, edge enhancement, and hot pixel correction
+                // At >= 60 fps, prefer FAST ISP modes instead of HIGH_QUALITY so the ISP never throttles below 60 fps.
                 if (characteristics != null) {
-                    resolveNoiseReductionMode(characteristics)?.let { mode ->
+                    resolveNoiseReductionMode(characteristics, preferFast = preferFastIsp)?.let { mode ->
                         set(CaptureRequest.NOISE_REDUCTION_MODE, mode)
                     }
-                    resolveEdgeMode(characteristics)?.let { mode ->
+                    resolveEdgeMode(characteristics, preferFast = preferFastIsp)?.let { mode ->
                         set(CaptureRequest.EDGE_MODE, mode)
                     }
-                    resolveHotPixelMode(characteristics)?.let { mode ->
+                    resolveHotPixelMode(characteristics, preferFast = preferFastIsp)?.let { mode ->
                         set(CaptureRequest.HOT_PIXEL_MODE, mode)
                     }
                     // Hardware face detection: route ISP AF/AE to user's face in front of camera
@@ -713,11 +818,11 @@ class CameraController(private val context: Context) {
                         }
                         Log.i(
                             TAG,
-                            "streaming ${targetSize.width}x${targetSize.height}@${resolved.fps} " +
-                                "(${resolved.bitrate}bps, fpsRange=$fpsRange, highSpeed=$highSpeed, preview=$attachPreview) " +
+                            "streaming ${targetSize.width}x${targetSize.height}@${effectiveResolved.fps} " +
+                                "(${effectiveResolved.bitrate}bps, fpsRange=$fpsRange, highSpeed=$highSpeed, mode=${effectiveResolved.fpsMode}, preview=$attachPreview) " +
                                 "camera=${camera.id}",
                         )
-                        onStarted(resolved)
+                        onStarted(effectiveResolved)
                     } catch (t: Throwable) {
                         Log.e(TAG, "setRepeatingRequest failed", t)
                         onError("The camera started but the video stream didn't. Try stopping and starting again.")
@@ -725,13 +830,13 @@ class CameraController(private val context: Context) {
                 }
 
                 override fun onConfigureFailed(configured: CameraCaptureSession) {
-                    if (attachPreview) {
+                    if (attachPreview && !highSpeed) {
                         Log.w(TAG, "createCaptureSession failed with preview surface; retrying with encoder target only")
                         createSession(
                             camera = camera,
                             targetSurface = targetSurface,
                             targetSize = targetSize,
-                            resolved = resolved,
+                            resolved = effectiveResolved,
                             onStarted = onStarted,
                             onError = onError,
                             previewSurface = null,
@@ -742,12 +847,17 @@ class CameraController(private val context: Context) {
                     }
                     if (highSpeed) {
                         Log.w(TAG, "constrained high-speed session failed for ${targetSize.width}x${targetSize.height}; falling back to regular session")
-                        val fallbackFps = resolved.fps.coerceAtMost(30)
+                        val fallbackFps = effectiveResolved.fps.coerceAtMost(30)
                         createSession(
                             camera = camera,
                             targetSurface = targetSurface,
                             targetSize = targetSize,
-                            resolved = resolved.copy(fps = fallbackFps, substituted = true),
+                            resolved = effectiveResolved.copy(
+                                fps = fallbackFps,
+                                substituted = true,
+                                fpsMode = ResolvedVideoConfig.FPS_MODE_FALLBACK,
+                                notice = "60 fps high-speed capture isn't supported at ${targetSize.width}x${targetSize.height}. Using $fallbackFps fps instead.",
+                            ),
                             onStarted = onStarted,
                             onError = onError,
                             previewSurface = previewSurface,
@@ -770,12 +880,17 @@ class CameraController(private val context: Context) {
                     camera.createConstrainedHighSpeedCaptureSession(surfaces, stateCallback, handler)
                 } catch (hsErr: Throwable) {
                     Log.w(TAG, "createConstrainedHighSpeedCaptureSession threw ${hsErr.javaClass.simpleName}; falling back to regular session", hsErr)
-                    val fallbackFps = resolved.fps.coerceAtMost(30)
+                    val fallbackFps = effectiveResolved.fps.coerceAtMost(30)
                     createSession(
                         camera = camera,
                         targetSurface = targetSurface,
                         targetSize = targetSize,
-                        resolved = resolved.copy(fps = fallbackFps, substituted = true),
+                        resolved = effectiveResolved.copy(
+                            fps = fallbackFps,
+                            substituted = true,
+                            fpsMode = ResolvedVideoConfig.FPS_MODE_FALLBACK,
+                            notice = "60 fps high-speed capture isn't supported at ${targetSize.width}x${targetSize.height}. Using $fallbackFps fps instead.",
+                        ),
                         onStarted = onStarted,
                         onError = onError,
                         previewSurface = previewSurface,
@@ -947,7 +1062,9 @@ class CameraController(private val context: Context) {
         val activeSession = session
         val range = if (activeSession is CameraConstrainedHighSpeedCaptureSession && characteristics != null) {
             val size = sessionRequest?.targetSize
-            if (size != null) selectHighSpeedRange(characteristics, size) else Range(fps, fps)
+            val hasPreview = previewSurface != null && previewSurface!!.isValid
+            (if (size != null) selectHighSpeedRange(characteristics, size, attachPreview = hasPreview) else null)
+                ?: Range(fps, fps)
         } else {
             characteristics?.let { selectFpsRange(it, fps) } ?: Range(fps, fps)
         }
@@ -1066,25 +1183,20 @@ class CameraController(private val context: Context) {
     fun maxFpsForSize(cameraId: String, width: Int, height: Int): Int {
         val characteristics = getCharacteristics(cameraId) ?: return 30
         val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return 30
-        val size = Size(width, height)
-        val durationNs = map.getOutputMinFrameDuration(SurfaceTexture::class.java, size)
-            .takeIf { it > 0 }
-            ?: map.getOutputMinFrameDuration(android.media.MediaRecorder::class.java, size)
-        val fpsFromDuration = if (durationNs > 0) (1_000_000_000L / durationNs).toInt() else 30
-
+        val durationNs = CameraCapabilityProbe.minFrameDurationForSize(map, width, height)
         val aeRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
         val aeMax = aeRanges?.maxOfOrNull { it.upper } ?: 30
-
-        val hsRanges = runCatching { map.getHighSpeedVideoFpsRangesFor(size) }.getOrNull()
-        val hsMax = hsRanges?.maxOfOrNull { it.upper } ?: 0
-
-        return maxOf(minOf(fpsFromDuration, aeMax), hsMax, if (aeMax >= 60) 60 else 30)
+        val hsPairs = CameraCapabilityProbe.highSpeedRangesForSize(map, width, height)
+        return CameraCapabilityProbe.computeMaxFpsForSize(durationNs, aeMax, hsPairs)
     }
 
     companion object {
         const val MAX_VIDEO_WIDTH = 3840
         const val MAX_VIDEO_HEIGHT = 2160
         const val TAG = "CameraController"
+
+        internal fun supportsNormalAe60ForDuration(aeMaxFps: Int, minFrameDurationNs: Long): Boolean =
+            aeMaxFps >= 60 && minFrameDurationNs in 1L..CameraCapabilityProbe.MAX_60FPS_FRAME_DURATION_NS
 
         private fun identityColorTransform(): ColorSpaceTransform =
             ColorSpaceTransform(intArrayOf(1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1))
@@ -1107,30 +1219,34 @@ class CameraController(private val context: Context) {
 
         fun kelvinToRggb(kelvin: Int): RggbChannelVector = kelvinToColorGains(kelvin).toRggbVector()
 
-        fun selectHighSpeedRangeFromPairs(ranges: List<Pair<Int, Int>>): Pair<Int, Int> {
-            if (ranges.isEmpty()) return 30 to 120
+        /**
+         * Selects a valid 60 fps constrained high-speed range per Camera2 contract:
+         * - When [attachPreview] is false (single encoder surface), ONLY fixed `[60, 60]` is valid.
+         * - When [attachPreview] is true (matching preview + encoder surface), variable `[30, 60]`
+         *   (or highest-lower `upper == 60`) is allowed if `[60, 60]` is absent.
+         * - Never selects 120/240 fps slow-motion ranges for a 60 fps encoder; returns `null` so
+         *   the caller falls back honestly to 30 fps.
+         */
+        fun selectHighSpeedRangeFromPairs(
+            ranges: List<Pair<Int, Int>>,
+            attachPreview: Boolean = false,
+        ): Pair<Int, Int>? {
+            if (ranges.isEmpty()) return null
 
-            // 1. Exact fixed [60, 60]
+            // 1. Exact fixed [60, 60] is valid with or without a preview surface.
             ranges.firstOrNull { it.first == 60 && it.second == 60 }?.let { return it }
 
-            // 2. Variable [30, 60] (or any upper == 60, preferring highest lower <= 60)
-            val upper60 = ranges.filter { it.second == 60 }
-            if (upper60.isNotEmpty()) {
-                return upper60.firstOrNull { it.first == 30 }
-                    ?: upper60.maxByOrNull { it.first }!!
+            // 2. Variable [min, 60] (e.g. [30, 60]) is only valid when a matching preview surface is attached.
+            if (attachPreview) {
+                val upper60 = ranges.filter { it.second == 60 }
+                if (upper60.isNotEmpty()) {
+                    return upper60.firstOrNull { it.first == 30 }
+                        ?: upper60.maxByOrNull { it.first }
+                }
             }
 
-            // 3. Any range supporting >= 60: pick lowest upper >= 60 (e.g. 120 over 240),
-            // preferring variable lower == 30 (e.g. [30, 120] over [120, 120]) for indoor AE headroom.
-            val atLeast60 = ranges.filter { it.second >= 60 }
-            if (atLeast60.isNotEmpty()) {
-                val minUpper = atLeast60.minOf { it.second }
-                val candidates = atLeast60.filter { it.second == minUpper }
-                return candidates.firstOrNull { it.first == 30 }
-                    ?: candidates.minByOrNull { it.first }!!
-            }
-
-            return ranges.maxByOrNull { it.second } ?: (30 to 120)
+            // Never feed 120/240 fps high-speed ranges into a 60 fps encoder.
+            return null
         }
 
         fun selectFpsRangeFromPairs(ranges: List<Pair<Int, Int>>, targetFps: Int): Pair<Int, Int> {
@@ -1182,22 +1298,55 @@ class CameraController(private val context: Context) {
             else -> CaptureRequest.CONTROL_AF_MODE_OFF
         }
 
-        fun resolveNoiseReductionModeFromModes(modes: IntArray): Int? = when {
-            modes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) -> CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
-            modes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) -> CaptureRequest.NOISE_REDUCTION_MODE_FAST
-            else -> null
+        fun resolveNoiseReductionModeFromModes(
+            modes: IntArray,
+            preferFast: Boolean = false,
+        ): Int? = if (preferFast) {
+            when {
+                modes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) -> CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                modes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
+                else -> null
+            }
+        } else {
+            when {
+                modes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) -> CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                modes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) -> CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                else -> null
+            }
         }
 
-        fun resolveEdgeModeFromModes(modes: IntArray): Int? = when {
-            modes.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY) -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
-            modes.contains(CaptureRequest.EDGE_MODE_FAST) -> CaptureRequest.EDGE_MODE_FAST
-            else -> null
+        fun resolveEdgeModeFromModes(
+            modes: IntArray,
+            preferFast: Boolean = false,
+        ): Int? = if (preferFast) {
+            when {
+                modes.contains(CaptureRequest.EDGE_MODE_FAST) -> CaptureRequest.EDGE_MODE_FAST
+                modes.contains(CaptureRequest.EDGE_MODE_OFF) -> CaptureRequest.EDGE_MODE_OFF
+                else -> null
+            }
+        } else {
+            when {
+                modes.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY) -> CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                modes.contains(CaptureRequest.EDGE_MODE_FAST) -> CaptureRequest.EDGE_MODE_FAST
+                else -> null
+            }
         }
 
-        fun resolveHotPixelModeFromModes(modes: IntArray): Int? = when {
-            modes.contains(CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY) -> CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
-            modes.contains(CaptureRequest.HOT_PIXEL_MODE_FAST) -> CaptureRequest.HOT_PIXEL_MODE_FAST
-            else -> null
+        fun resolveHotPixelModeFromModes(
+            modes: IntArray,
+            preferFast: Boolean = false,
+        ): Int? = if (preferFast) {
+            when {
+                modes.contains(CaptureRequest.HOT_PIXEL_MODE_FAST) -> CaptureRequest.HOT_PIXEL_MODE_FAST
+                modes.contains(CaptureRequest.HOT_PIXEL_MODE_OFF) -> CaptureRequest.HOT_PIXEL_MODE_OFF
+                else -> null
+            }
+        } else {
+            when {
+                modes.contains(CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY) -> CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY
+                modes.contains(CaptureRequest.HOT_PIXEL_MODE_FAST) -> CaptureRequest.HOT_PIXEL_MODE_FAST
+                else -> null
+            }
         }
 
         fun resolveFaceDetectModeFromModes(modes: IntArray): Int? = when {

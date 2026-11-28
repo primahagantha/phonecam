@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -67,6 +68,7 @@ data class SessionState(
     val requestedBitrate: Int? = null,
     val actualResolution: String? = null,
     val actualFps: Int? = null,
+    val actualFpsMode: String? = null,
     val bitrate: Int = 0,
     val mirror: Boolean = false,
     val rotation: Int = 0,
@@ -431,6 +433,21 @@ class StreamSession(
      */
     private var controlReaderJob: Job? = null
 
+    private sealed class SessionCommand {
+        data class Desktop(val generation: Long, val message: DesktopMessage) : SessionCommand()
+        data class LocalVideo(val resolution: String, val fps: Int?) : SessionCommand()
+    }
+
+    /**
+     * Serialized worker for heavy commands (`SetVideo`, `SetCamera`, `StartStream`, `StopStream`,
+     * local UI video switches) so `controlReaderJob` never stalls behind `stopStreaming()` /
+     * `drainThread.join(500L)` and `DesktopMessage.Ping` always replies immediately.
+     */
+    private val commandChannel = Channel<SessionCommand>(Channel.UNLIMITED)
+    private var commandWorkerJob: Job? = null
+    @Volatile
+    private var controlGeneration: Long = 0L
+
     private var statsJob: Job? = null
     private var restartJob: Job? = null
     private var streamingJob: Job? = null
@@ -598,6 +615,9 @@ class StreamSession(
         disconnect(notifyPeer = true)
         searchJob?.cancel()
         searchJob = null
+        commandWorkerJob?.cancel()
+        commandWorkerJob = null
+        commandChannel.close()
         discovery.stop()
         scope.cancel()
     }
@@ -1115,8 +1135,28 @@ class StreamSession(
                 antiFlicker = current.antiFlicker,
                 orientation = reportedOrientation,
                 audioSampleRate = audioStreamer.activeSampleRate,
+                actualFpsMode = current.actualFpsMode,
             ),
         )
+    }
+
+    private fun ensureCommandWorker() {
+        if (commandWorkerJob?.isActive == true) return
+        commandWorkerJob = scope.launch {
+            for (cmd in commandChannel) {
+                when (cmd) {
+                    is SessionCommand.Desktop -> {
+                        if (cmd.generation != controlGeneration) continue
+                        runCatching { handleDesktopMessage(cmd.message) }
+                            .onFailure { Log.w("command ${cmd.message.javaClass.simpleName} failed: ${it.javaClass.simpleName}") }
+                    }
+                    is SessionCommand.LocalVideo -> {
+                        runCatching { applyVideoSelection(cmd.resolution, cmd.fps, requestedBitrate = null) }
+                            .onFailure { Log.w("local video change failed: ${it.javaClass.simpleName}") }
+                    }
+                }
+            }
+        }
     }
 
     private fun startControlLoop() {
@@ -1124,6 +1164,8 @@ class StreamSession(
         // A second reader on the same socket would race the first for frames;
         // one reader per control connection, replaced only by cancelling.
         stopControlReader()
+        val generation = ++controlGeneration
+        ensureCommandWorker()
         controlReaderJob = scope.launch {
             try {
                 while (isActive && connection.isOpen) {
@@ -1134,7 +1176,13 @@ class StreamSession(
                         Log.d("ignoring unknown control message (${payload.size} bytes)")
                         continue
                     }
-                    handleDesktopMessage(message)
+                    // Fast path: reply to Ping immediately without waiting behind synchronous
+                    // stopStreaming() / encoder drainThread.join(500L) / camera teardown.
+                    if (message is DesktopMessage.Ping) {
+                        sendPong(message.serverNonce)
+                    } else {
+                        commandChannel.trySend(SessionCommand.Desktop(generation, message))
+                    }
                 }
             } catch (t: Throwable) {
                 // Only a reader that is still wanted may report the loss; one
@@ -1157,6 +1205,7 @@ class StreamSession(
      * is the reader's guard against reporting a close it did not experience.
      */
     private fun stopControlReader() {
+        controlGeneration++
         controlReaderJob?.cancel()
         controlReaderJob = null
     }
@@ -1438,23 +1487,37 @@ class StreamSession(
 
     private fun applyVideoRequest(message: DesktopMessage.SetVideo) {
         val requestedFps = message.fps.takeIf { it > 0 }
+        val requestedBitrate = message.bitrate.takeIf { it > 0 }
+        applyVideoSelection(
+            resolution = message.resolution,
+            fps = requestedFps,
+            requestedBitrate = requestedBitrate,
+        )
+    }
+
+    private fun applyVideoSelection(
+        resolution: String,
+        fps: Int?,
+        requestedBitrate: Int?,
+    ) {
         _state.value = _state.value.copy(
-            requestedResolution = message.resolution,
-            requestedFps = requestedFps,
-            requestedBitrate = message.bitrate,
+            requestedResolution = resolution,
+            requestedFps = fps,
+            requestedBitrate = requestedBitrate,
         )
         sendState()
 
         if (!_state.value.isStreaming) return
         val cameraId = _state.value.selectedCameraId ?: return
         val resolved = VideoConfigResolver.resolve(
-            requestedResolution = message.resolution,
-            requestedFps = requestedFps,
-            requestedBitrate = message.bitrate,
+            requestedResolution = resolution,
+            requestedFps = fps,
+            requestedBitrate = requestedBitrate,
             supportedSizes = camera.supportedSizes(cameraId),
             supportedFps = camera.supportedFrameRates(cameraId),
             highSpeedSizes = camera.highSpeedSizes(cameraId),
             supportsNormalAe60 = camera.supportsNormalAe60(cameraId),
+            resolutionMaxFps = camera.resolutionMaxFps(cameraId),
         )
         val actualParsed = _state.value.actualResolution?.let {
             VideoPreset.parseResolution(it)
@@ -1462,17 +1525,19 @@ class StreamSession(
         val sameResolution = actualParsed != null &&
             resolved.width == actualParsed.first &&
             resolved.height == actualParsed.second
+        val sameFps = resolved.fps == _state.value.actualFps
+        val wantsHighSpeed = resolved.fpsMode == ResolvedVideoConfig.FPS_MODE_HIGH_SPEED
+        val sameSessionMode = wantsHighSpeed == camera.isHighSpeedSession
 
-        if (sameResolution) {
-            if (resolved.fps != _state.value.actualFps) {
-                camera.setFrameRate(resolved.fps)
-            }
+        // Only take the in-place fast path for bitrate-only changes.
+        // Whenever FPS or session mode (normal AE vs constrained high-speed) changes,
+        // restart encoder + Camera2 session (keeping TCP video channel open) so H264Encoder
+        // gets exact KEY_FRAME_RATE / KEY_CAPTURE_RATE and CameraController builds the right session.
+        if (sameResolution && sameFps && sameSessionMode) {
             encoder?.updateBitrate(resolved.bitrate)
             _state.value = _state.value.copy(
-                actualFps = resolved.fps,
                 bitrate = resolved.bitrate,
                 notice = resolved.notice,
-                // A substitution, so it goes back to the default heading.
                 noticeKind = NoticeKind.Substitution,
             )
             sendState()
@@ -1719,6 +1784,7 @@ class StreamSession(
                         supportedFps = fps,
                         highSpeedSizes = camera.highSpeedSizes(cameraId),
                         supportsNormalAe60 = camera.supportsNormalAe60(cameraId),
+                        resolutionMaxFps = camera.resolutionMaxFps(cameraId),
                     )
                 }.getOrElse { error ->
                     Log.e("camera configuration failed", error)
@@ -1780,15 +1846,23 @@ class StreamSession(
                             cameraStartFailures = 0
                             camera.setAntibandingMode(_state.value.antiFlicker)
                             val appliedRes = "${applied.width}x${applied.height}"
-                            val subNotice = if (wasSubstituted && applied.notice == null) {
-                                "Using ${encWidth}x${encHeight} (hardware encoder limit)."
+                            val encoderNotice = if (wasSubstituted) {
+                                "Using ${encWidth}x${encHeight}@${encFps} fps (hardware encoder limit)."
                             } else {
-                                applied.notice
+                                null
+                            }
+                            val subNotice = applied.notice ?: encoderNotice ?: resolved.notice
+                            val effectiveFpsMode = when {
+                                applied.fpsMode == ResolvedVideoConfig.FPS_MODE_FALLBACK -> ResolvedVideoConfig.FPS_MODE_FALLBACK
+                                wasSubstituted && encFps < resolved.fps -> ResolvedVideoConfig.FPS_MODE_FALLBACK
+                                resolved.fpsMode == ResolvedVideoConfig.FPS_MODE_FALLBACK -> ResolvedVideoConfig.FPS_MODE_FALLBACK
+                                else -> applied.fpsMode
                             }
                             _state.value = _state.value.copy(
                                 phase = SessionState.Phase.STREAMING,
                                 actualResolution = appliedRes,
                                 actualFps = applied.fps,
+                                actualFpsMode = effectiveFpsMode,
                                 bitrate = applied.bitrate,
                                 notice = subNotice,
                                 // A substitution, so it goes back to the default heading.
@@ -1863,6 +1937,7 @@ class StreamSession(
         _state.value = _state.value.afterStreamStopped(control?.isOpen == true).copy(
             actualResolution = null,
             actualFps = null,
+            actualFpsMode = null,
             streamFps = 0.0,
         )
 
@@ -1936,6 +2011,17 @@ class StreamSession(
         // its real resolution, once the camera is up; sending here as well would
         // tell the desktop "not streaming" for the moment in between.
         if (!wasStreaming) sendState()
+    }
+
+    /**
+     * Changes requested video resolution and/or frame rate from the Android UI.
+     *
+     * Serialized on the session command worker so it never blocks the main thread or
+     * races desktop commands, and syncs the resulting state back to Desktop via [sendState].
+     */
+    fun setVideoLocally(resolution: String, fps: Int?) {
+        ensureCommandWorker()
+        commandChannel.trySend(SessionCommand.LocalVideo(resolution, fps))
     }
 
     /**

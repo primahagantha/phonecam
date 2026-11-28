@@ -3,9 +3,13 @@ package com.phonecam.camera.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -28,9 +32,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.phonecam.camera.R
+import com.phonecam.camera.camera.VideoPreset
 import com.phonecam.camera.protocol.CameraInfo
 import com.phonecam.camera.session.SessionState
 import com.phonecam.camera.session.appliedScreenMode
@@ -68,17 +74,245 @@ fun CameraControlCard(
     }
 }
 
+internal data class ResolutionPillOption(
+    val wireValue: String,
+    val labelRes: Int,
+)
+
 /**
- * Output settings read-only summary driven by PhoneCam Desktop.
+ * Pure helper computing the interactive Resolution pill options for [camera]:
+ * `Auto`, plus supported tiers among `4K`, `1440p`, `1080p`, `720p`, `480p`.
  */
+internal fun availableResolutionPills(camera: CameraInfo?): List<ResolutionPillOption> {
+    val result = mutableListOf(ResolutionPillOption("auto", R.string.resolution_auto))
+    if (camera == null || camera.resolutions.isEmpty()) return result
+
+    val parsed = camera.resolutions.mapNotNull { raw ->
+        VideoPreset.parseResolution(raw)?.let { (w, h) ->
+            val lw = maxOf(w, h)
+            val lh = minOf(w, h)
+            Triple(lw, lh, "${lw}x$lh")
+        }
+    }.distinctBy { it.third }
+
+    fun findTier(targetH: Int, preferredW: Int): String? =
+        parsed.firstOrNull { it.first == preferredW && it.second == targetH }?.third
+            ?: parsed.firstOrNull { it.second == targetH }?.third
+
+    findTier(2160, 3840)?.let { result += ResolutionPillOption(it, R.string.resolution_4k) }
+    findTier(1440, 2560)?.let { result += ResolutionPillOption(it, R.string.resolution_1440p) }
+    findTier(1080, 1920)?.let { result += ResolutionPillOption(it, R.string.resolution_1080p) }
+    findTier(720, 1280)?.let { result += ResolutionPillOption(it, R.string.resolution_720p) }
+    findTier(480, 640)?.let { result += ResolutionPillOption(it, R.string.resolution_480p) }
+    return result
+}
+
+/**
+ * Maximum verified FPS for the currently selected resolution on [camera].
+ */
+internal fun maxFpsForSelectedResolution(camera: CameraInfo?, requestedResolution: String): Int {
+    if (camera == null) return 30
+    if (requestedResolution.equals("auto", ignoreCase = true)) {
+        return camera.resolutionMaxFps.values.maxOrNull() ?: camera.fps.maxOrNull() ?: 30
+    }
+    val parsed = VideoPreset.parseResolution(requestedResolution)
+    val key = if (parsed != null) "${maxOf(parsed.first, parsed.second)}x${minOf(parsed.first, parsed.second)}" else requestedResolution
+    return camera.resolutionMaxFps[key]
+        ?: camera.fps.maxOrNull()
+        ?: 30
+}
+
+/**
+ * Highest standard resolution tier on [camera] that supports at least 60 fps, or `null` if none.
+ */
+internal fun highest60FpsLabelRes(camera: CameraInfo?): Int? {
+    if (camera == null) return null
+    val max60Height = camera.resolutionMaxFps.entries
+        .filter { it.value >= 60 }
+        .mapNotNull { VideoPreset.parseResolution(it.key)?.let { (w, h) -> minOf(w, h) } }
+        .maxOrNull() ?: return null
+    return when {
+        max60Height >= 2160 -> R.string.resolution_4k
+        max60Height >= 1440 -> R.string.resolution_1440p
+        max60Height >= 1080 -> R.string.resolution_1080p
+        max60Height >= 720 -> R.string.resolution_720p
+        else -> R.string.resolution_480p
+    }
+}
+
+/**
+ * Interactive Output settings card: separate Resolution & Frame Rate pill selectors
+ * plus live desktop-synced picture settings summary.
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun OutputCard(state: SessionState, modifier: Modifier = Modifier) {
+fun OutputCard(
+    state: SessionState,
+    onSetVideo: (resolution: String, fps: Int?) -> Unit = { _, _ -> },
+    modifier: Modifier = Modifier,
+) {
+    val camera = state.activeCamera
+    val resolutionOptions = availableResolutionPills(camera)
+    val selectedRes = state.requestedResolution.ifBlank { "auto" }
+    val selectedResMaxFps = maxFpsForSelectedResolution(camera, selectedRes)
+    val cameraSupports60Anywhere = camera != null &&
+        (camera.fps.contains(60) || camera.resolutionMaxFps.values.any { it >= 60 })
+    val best60LabelRes = highest60FpsLabelRes(camera)
+
     SectionCard(
         title = stringResource(R.string.section_output),
-        subtitle = stringResource(R.string.settings_note),
+        subtitle = stringResource(R.string.video_controls_note),
         modifier = modifier,
     ) {
+        // --- Separate Resolution Pill Selector ---
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            SectionLabel(stringResource(R.string.control_resolution))
+            if (state.isStreaming && !state.actualResolution.isNullOrBlank()) {
+                Text(
+                    text = stringResource(
+                        R.string.output_active_badge,
+                        state.actualResolution,
+                    ),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = PhoneCamStudioTheme.colors.live,
+                )
+            }
+        }
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            resolutionOptions.forEach { option ->
+                val isSelected = selectedRes.equals(option.wireValue, ignoreCase = true)
+                VideoSelectPill(
+                    label = stringResource(option.labelRes),
+                    selected = isSelected,
+                    enabled = true,
+                    onClick = {
+                        if (!isSelected) {
+                            onSetVideo(option.wireValue, state.requestedFps)
+                        }
+                    },
+                )
+            }
+        }
+
+        // --- Separate Frame Rate Pill Selector ---
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            SectionLabel(stringResource(R.string.control_frame_rate))
+            if (state.isStreaming && state.actualFps != null) {
+                val fpsMismatch = state.requestedFps != null && state.actualFps != state.requestedFps
+                Text(
+                    text = stringResource(
+                        R.string.output_active_badge,
+                        stringResource(R.string.format_fps, state.actualFps),
+                    ),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = if (fpsMismatch) MaterialTheme.colorScheme.tertiary else PhoneCamStudioTheme.colors.live,
+                )
+            }
+        }
+        val fpsCandidates = listOf<Int?>(null, 24, 30, 60)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            fpsCandidates.forEach { fpsOption ->
+                val isSelected = state.requestedFps == fpsOption
+                val supported = when (fpsOption) {
+                    null -> true
+                    60 -> selectedResMaxFps >= 60
+                    else -> camera == null ||
+                        camera.fps.isEmpty() ||
+                        camera.fps.contains(fpsOption) ||
+                        selectedResMaxFps >= fpsOption
+                }
+                val label = if (fpsOption == null) {
+                    stringResource(R.string.fps_auto)
+                } else {
+                    stringResource(R.string.format_fps, fpsOption)
+                }
+                VideoSelectPill(
+                    label = label,
+                    selected = isSelected,
+                    enabled = supported,
+                    onClick = {
+                        if (supported && !isSelected) {
+                            onSetVideo(selectedRes, fpsOption)
+                        }
+                    },
+                )
+            }
+        }
+
+        if (selectedResMaxFps < 60) {
+            val hintText = if (cameraSupports60Anywhere && best60LabelRes != null) {
+                stringResource(R.string.fps_60_requires_lower_res, stringResource(best60LabelRes))
+            } else {
+                stringResource(R.string.fps_60_unavailable)
+            }
+            Hint(hintText)
+        }
+
+        Hairline()
         OutputSettings(state = state)
+    }
+}
+
+@Composable
+private fun VideoSelectPill(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val container = when {
+        selected -> MaterialTheme.colorScheme.primaryContainer
+        enabled -> MaterialTheme.colorScheme.surfaceVariant
+        else -> MaterialTheme.colorScheme.surface
+    }
+    val content = when {
+        selected -> MaterialTheme.colorScheme.onPrimaryContainer
+        enabled -> MaterialTheme.colorScheme.onSurface
+        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+    }
+    val borderColor = when {
+        selected -> MaterialTheme.colorScheme.primary
+        enabled -> MaterialTheme.colorScheme.outline
+        else -> MaterialTheme.colorScheme.outlineVariant
+    }
+
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = PhoneCamShapes.Chip,
+        color = container,
+        contentColor = content,
+        border = BorderStroke(if (selected) 1.5.dp else 1.dp, borderColor),
+        tonalElevation = 0.dp,
+        modifier = Modifier.heightIn(min = 48.dp),
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -144,6 +378,7 @@ private fun CameraPicker(
                 val reason = cameraUnavailableReason(context, camera)
                 CameraTile(
                     camera = camera,
+                    allCameras = cameras,
                     selected = selected,
                     enabled = reason == null,
                     onClick = { onSelect(camera.id) },
@@ -152,7 +387,7 @@ private fun CameraPicker(
         }
         cameras.forEach { camera ->
             cameraUnavailableReason(context, camera)?.let { reason ->
-                EmptyState(text = "${cameraLabel(context, camera)}: $reason")
+                EmptyState(text = "${cameraLabel(context, camera, cameras)}: $reason")
             }
         }
     }
@@ -161,13 +396,14 @@ private fun CameraPicker(
 @Composable
 private fun CameraTile(
     camera: CameraInfo,
+    allCameras: List<CameraInfo>,
     selected: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
     val context = LocalContext.current
     val icon = cameraIcon(camera)
-    val label = cameraLabel(context, camera)
+    val label = cameraLabel(context, camera, allCameras)
     val description = stringResource(
         if (selected) R.string.camera_switch_selected else R.string.camera_switch_action,
         label,

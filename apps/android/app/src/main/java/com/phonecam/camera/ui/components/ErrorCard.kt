@@ -86,7 +86,7 @@ fun ErrorCard(
             TextButton(
                 onClick = onRetry,
                 colors = ButtonDefaults.textButtonColors(
-                    contentColor = MaterialTheme.colorScheme.primary,
+                    contentColor = studio.actionText,
                 ),
             ) {
                 Text(stringResource(R.string.action_retry))
@@ -95,7 +95,7 @@ fun ErrorCard(
                 TextButton(
                     onClick = onSecondary,
                     colors = ButtonDefaults.textButtonColors(
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
                     ),
                 ) {
                     Text(secondaryLabel)
@@ -105,7 +105,7 @@ fun ErrorCard(
                 TextButton(
                     onClick = onReportIssue,
                     colors = ButtonDefaults.textButtonColors(
-                        contentColor = MaterialTheme.colorScheme.error,
+                        contentColor = studio.dangerText,
                     ),
                 ) {
                     Text(stringResource(R.string.action_report_github))

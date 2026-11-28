@@ -36,6 +36,8 @@ data class StudioColors(
     val dangerSurface: Color,
     val dangerBorder: Color,
     val dangerText: Color,
+    /** High-contrast WCAG AA (>6.5:1) accent colour for TextButtons & links on dark/light cards. */
+    val actionText: Color,
 )
 
 private val DefaultDarkStudioColors = StudioColors(
@@ -46,6 +48,7 @@ private val DefaultDarkStudioColors = StudioColors(
     dangerSurface = Color(0xFF2A1418),
     dangerBorder = Color(0xFF7F1D1D),
     dangerText = Color(0xFFFCA5A5),
+    actionText = Color(0xFF60A5FA),
 )
 
 private val LocalStudioColors = staticCompositionLocalOf { DefaultDarkStudioColors }
@@ -170,6 +173,7 @@ private fun phoneCamDarkStudioColors() = StudioColors(
     dangerSurface = colorResource(R.color.phonecam_error_container),
     dangerBorder = colorResource(R.color.phonecam_danger_border),
     dangerText = colorResource(R.color.phonecam_on_error_container),
+    actionText = colorResource(R.color.phonecam_inverse_primary),
 )
 
 @Composable
@@ -181,6 +185,7 @@ private fun phoneCamLightStudioColors() = StudioColors(
     dangerSurface = colorResource(R.color.phonecam_light_error_container),
     dangerBorder = colorResource(R.color.phonecam_light_danger_border),
     dangerText = colorResource(R.color.phonecam_light_on_error_container),
+    actionText = colorResource(R.color.phonecam_light_primary),
 )
 
 @Composable

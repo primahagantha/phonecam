@@ -66,7 +66,15 @@ class CameraCapabilityProbe(private val context: Context) {
             .distinct()
             .sortedByDescending { it.first.toLong() * it.second }
 
-        val fps = supportedFrameRates(map, characteristics)
+        val resolutionMaxFps = linkedMapOf<String, Int>()
+        for ((w, h) in offered) {
+            resolutionMaxFps["${w}x$h"] = maxFpsForSize(map, characteristics, w, h)
+        }
+        val highSpeed60Sizes = highSpeedSizesFor60(map)
+            .map { (w, h) -> if (w >= h) "${w}x$h" else "${h}x$w" }
+            .distinct()
+
+        val fps = supportedFrameRates(characteristics, resolutionMaxFps)
         val facing = when (characteristics.get(CameraCharacteristics.LENS_FACING)) {
             CameraCharacteristics.LENS_FACING_BACK -> "back"
             CameraCharacteristics.LENS_FACING_FRONT -> "front"
@@ -109,6 +117,8 @@ class CameraCapabilityProbe(private val context: Context) {
             minZoom = minZoom,
             maxZoom = maxZoom,
             orientationDegrees = sensorOrientation,
+            resolutionMaxFps = resolutionMaxFps,
+            highSpeedSizes = highSpeed60Sizes,
         )
     }
 
@@ -123,42 +133,35 @@ class CameraCapabilityProbe(private val context: Context) {
     }
 
     /**
-     * Frame rates are derived from AE target FPS ranges, which is what Camera2
-     * actually honours for a preview/record stream.
+     * Frame rates are derived strictly from AE target FPS ranges and verified
+     * per-size maximum FPS (never from a hardcoded 720p check or 120fps slow-mo range).
      */
     private fun supportedFrameRates(
-        map: StreamConfigurationMap,
         characteristics: CameraCharacteristics,
+        resolutionMaxFps: Map<String, Int>,
     ): List<Int> {
         val ranges = characteristics.get(
             CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
         )
-        val candidates = linkedSetOf<Int>()
-        ranges?.forEach { range ->
-            val upper = range.upper
-            if (upper in 1..120) candidates += upper
-            if (range.lower in 1..120) candidates += range.lower
-        }
+        val aePairs = ranges?.map { it.lower to it.upper } ?: emptyList()
+        return computeSupportedFrameRates(aePairs, resolutionMaxFps)
+    }
 
-        val interesting = listOf(24, 25, 30, 60)
-        val normal = interesting.filter { candidate -> candidates.any { it >= candidate } }
-
-        val highSpeedSupports60 = map.highSpeedVideoSizes?.any { size ->
-            map.getHighSpeedVideoFpsRangesFor(size)?.any { it.upper >= 60 } == true
-        } == true
-
-        val hz = map.getOutputMinFrameDuration(android.graphics.SurfaceTexture::class.java, Size(1280, 720))
-        val maxFpsFromDuration = if (hz > 0) (1_000_000_000L / hz).toInt() else 30
-
-        return (normal + if (highSpeedSupports60 || maxFpsFromDuration >= 60 || candidates.any { it >= 60 }) listOf(60) else emptyList())
-            .distinct()
-            .sorted()
-            .ifEmpty { listOf(30) }
+    private fun highSpeedSizesFor60(map: StreamConfigurationMap): List<Pair<Int, Int>> {
+        val sizes = map.highSpeedVideoSizes ?: return emptyList()
+        return sizes
+            .filter { size ->
+                runCatching {
+                    map.getHighSpeedVideoFpsRangesFor(size)?.any { it.upper == 60 } == true
+                }.getOrDefault(false)
+            }
+            .map { it.width to it.height }
     }
 
     /**
      * Calculates the maximum FPS supported for a specific video size on this camera,
-     * inspecting minimum frame duration from StreamConfigurationMap, AE ranges, and high-speed configurations.
+     * inspecting minimum frame duration from StreamConfigurationMap, AE ranges, and
+     * exact-60fps high-speed configurations.
      */
     fun maxFpsForSize(
         map: StreamConfigurationMap,
@@ -166,19 +169,11 @@ class CameraCapabilityProbe(private val context: Context) {
         width: Int,
         height: Int,
     ): Int {
-        val size = Size(width, height)
-        val durationNs = map.getOutputMinFrameDuration(android.graphics.SurfaceTexture::class.java, size)
-            .takeIf { it > 0 }
-            ?: map.getOutputMinFrameDuration(android.media.MediaRecorder::class.java, size)
-        val fpsFromDuration = if (durationNs > 0) (1_000_000_000L / durationNs).toInt() else 30
-
+        val durationNs = minFrameDurationForSize(map, width, height)
         val aeRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
         val aeMax = aeRanges?.maxOfOrNull { it.upper } ?: 30
-
-        val hsRanges = runCatching { map.getHighSpeedVideoFpsRangesFor(size) }.getOrNull()
-        val hsMax = hsRanges?.maxOfOrNull { it.upper } ?: 0
-
-        return maxOf(minOf(fpsFromDuration, aeMax), hsMax, if (aeMax >= 60) 60 else 30)
+        val hsPairs = highSpeedRangesForSize(map, width, height)
+        return computeMaxFpsForSize(durationNs, aeMax, hsPairs)
     }
 
     private fun encoderSizesContains(encoderSizes: List<Pair<Int, Int>>, size: Pair<Int, Int>): Boolean {
@@ -192,6 +187,92 @@ class CameraCapabilityProbe(private val context: Context) {
     fun hasHardwareH264Encoder(): Boolean = EncoderCapability.query().hardware
 
     companion object {
+        internal const val MAX_60FPS_FRAME_DURATION_NS = 16_666_667L
+
+        /**
+         * Reads the minimum frame duration in nanoseconds for [width]x[height]
+         * (trying both landscape and swapped orientations across SurfaceTexture and MediaRecorder).
+         */
+        internal fun minFrameDurationForSize(
+            map: StreamConfigurationMap,
+            width: Int,
+            height: Int,
+        ): Long {
+            val primary = Size(width, height)
+            val swapped = Size(height, width)
+            return map.getOutputMinFrameDuration(android.graphics.SurfaceTexture::class.java, primary)
+                .takeIf { it > 0L }
+                ?: map.getOutputMinFrameDuration(android.media.MediaRecorder::class.java, primary)
+                    .takeIf { it > 0L }
+                ?: map.getOutputMinFrameDuration(android.graphics.SurfaceTexture::class.java, swapped)
+                    .takeIf { it > 0L }
+                ?: map.getOutputMinFrameDuration(android.media.MediaRecorder::class.java, swapped)
+        }
+
+        internal fun highSpeedRangesForSize(
+            map: StreamConfigurationMap,
+            width: Int,
+            height: Int,
+        ): List<Pair<Int, Int>> {
+            val primary = Size(width, height)
+            val swapped = Size(height, width)
+            val ranges = runCatching { map.getHighSpeedVideoFpsRangesFor(primary) }.getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+                ?: runCatching { map.getHighSpeedVideoFpsRangesFor(swapped) }.getOrNull()
+                ?: return emptyList()
+            return ranges.map { it.lower to it.upper }
+        }
+
+        /**
+         * Pure per-size max FPS computation:
+         * - Normal AE max is `minOf(fpsFromMinFrameDuration, aeMax)`.
+         * - High-speed 60 fps is ONLY advertised when an actual `upper == 60` range exists
+         *   (never blindly feed 120/240 fps slow-motion ranges into a 60 fps encoder).
+         */
+        internal fun computeMaxFpsForSize(
+            minFrameDurationNs: Long,
+            aeMaxFps: Int,
+            highSpeedRangesForSize: List<Pair<Int, Int>>,
+        ): Int {
+            val fpsFromDuration = if (minFrameDurationNs > 0L) {
+                kotlin.math.round(1_000_000_000.0 / minFrameDurationNs).toInt()
+            } else {
+                30
+            }
+            val normalMax = minOf(fpsFromDuration, aeMaxFps).coerceAtLeast(1)
+            val hs60 = highSpeedRangesForSize.any { it.second == 60 }
+            return if (hs60) maxOf(normalMax, 60) else normalMax
+        }
+
+        /**
+         * Pure camera-wide supported frame rates `[24, 25, 30, 60]` derived from
+         * AE ranges + verified per-size `resolutionMaxFps`.
+         */
+        internal fun computeSupportedFrameRates(
+            aeRanges: List<Pair<Int, Int>>,
+            resolutionMaxFps: Map<String, Int>,
+        ): List<Int> {
+            val candidates = linkedSetOf<Int>()
+            aeRanges.forEach { (lower, upper) ->
+                if (upper in 1..120) candidates += upper
+                if (lower in 1..120) candidates += lower
+            }
+
+            val baseRates = listOf(24, 25, 30).filter { candidate ->
+                candidates.any { it >= candidate } ||
+                    (candidates.isEmpty() && resolutionMaxFps.values.any { it >= candidate })
+            }
+            val verified60 = if (resolutionMaxFps.isNotEmpty()) {
+                resolutionMaxFps.values.any { it >= 60 }
+            } else {
+                candidates.any { it >= 60 }
+            }
+            return (baseRates + if (verified60) listOf(60) else emptyList())
+                .distinct()
+                .sorted()
+                .ifEmpty { listOf(30) }
+        }
+
         /**
          * The camera list, probed once per process and shared.
          *

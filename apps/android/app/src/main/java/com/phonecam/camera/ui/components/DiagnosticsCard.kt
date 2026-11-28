@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -117,6 +118,7 @@ fun DiagnosticsCard(
         }
 
         if (showLog) {
+            val actionButtonColors = ButtonDefaults.textButtonColors(contentColor = studio.actionText)
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -129,6 +131,7 @@ fun DiagnosticsCard(
                     },
                     enabled = logLines.isNotEmpty(),
                     shape = PhoneCamShapes.Chip,
+                    colors = actionButtonColors,
                 ) {
                     Text(stringResource(R.string.action_copy_log))
                 }
@@ -136,6 +139,7 @@ fun DiagnosticsCard(
                     onClick = onClearLog,
                     enabled = logLines.isNotEmpty(),
                     shape = PhoneCamShapes.Chip,
+                    colors = actionButtonColors,
                 ) {
                     Text(stringResource(R.string.action_clear_log))
                 }
@@ -152,12 +156,14 @@ fun DiagnosticsCard(
                         reportCopied = true
                     },
                     shape = PhoneCamShapes.Chip,
+                    colors = actionButtonColors,
                 ) {
                     Text(stringResource(R.string.action_copy_report))
                 }
                 TextButton(
                     onClick = { shareReport(context, buildReport()) },
                     shape = PhoneCamShapes.Chip,
+                    colors = actionButtonColors,
                 ) {
                     Text(stringResource(R.string.action_send_report))
                 }
@@ -173,6 +179,7 @@ fun DiagnosticsCard(
                         runCatching { context.startActivity(intent) }
                     },
                     shape = PhoneCamShapes.Chip,
+                    colors = actionButtonColors,
                 ) {
                     Text(stringResource(R.string.action_report_github))
                 }

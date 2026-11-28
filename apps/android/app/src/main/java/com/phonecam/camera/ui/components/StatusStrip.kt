@@ -74,12 +74,12 @@ fun StudioTopBar(
             .statusBarsPadding(),
     ) {
         if (isLandscape) {
-            // Compact 44dp landscape studio bar: status pill + PC target + crisp Start/Stop.
+            // Compact 48dp landscape studio bar: status pill + PC target + accessible Start/Stop.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 44.dp)
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                    .heightIn(min = 48.dp)
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -174,7 +174,7 @@ fun SessionActionButton(
     if (isRunning) {
         OutlinedButton(
             onClick = onStop,
-            modifier = modifier.heightIn(min = 34.dp),
+            modifier = modifier.heightIn(min = 48.dp),
             shape = PhoneCamShapes.Chip,
             border = BorderStroke(1.dp, studio.dangerBorder),
             colors = ButtonDefaults.outlinedButtonColors(
@@ -201,7 +201,7 @@ fun SessionActionButton(
     } else {
         Button(
             onClick = onStart,
-            modifier = modifier.heightIn(min = 34.dp),
+            modifier = modifier.heightIn(min = 48.dp),
             shape = PhoneCamShapes.Chip,
             colors = ButtonDefaults.buttonColors(
                 containerColor = MaterialTheme.colorScheme.primary,

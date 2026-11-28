@@ -91,9 +91,34 @@ fun fpsLabel(context: Context, fps: Double): String {
 fun percentLabel(context: Context, value: Double): String =
     context.getString(R.string.format_dropped, value)
 
-/** A camera's human name, from the capability the desktop will also see. */
-fun cameraLabel(context: Context, camera: CameraInfo?): String {
+/**
+ * A camera's human name, disambiguating duplicate lenses that share the same
+ * [CameraInfo.facing] (e.g., `Back Main` / `Back #2 (ID 2)`, `Front Main` / `Front #2 (ID 3)`).
+ */
+fun cameraLabel(
+    context: Context,
+    camera: CameraInfo?,
+    allCameras: List<CameraInfo> = emptyList(),
+): String {
     if (camera == null) return context.getString(R.string.value_unknown)
+    val sameFacing = allCameras.filter { it.facing == camera.facing }
+    if (sameFacing.size > 1 && (camera.facing == "back" || camera.facing == "front" || camera.facing == "external")) {
+        val index = sameFacing.indexOfFirst { it.id == camera.id }
+        if (index == 0) {
+            return when (camera.facing) {
+                "back" -> context.getString(R.string.camera_back_main)
+                "front" -> context.getString(R.string.camera_front_main)
+                else -> context.getString(R.string.camera_external_main)
+            }
+        } else if (index > 0) {
+            val number = index + 1
+            return when (camera.facing) {
+                "back" -> context.getString(R.string.camera_back_numbered, number, camera.id)
+                "front" -> context.getString(R.string.camera_front_numbered, number, camera.id)
+                else -> context.getString(R.string.camera_external_numbered, number, camera.id)
+            }
+        }
+    }
     return when (camera.facing) {
         "back" -> context.getString(R.string.camera_back)
         "front" -> context.getString(R.string.camera_front)
@@ -114,7 +139,7 @@ fun cameraLabel(context: Context, camera: CameraInfo?): String {
 fun activeCameraLabel(context: Context, state: SessionState): String {
     val camera = state.activeCamera
     if (camera == null && !state.isStreaming) return context.getString(R.string.value_not_streaming)
-    return cameraLabel(context, camera)
+    return cameraLabel(context, camera, state.capabilities)
 }
 
 /**

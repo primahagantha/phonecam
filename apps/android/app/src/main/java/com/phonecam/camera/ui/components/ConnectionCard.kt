@@ -206,6 +206,7 @@ private fun DiscoveryBlock(
             onClick = onSearch,
             enabled = state.search != SearchState.Searching,
             shape = PhoneCamShapes.Chip,
+            colors = ButtonDefaults.textButtonColors(contentColor = studio.actionText),
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
         ) {
             Icon(
@@ -383,10 +384,12 @@ private fun ManualAddressRow(onConnect: (String, Int) -> Unit) {
     var port by rememberSaveable { mutableStateOf(Proto.SERVICE_PORT.toString()) }
     var problem by rememberSaveable { mutableStateOf<Int?>(null) }
 
+    val studio = PhoneCamStudioTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         TextButton(
             onClick = { expanded = !expanded },
             shape = PhoneCamShapes.Chip,
+            colors = ButtonDefaults.textButtonColors(contentColor = studio.actionText),
             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
         ) {
             Text(

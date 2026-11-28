@@ -37,6 +37,7 @@ object SessionIntents {
     const val ACTION_CONNECT_TOKEN = "com.phonecam.camera.action.CONNECT_TOKEN"
     const val ACTION_REFRESH_CAPABILITIES = "com.phonecam.camera.action.REFRESH_CAPABILITIES"
     const val ACTION_SELECT_CAMERA = "com.phonecam.camera.action.SELECT_CAMERA"
+    const val ACTION_SET_VIDEO = "com.phonecam.camera.action.SET_VIDEO"
     const val ACTION_ACKNOWLEDGE_NOTICE = "com.phonecam.camera.action.ACKNOWLEDGE_NOTICE"
 
     /**
@@ -57,6 +58,8 @@ object SessionIntents {
     const val EXTRA_TOKEN = "token"
     const val EXTRA_SERVER_ID = "serverId"
     const val EXTRA_CAMERA = "camera"
+    const val EXTRA_RESOLUTION = "resolution"
+    const val EXTRA_FPS = "fps"
     const val EXTRA_STOP_REASON = "stopReason"
     const val EXTRA_PREVIEW_ENABLED = "previewEnabled"
     const val EXTRA_INTERNAL_TOKEN = "com.phonecam.camera.extra.INTERNAL_TOKEN"
@@ -126,6 +129,13 @@ object SessionIntents {
     /** [facingOrId] is a facing (`"back"` / `"front"`) or a camera id (§6.2 vocabulary). */
     fun selectCamera(context: Context, facingOrId: String): Intent =
         intent(context, ACTION_SELECT_CAMERA) { putExtra(EXTRA_CAMERA, facingOrId) }
+
+    /** Changes target resolution (`"auto"` or `"WxH"`) and/or frame rate (`null` for auto) from the phone UI. */
+    fun setVideo(context: Context, resolution: String, fps: Int?): Intent =
+        intent(context, ACTION_SET_VIDEO) {
+            putExtra(EXTRA_RESOLUTION, resolution)
+            putExtra(EXTRA_FPS, fps ?: -1)
+        }
 
     fun acknowledgeNotice(context: Context): Intent = intent(context, ACTION_ACKNOWLEDGE_NOTICE)
 

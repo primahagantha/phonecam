@@ -92,6 +92,7 @@ sealed class PhoneMessage {
         val antiFlicker: String = "auto",
         val orientation: Int? = null,
         val audioSampleRate: Int? = null,
+        val actualFpsMode: String? = null,
     ) : PhoneMessage()
 
     @Serializable
@@ -139,6 +140,8 @@ data class CameraInfo(
     val minZoom: Float,
     val maxZoom: Float,
     val orientationDegrees: Int,
+    val resolutionMaxFps: Map<String, Int> = emptyMap(),
+    val highSpeedSizes: List<String> = emptyList(),
 )
 
 /** Desktop → phone commands. Unknown types are ignored, never fatal. */

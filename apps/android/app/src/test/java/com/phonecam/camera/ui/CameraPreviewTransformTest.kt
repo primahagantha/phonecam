@@ -59,6 +59,8 @@ class CameraPreviewTransformTest {
         )
         assertNotNull(matrix4)
 
+        // Camera2 SurfaceTexture BufferQueue already applies sensorOrientation into ROTATION_0,
+        // so displayRotation=0 requires netRotation=0 and identity scale when buffer matches view.
         val calc0 = calculatePreviewTransform(
             sensorOrientation = 90,
             displayRotationDegrees = 0,
@@ -66,17 +68,18 @@ class CameraPreviewTransformTest {
             viewWidth = 1080,
             viewHeight = 1920,
         )
-        assertEquals(90, calc0.netRotation)
-        assertEquals(1920f / 1080f, calc0.scaleX, delta)
-        assertEquals(1080f / 1920f, calc0.scaleY, delta)
+        assertEquals(0, calc0.netRotation)
+        assertEquals(1.0f, calc0.scaleX, delta)
+        assertEquals(1.0f, calc0.scaleY, delta)
     }
 
     // =========================================================================
     // 2. Rear Camera (sensorOrientation = 90°, mirror = false)
+    //    Camera2 TextureView contract: rotate solely by -displayRotationDegrees!
     // =========================================================================
 
     @Test
-    fun `rear camera in portrait mode 0 deg applies aspect compensation scale`() {
+    fun `rear camera in portrait mode 0 deg needs zero extra rotation`() {
         val viewWidth = 1080
         val viewHeight = 2400
 
@@ -88,21 +91,18 @@ class CameraPreviewTransformTest {
             viewHeight = viewHeight,
         )
 
-        // Net rotation: (90 - 0 + 360) % 360 = 90°
-        assertEquals(90, calc.netRotation)
+        assertEquals(0, calc.netRotation)
         assertFalse(calc.mirror)
         assertEquals(540f, calc.centerX, delta)
         assertEquals(1200f, calc.centerY, delta)
-
-        // Swapping W & H requires scaleX = H/W and scaleY = W/H around center
-        assertEquals(viewHeight.toFloat() / viewWidth.toFloat(), calc.scaleX, delta)
-        assertEquals(viewWidth.toFloat() / viewHeight.toFloat(), calc.scaleY, delta)
+        assertEquals(1.0f, calc.scaleX, delta)
+        assertEquals(1.0f, calc.scaleY, delta)
     }
 
     @Test
-    fun `rear camera in landscape mode 90 deg requires no aspect scale`() {
-        val viewWidth = 2400
-        val viewHeight = 1080
+    fun `rear camera in landscape mode 90 deg rotates 270 deg with aspect compensation`() {
+        val viewWidth = 1280
+        val viewHeight = 720
 
         val calc = calculatePreviewTransform(
             sensorOrientation = 90,
@@ -110,19 +110,22 @@ class CameraPreviewTransformTest {
             mirror = false,
             viewWidth = viewWidth,
             viewHeight = viewHeight,
+            bufferWidth = 1280,
+            bufferHeight = 720,
+            scaleMode = PreviewScaleMode.FitCenter,
         )
 
-        // Net rotation: (90 - 90 + 360) % 360 = 0°
-        assertEquals(0, calc.netRotation)
+        // Net rotation: (-90 + 360) % 360 = 270° (never double-counts sensorOrientation!)
+        assertEquals(270, calc.netRotation)
         assertFalse(calc.mirror)
 
-        // When net rotation is 0, scaling is exactly 1.0 (no distortion)
-        assertEquals(1.0f, calc.scaleX, delta)
-        assertEquals(1.0f, calc.scaleY, delta)
+        // Natural portrait BufferQueue frame (720x1280) rotated 270° fills 1280x720 1:1 edge-to-edge.
+        assertEquals(720f / 1280f, calc.scaleX, delta)
+        assertEquals(1280f / 720f, calc.scaleY, delta)
     }
 
     @Test
-    fun `rear camera in reverse portrait mode 180 deg applies aspect compensation scale`() {
+    fun `rear camera in reverse portrait mode 180 deg rotates 180 deg`() {
         val viewWidth = 1080
         val viewHeight = 2400
 
@@ -134,18 +137,16 @@ class CameraPreviewTransformTest {
             viewHeight = viewHeight,
         )
 
-        // Net rotation: (90 - 180 + 360) % 360 = 270°
-        assertEquals(270, calc.netRotation)
+        assertEquals(180, calc.netRotation)
         assertFalse(calc.mirror)
-
-        assertEquals(viewHeight.toFloat() / viewWidth.toFloat(), calc.scaleX, delta)
-        assertEquals(viewWidth.toFloat() / viewHeight.toFloat(), calc.scaleY, delta)
+        assertEquals(1.0f, calc.scaleX, delta)
+        assertEquals(1.0f, calc.scaleY, delta)
     }
 
     @Test
-    fun `rear camera in reverse landscape mode 270 deg requires no aspect scale`() {
-        val viewWidth = 2400
-        val viewHeight = 1080
+    fun `rear camera in reverse landscape mode 270 deg rotates 90 deg with 1_1 scale`() {
+        val viewWidth = 1280
+        val viewHeight = 720
 
         val calc = calculatePreviewTransform(
             sensorOrientation = 90,
@@ -153,15 +154,16 @@ class CameraPreviewTransformTest {
             mirror = false,
             viewWidth = viewWidth,
             viewHeight = viewHeight,
+            bufferWidth = 1280,
+            bufferHeight = 720,
+            scaleMode = PreviewScaleMode.FitCenter,
         )
 
-        // Net rotation: (90 - 270 + 360) % 360 = 180°
-        assertEquals(180, calc.netRotation)
+        // Net rotation: (-270 + 360) % 360 = 90°
+        assertEquals(90, calc.netRotation)
         assertFalse(calc.mirror)
-
-        // When net rotation is 180, scaling is exactly 1.0
-        assertEquals(1.0f, calc.scaleX, delta)
-        assertEquals(1.0f, calc.scaleY, delta)
+        assertEquals(720f / 1280f, calc.scaleX, delta)
+        assertEquals(1280f / 720f, calc.scaleY, delta)
     }
 
     // =========================================================================
@@ -169,87 +171,28 @@ class CameraPreviewTransformTest {
     // =========================================================================
 
     @Test
-    fun `front camera in portrait mode 0 deg applies mirror and aspect compensation`() {
-        val viewWidth = 1080
-        val viewHeight = 2400
+    fun `front camera rotates solely by negative display rotation across all orientations`() {
+        val calc0 = calculatePreviewTransform(270, 0, true, 1080, 1920, 1280, 720, PreviewScaleMode.FitCenter)
+        assertEquals(0, calc0.netRotation)
+        assertTrue(calc0.mirror)
+        assertEquals(1.0f, calc0.scaleX, delta)
+        assertEquals(1.0f, calc0.scaleY, delta)
 
-        val calc = calculatePreviewTransform(
-            sensorOrientation = 270,
-            displayRotationDegrees = 0,
-            mirror = true,
-            viewWidth = viewWidth,
-            viewHeight = viewHeight,
-        )
+        val calc90 = calculatePreviewTransform(270, 90, true, 1280, 720, 1280, 720, PreviewScaleMode.FitCenter)
+        assertEquals(270, calc90.netRotation)
+        assertTrue(calc90.mirror)
+        assertEquals(720f / 1280f, calc90.scaleX, delta)
+        assertEquals(1280f / 720f, calc90.scaleY, delta)
 
-        // Front net rotation: (270 + 0) % 360 = 270°
-        assertEquals(270, calc.netRotation)
-        assertTrue(calc.mirror)
+        val calc180 = calculatePreviewTransform(270, 180, true, 1080, 1920, 1280, 720, PreviewScaleMode.FitCenter)
+        assertEquals(180, calc180.netRotation)
+        assertTrue(calc180.mirror)
 
-        assertEquals(viewHeight.toFloat() / viewWidth.toFloat(), calc.scaleX, delta)
-        assertEquals(viewWidth.toFloat() / viewHeight.toFloat(), calc.scaleY, delta)
-    }
-
-    @Test
-    fun `front camera in landscape mode 90 deg mirrors with 1_0 scale`() {
-        val viewWidth = 2400
-        val viewHeight = 1080
-
-        val calc = calculatePreviewTransform(
-            sensorOrientation = 270,
-            displayRotationDegrees = 90,
-            mirror = true,
-            viewWidth = viewWidth,
-            viewHeight = viewHeight,
-        )
-
-        // Front net rotation: (270 + 90) % 360 = 0°
-        assertEquals(0, calc.netRotation)
-        assertTrue(calc.mirror)
-
-        assertEquals(1.0f, calc.scaleX, delta)
-        assertEquals(1.0f, calc.scaleY, delta)
-    }
-
-    @Test
-    fun `front camera in reverse portrait mode 180 deg applies aspect scale`() {
-        val viewWidth = 1080
-        val viewHeight = 2400
-
-        val calc = calculatePreviewTransform(
-            sensorOrientation = 270,
-            displayRotationDegrees = 180,
-            mirror = true,
-            viewWidth = viewWidth,
-            viewHeight = viewHeight,
-        )
-
-        // Front net rotation: (270 + 180) % 360 = 90°
-        assertEquals(90, calc.netRotation)
-        assertTrue(calc.mirror)
-
-        assertEquals(viewHeight.toFloat() / viewWidth.toFloat(), calc.scaleX, delta)
-        assertEquals(viewWidth.toFloat() / viewHeight.toFloat(), calc.scaleY, delta)
-    }
-
-    @Test
-    fun `front camera in reverse landscape mode 270 deg mirrors with 1_0 scale`() {
-        val viewWidth = 2400
-        val viewHeight = 1080
-
-        val calc = calculatePreviewTransform(
-            sensorOrientation = 270,
-            displayRotationDegrees = 270,
-            mirror = true,
-            viewWidth = viewWidth,
-            viewHeight = viewHeight,
-        )
-
-        // Front net rotation: (270 + 270) % 360 = 180°
-        assertEquals(180, calc.netRotation)
-        assertTrue(calc.mirror)
-
-        assertEquals(1.0f, calc.scaleX, delta)
-        assertEquals(1.0f, calc.scaleY, delta)
+        val calc270 = calculatePreviewTransform(270, 270, true, 1280, 720, 1280, 720, PreviewScaleMode.FitCenter)
+        assertEquals(90, calc270.netRotation)
+        assertTrue(calc270.mirror)
+        assertEquals(720f / 1280f, calc270.scaleX, delta)
+        assertEquals(1280f / 720f, calc270.scaleY, delta)
     }
 
     // =========================================================================
@@ -261,21 +204,24 @@ class CameraPreviewTransformTest {
         val w = 1920
         val h = 1080
 
-        val rot0 = calculatePreviewTransform(0, 0, false, w, h)
+        val rot0 = calculatePreviewTransform(0, 0, false, w, h, w, h, PreviewScaleMode.FitCenter)
         assertEquals(0, rot0.netRotation)
         assertEquals(1.0f, rot0.scaleX, delta)
+        assertEquals(1.0f, rot0.scaleY, delta)
 
-        val rot90 = calculatePreviewTransform(0, 90, false, h, w)
+        val rot90 = calculatePreviewTransform(0, 90, false, h, w, w, h, PreviewScaleMode.FitCenter)
         assertEquals(270, rot90.netRotation)
         assertEquals(w.toFloat() / h.toFloat(), rot90.scaleX, delta)
+        assertEquals(h.toFloat() / w.toFloat(), rot90.scaleY, delta)
 
-        val rot180 = calculatePreviewTransform(0, 180, false, w, h)
+        val rot180 = calculatePreviewTransform(0, 180, false, w, h, w, h, PreviewScaleMode.FitCenter)
         assertEquals(180, rot180.netRotation)
         assertEquals(1.0f, rot180.scaleX, delta)
 
-        val rot270 = calculatePreviewTransform(0, 270, false, h, w)
+        val rot270 = calculatePreviewTransform(0, 270, false, h, w, w, h, PreviewScaleMode.FitCenter)
         assertEquals(90, rot270.netRotation)
         assertEquals(w.toFloat() / h.toFloat(), rot270.scaleX, delta)
+        assertEquals(h.toFloat() / w.toFloat(), rot270.scaleY, delta)
     }
 
     // =========================================================================
@@ -400,12 +346,13 @@ class CameraPreviewTransformTest {
                         scaleMode = mode,
                     )
 
-                    // A 1x1 sensor pixel spans (scaleX * viewWidth / bufferWidth) along buffer-X
-                    // and (scaleY * viewHeight / bufferHeight) along buffer-Y.
-                    // For a circle in front of the camera to stay a 100% true circle on screen,
-                    // these two screen-pixel scales MUST be identical.
-                    val screenPixelsPerBufferX = calc.scaleX * viewWidth / bufferWidth
-                    val screenPixelsPerBufferY = calc.scaleY * viewHeight / bufferHeight
+                    // BufferQueue delivers [naturalW x naturalH] into TextureView before Matrix.
+                    val sensorSwaps = (sensorOrientation % 180) != 0
+                    val naturalW = if (sensorSwaps) minOf(bufferWidth, bufferHeight) else maxOf(bufferWidth, bufferHeight)
+                    val naturalH = if (sensorSwaps) maxOf(bufferWidth, bufferHeight) else minOf(bufferWidth, bufferHeight)
+
+                    val screenPixelsPerBufferX = calc.scaleX * viewWidth / naturalW
+                    val screenPixelsPerBufferY = calc.scaleY * viewHeight / naturalH
                     assertEquals(
                         "Distortion detected for sensor=$sensorOrientation rot=$displayRotation mode=$mode",
                         screenPixelsPerBufferX,
@@ -432,7 +379,7 @@ class CameraPreviewTransformTest {
     }
 
     @Test
-    fun `16_9 view with 1280x720 landscape buffer produces exact 1_0 scale with zero crop or bars`() {
+    fun `16_9 landscape view with phone sensor in ROTATION_90 fills edge-to-edge upright with zero distortion`() {
         val calcFit = calculatePreviewTransform(
             sensorOrientation = 90,
             displayRotationDegrees = 90,
@@ -443,9 +390,9 @@ class CameraPreviewTransformTest {
             bufferHeight = 720,
             scaleMode = PreviewScaleMode.FitCenter,
         )
-        assertEquals(0, calcFit.netRotation)
-        assertEquals(1.0f, calcFit.scaleX, delta)
-        assertEquals(1.0f, calcFit.scaleY, delta)
+        assertEquals(270, calcFit.netRotation)
+        assertEquals(360f / 640f, calcFit.scaleX, delta)
+        assertEquals(640f / 360f, calcFit.scaleY, delta)
 
         val calcCrop = calculatePreviewTransform(
             sensorOrientation = 90,
@@ -457,9 +404,9 @@ class CameraPreviewTransformTest {
             bufferHeight = 720,
             scaleMode = PreviewScaleMode.CenterCrop,
         )
-        assertEquals(0, calcCrop.netRotation)
-        assertEquals(1.0f, calcCrop.scaleX, delta)
-        assertEquals(1.0f, calcCrop.scaleY, delta)
+        assertEquals(270, calcCrop.netRotation)
+        assertEquals(360f / 640f, calcCrop.scaleX, delta)
+        assertEquals(640f / 360f, calcCrop.scaleY, delta)
     }
 
     @Test

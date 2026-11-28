@@ -247,4 +247,87 @@ class VideoConfigResolverTest {
         assertEquals(60, resolved.fps)
         assertTrue(resolved.substituted)
     }
+
+    @Test
+    fun `respects per-size resolutionMaxFps and caps 4K at 30fps with clear notice`() {
+        val sizes = listOf(3840 to 2160, 1920 to 1080, 1280 to 720)
+        val perSize = mapOf(
+            "3840x2160" to 30,
+            "1920x1080" to 60,
+            "1280x720" to 60,
+        )
+        val resolved4k60 = VideoConfigResolver.resolve(
+            requestedResolution = "3840x2160",
+            requestedFps = 60,
+            requestedBitrate = null,
+            supportedSizes = sizes,
+            supportedFps = listOf(24, 30, 60),
+            supportsNormalAe60 = true,
+            resolutionMaxFps = perSize,
+        )
+        assertEquals(3840, resolved4k60.width)
+        assertEquals(2160, resolved4k60.height)
+        assertEquals(30, resolved4k60.fps)
+        assertTrue(resolved4k60.substituted)
+        assertEquals(ResolvedVideoConfig.FPS_MODE_FALLBACK, resolved4k60.fpsMode)
+        assertNotNull(resolved4k60.notice)
+        assertTrue(resolved4k60.notice!!.contains("1080p"))
+
+        val resolved1080p60 = VideoConfigResolver.resolve(
+            requestedResolution = "1920x1080",
+            requestedFps = 60,
+            requestedBitrate = null,
+            supportedSizes = sizes,
+            supportedFps = listOf(24, 30, 60),
+            supportsNormalAe60 = true,
+            resolutionMaxFps = perSize,
+        )
+        assertEquals(1920, resolved1080p60.width)
+        assertEquals(1080, resolved1080p60.height)
+        assertEquals(60, resolved1080p60.fps)
+        assertFalse(resolved1080p60.substituted)
+        assertEquals(ResolvedVideoConfig.FPS_MODE_NORMAL_AE, resolved1080p60.fpsMode)
+        assertNull(resolved1080p60.notice)
+    }
+
+    @Test
+    fun `distinguishes highSpeedSizes 720p60 from 1080p30 when resolutionMaxFps is supplied`() {
+        val sizes = listOf(1920 to 1080, 1280 to 720, 640 to 480)
+        val perSize = mapOf(
+            "1920x1080" to 30,
+            "1280x720" to 60,
+            "640x480" to 30,
+        )
+        val resolved720p60 = VideoConfigResolver.resolve(
+            requestedResolution = "1280x720",
+            requestedFps = 60,
+            requestedBitrate = null,
+            supportedSizes = sizes,
+            supportedFps = listOf(24, 30, 60),
+            highSpeedSizes = listOf(1280 to 720),
+            supportsNormalAe60 = false,
+            resolutionMaxFps = perSize,
+        )
+        assertEquals(1280, resolved720p60.width)
+        assertEquals(720, resolved720p60.height)
+        assertEquals(60, resolved720p60.fps)
+        assertFalse(resolved720p60.substituted)
+        assertEquals(ResolvedVideoConfig.FPS_MODE_HIGH_SPEED, resolved720p60.fpsMode)
+
+        // Explicit Auto resolution + 60 fps picks the largest 60 fps size (720p60).
+        val resolvedAuto60 = VideoConfigResolver.resolve(
+            requestedResolution = "auto",
+            requestedFps = 60,
+            requestedBitrate = null,
+            supportedSizes = sizes,
+            supportedFps = listOf(24, 30, 60),
+            highSpeedSizes = listOf(1280 to 720),
+            supportsNormalAe60 = false,
+            resolutionMaxFps = perSize,
+        )
+        assertEquals(1280, resolvedAuto60.width)
+        assertEquals(720, resolvedAuto60.height)
+        assertEquals(60, resolvedAuto60.fps)
+        assertEquals(ResolvedVideoConfig.FPS_MODE_HIGH_SPEED, resolvedAuto60.fpsMode)
+    }
 }

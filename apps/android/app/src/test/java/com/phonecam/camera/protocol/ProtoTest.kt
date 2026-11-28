@@ -264,11 +264,40 @@ class ProtoTest {
             charging = true,
             thermal = "none",
             orientation = 90,
+            actualFpsMode = "high_speed",
         )
         val text = String(ControlCodec.encode(state), Charsets.UTF_8)
         assertTrue(text.contains("\"actualResolution\":\"1280x720\""))
         assertTrue(text.contains("\"streaming\":true"))
         assertTrue(text.contains("\"orientation\":90"))
+        assertTrue(text.contains("\"actualFpsMode\":\"high_speed\""))
+
+        val caps = PhoneMessage.Capabilities(
+            device = DeviceInfo(model = "Pixel", androidVersion = 34, appVersion = "1.5.2"),
+            cameras = listOf(
+                CameraInfo(
+                    id = "0",
+                    facing = "back",
+                    resolutions = listOf("3840x2160", "1920x1080", "1280x720"),
+                    fps = listOf(24, 30, 60),
+                    torch = true,
+                    focus = true,
+                    zoom = true,
+                    exposure = true,
+                    whiteBalance = true,
+                    minZoom = 0.5f,
+                    maxZoom = 4.0f,
+                    orientationDegrees = 90,
+                    resolutionMaxFps = mapOf("3840x2160" to 30, "1920x1080" to 60, "1280x720" to 60),
+                    highSpeedSizes = listOf("1280x720"),
+                ),
+            ),
+        )
+        val capsText = String(ControlCodec.encode(caps), Charsets.UTF_8)
+        assertTrue(capsText.contains("\"resolutionMaxFps\""))
+        assertTrue(capsText.contains("\"3840x2160\":30"))
+        assertTrue(capsText.contains("\"1920x1080\":60"))
+        assertTrue(capsText.contains("\"highSpeedSizes\":[\"1280x720\"]"))
     }
 
     @Test

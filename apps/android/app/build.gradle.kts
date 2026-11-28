@@ -65,15 +65,26 @@ android {
     val releaseKeystorePassword = System.getenv("PHONECAM_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
     val releaseKeyAlias = System.getenv("PHONECAM_KEY_ALIAS")?.takeIf { it.isNotBlank() }
     val releaseKeyPassword = System.getenv("PHONECAM_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    val requireReleaseSigning = System.getenv("PHONECAM_REQUIRE_RELEASE_SIGNING")
+        .equals("true", ignoreCase = true)
+    val releaseKeystoreFile = releaseKeystorePath?.let { file(it) }
+    val hasReleaseSigning = releaseKeystoreFile != null &&
+        releaseKeystoreFile.isFile &&
+        releaseKeystorePassword != null &&
+        releaseKeyAlias != null &&
+        releaseKeyPassword != null
+
+    if (requireReleaseSigning && !hasReleaseSigning) {
+        throw org.gradle.api.GradleException(
+            "PHONECAM_REQUIRE_RELEASE_SIGNING=true requires PHONECAM_KEYSTORE_PATH (existing file), " +
+                "PHONECAM_KEYSTORE_PASSWORD, PHONECAM_KEY_ALIAS, and PHONECAM_KEY_PASSWORD.",
+        )
+    }
 
     signingConfigs {
-        if (releaseKeystorePath != null &&
-            releaseKeystorePassword != null &&
-            releaseKeyAlias != null &&
-            releaseKeyPassword != null
-        ) {
+        if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(releaseKeystorePath)
+                storeFile = releaseKeystoreFile
                 storePassword = releaseKeystorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword

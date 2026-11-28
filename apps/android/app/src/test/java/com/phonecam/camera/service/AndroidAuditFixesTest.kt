@@ -62,4 +62,34 @@ class AndroidAuditFixesTest {
         assertEquals(180, snapOrientationDegrees(180))
         assertEquals(270, snapOrientationDegrees(270))
     }
+
+    @Test
+    fun `availableResolutionPills and maxFpsForSelectedResolution reflect per-size capabilities`() {
+        val cam = com.phonecam.camera.protocol.CameraInfo(
+            id = "0",
+            facing = "back",
+            resolutions = listOf("3840x2160", "1920x1080", "1280x720", "640x480"),
+            fps = listOf(24, 30, 60),
+            torch = true,
+            focus = true,
+            zoom = true,
+            exposure = true,
+            whiteBalance = true,
+            minZoom = 1f,
+            maxZoom = 4f,
+            orientationDegrees = 90,
+            resolutionMaxFps = mapOf(
+                "3840x2160" to 30,
+                "1920x1080" to 60,
+                "1280x720" to 60,
+                "640x480" to 30,
+            ),
+            highSpeedSizes = listOf("1280x720"),
+        )
+        val pills = com.phonecam.camera.ui.components.availableResolutionPills(cam)
+        assertEquals(listOf("auto", "3840x2160", "1920x1080", "1280x720", "640x480"), pills.map { it.wireValue })
+        assertEquals(30, com.phonecam.camera.ui.components.maxFpsForSelectedResolution(cam, "3840x2160"))
+        assertEquals(60, com.phonecam.camera.ui.components.maxFpsForSelectedResolution(cam, "1920x1080"))
+        assertEquals(60, com.phonecam.camera.ui.components.maxFpsForSelectedResolution(cam, "auto"))
+    }
 }

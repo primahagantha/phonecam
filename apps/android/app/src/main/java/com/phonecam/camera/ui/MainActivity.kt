@@ -6,13 +6,18 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.hardware.display.DisplayManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Surface
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -31,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -55,6 +61,7 @@ import androidx.compose.material.icons.filled.Troubleshoot
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -387,6 +394,9 @@ private fun PhoneCamScreen(viewModel: PhoneCamViewModel) {
                         pendingCrashReport = null
                     },
                     shape = PhoneCamShapes.Chip,
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = PhoneCamStudioTheme.colors.actionText,
+                    ),
                 ) {
                     Text(stringResource(R.string.action_copy_dismiss))
                 }
@@ -412,6 +422,7 @@ private fun PhoneCamScreen(viewModel: PhoneCamViewModel) {
                 onRequestCamera = requestCamera,
                 onDismissNotificationNote = { viewModel.dismissNotificationNote() },
                 onRetry = { viewModel.retry() },
+                onCancelConnect = { viewModel.disconnectSession() },
                 onScanQr = scanQr,
                 onSearch = { viewModel.searchNow() },
                 onConnectDiscovered = { server -> viewModel.connectTo(server) },
@@ -436,6 +447,7 @@ private fun PhoneCamScreen(viewModel: PhoneCamViewModel) {
                 previewEnabled = previewEnabled,
                 onPreviewEnabled = { enabled -> viewModel.setPreviewEnabled(enabled) },
                 onEnableBlackout = enableBlackout,
+                onSetVideo = { res, fps -> viewModel.setVideo(res, fps) },
             )
 
             ScreenDestination.Diagnostics -> DiagnosticsScreen(
@@ -735,6 +747,7 @@ private fun StatusBanners(
     onRequestCamera: () -> Unit,
     onDismissNotificationNote: () -> Unit,
     onRetry: () -> Unit,
+    onCancelConnect: () -> Unit,
     onScanQr: () -> Unit,
     onAcknowledgeNotice: () -> Unit,
 ) {
@@ -774,7 +787,11 @@ private fun StatusBanners(
             },
         )
     } else if (state.phase == SessionState.Phase.CONNECTING || state.phase == SessionState.Phase.RECONNECTING) {
-        ConnectingCard()
+        ConnectingCard(
+            state = state,
+            onCancel = onCancelConnect,
+            onScanQr = onScanQr,
+        )
     }
 
     notice?.let { text ->
@@ -805,6 +822,7 @@ private fun StatusScreen(
     onRequestCamera: () -> Unit,
     onDismissNotificationNote: () -> Unit,
     onRetry: () -> Unit,
+    onCancelConnect: () -> Unit,
     onScanQr: () -> Unit,
     onSearch: () -> Unit,
     onConnectDiscovered: (DiscoveredServer) -> Unit,
@@ -862,6 +880,7 @@ private fun StatusScreen(
                     onRequestCamera = onRequestCamera,
                     onDismissNotificationNote = onDismissNotificationNote,
                     onRetry = onRetry,
+                    onCancelConnect = onCancelConnect,
                     onScanQr = onScanQr,
                     onAcknowledgeNotice = onAcknowledgeNotice,
                 )
@@ -892,6 +911,7 @@ private fun StatusScreen(
                 onRequestCamera = onRequestCamera,
                 onDismissNotificationNote = onDismissNotificationNote,
                 onRetry = onRetry,
+                onCancelConnect = onCancelConnect,
                 onScanQr = onScanQr,
                 onAcknowledgeNotice = onAcknowledgeNotice,
             )
@@ -931,9 +951,34 @@ private fun StreamPreviewOrSaving(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    var displayRotation by remember { mutableIntStateOf(getDisplayRotationDegrees(context)) }
+
+    // Track 180-degree display flips (ROTATION_90 <-> ROTATION_270) which do not trigger
+    // a Configuration orientation change on Android.
+    LaunchedEffect(configuration) {
+        displayRotation = getDisplayRotationDegrees(context)
+    }
+    DisposableEffect(context) {
+        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                val updated = getDisplayRotationDegrees(context)
+                if (updated != displayRotation) {
+                    displayRotation = updated
+                }
+            }
+        }
+        displayManager?.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        onDispose {
+            displayManager?.unregisterDisplayListener(listener)
+        }
+    }
+
     if (previewEnabled) {
         val sensorOrientation = state.activeCamera?.orientationDegrees ?: 0
-        val displayRotation = getDisplayRotationDegrees(context)
         val (streamWidth, streamHeight) = parseStreamDimensions(
             state.actualResolution ?: state.requestedResolution,
         )
@@ -993,21 +1038,22 @@ private fun PreviewQuickChip(
         shape = PhoneCamShapes.Chip,
         color = Color(0xCC090C10),
         border = BorderStroke(1.dp, Color(0x38FFFFFF)),
+        modifier = Modifier.heightIn(min = 48.dp),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 tint = Color(0xFFF1F5F9),
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(16.dp),
             )
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelMedium,
                 color = Color(0xFFF1F5F9),
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
@@ -1138,6 +1184,7 @@ private fun OutputScreen(
     previewEnabled: Boolean,
     onPreviewEnabled: (Boolean) -> Unit,
     onEnableBlackout: () -> Unit = {},
+    onSetVideo: (resolution: String, fps: Int?) -> Unit = { _, _ -> },
 ) {
     if (isLandscape) {
         Row(
@@ -1153,7 +1200,7 @@ private fun OutputScreen(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                OutputCard(state = state)
+                OutputCard(state = state, onSetVideo = onSetVideo)
                 PreviewSettingsCard(
                     previewEnabled = previewEnabled,
                     streaming = state.isStreaming,
@@ -1165,7 +1212,7 @@ private fun OutputScreen(
     } else {
         ScreenScroll {
             StatusCard(state = state)
-            OutputCard(state = state)
+            OutputCard(state = state, onSetVideo = onSetVideo)
             PreviewSettingsCard(
                 previewEnabled = previewEnabled,
                 streaming = state.isStreaming,
@@ -1295,6 +1342,11 @@ private fun DiagnosticsScreen(
 @Composable
 private fun BlackoutSurface(state: SessionState, onTap: () -> Unit) {
     var currentTime by remember { mutableStateOf(System.currentTimeMillis()) }
+    var showWakeHint by remember { mutableStateOf(true) }
+    LaunchedEffect(Unit) {
+        delay(3_000L)
+        showWakeHint = false
+    }
     LaunchedEffect(Unit) {
         while (true) {
             delay(1000L)
@@ -1381,6 +1433,18 @@ private fun BlackoutSurface(state: SessionState, onTap: () -> Unit) {
                     }
                 }
             }
+
+            AnimatedVisibility(
+                visible = showWakeHint,
+                exit = fadeOut(),
+            ) {
+                Text(
+                    text = stringResource(R.string.blackout_tap_to_wake),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color(0x88FFFFFF),
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+            }
         }
     }
 }
@@ -1441,8 +1505,24 @@ private fun Context.findActivity(): android.app.Activity? {
 }
 
 @Composable
-private fun ConnectingCard(modifier: Modifier = Modifier) {
-    Row(
+private fun ConnectingCard(
+    state: SessionState,
+    onCancel: () -> Unit,
+    onScanQr: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val studio = PhoneCamStudioTheme.colors
+    val targetName = state.serverName ?: state.host ?: stringResource(R.string.toast_your_pc)
+    val isReconnecting = state.phase == SessionState.Phase.RECONNECTING
+    val isUsb = state.transport == "usb"
+    val message = when {
+        isUsb && isReconnecting -> stringResource(R.string.reconnecting_usb, targetName)
+        isUsb -> stringResource(R.string.connecting_usb, targetName)
+        isReconnecting -> stringResource(R.string.reconnecting_lan, targetName)
+        else -> stringResource(R.string.connecting_lan, targetName)
+    }
+
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(PhoneCamShapes.Panel)
@@ -1450,18 +1530,42 @@ private fun ConnectingCard(modifier: Modifier = Modifier) {
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, PhoneCamShapes.Panel)
             .padding(16.dp)
             .semantics { liveRegion = LiveRegionMode.Polite },
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        CircularProgressIndicator(
-            modifier = Modifier.size(18.dp),
-            strokeWidth = 2.dp,
-            color = MaterialTheme.colorScheme.primary,
-        )
-        Text(
-            text = stringResource(R.string.connecting_searching_lan),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(
+                onClick = onCancel,
+                shape = PhoneCamShapes.Chip,
+                colors = ButtonDefaults.textButtonColors(contentColor = studio.dangerText),
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+            TextButton(
+                onClick = onScanQr,
+                shape = PhoneCamShapes.Chip,
+                colors = ButtonDefaults.textButtonColors(contentColor = studio.actionText),
+            ) {
+                Text(stringResource(R.string.action_scan_qr))
+            }
+        }
     }
 }

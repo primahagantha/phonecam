@@ -239,22 +239,25 @@ internal data class PreviewTransformCalculation(
 /**
  * Computes rotation, aspect-preserving scale, and pivot coordinates for a [TextureView].
  *
- * By default Android's [TextureView] maps the entire `[bufferWidth x bufferHeight]`
- * sensor buffer onto `[viewWidth x viewHeight]`, so before any transform a 1x1
- * buffer pixel occupies `(viewWidth / bufferWidth)` horizontally and
- * `(viewHeight / bufferHeight)` vertically.
+ * Per Android's Camera2 + [TextureView] contract, Camera2's `SurfaceTexture` BufferQueue
+ * already applies `SENSOR_ORIENTATION` so frames arrive upright in the device's natural
+ * orientation (`ROTATION_0`). Therefore the transform must rotate solely by
+ * `-displayRotationDegrees` (`0°` for `ROTATION_0`, `270°` for `ROTATION_90`,
+ * `180°` for `ROTATION_180`, `90°` for `ROTATION_270`) — never subtracting
+ * `sensorOrientation` a second time.
  *
- * To guarantee zero stretching (every circle in buffer space maps to a true
- * circle on screen), we pick a single uniform screen-pixels-per-buffer-pixel
- * scale `s` — `max` for [PreviewScaleMode.CenterCrop] or `min` for
- * [PreviewScaleMode.FitCenter] — accounting for whether `netRotation` swaps
- * width and height (`90°` or `270°`), and compute:
+ * Before any transform, [TextureView] maps the natural-orientation buffer
+ * (`[naturalW x naturalH]`, where `sensorOrientation % 180 == 90` swaps buffer axes)
+ * onto `[viewWidth x viewHeight]`. To guarantee strict 1:1 pixel geometry (zero
+ * stretching), we pick a uniform screen-pixels-per-buffer-pixel scale `s` — `max` for
+ * [PreviewScaleMode.CenterCrop] or `min` for [PreviewScaleMode.FitCenter] — accounting
+ * for whether `netRotation` swaps width and height (`90°` or `270°`), and compute:
  *
- *   `scaleX = s * bufferWidth / viewWidth`
- *   `scaleY = s * bufferHeight / viewHeight`
+ *   `scaleX = s * naturalW / viewWidth`
+ *   `scaleY = s * naturalH / viewHeight`
  *
  * After `postScale(scaleX, scaleY)` and the isometric `postRotate(netRotation)`,
- * both buffer axes map to length `s` pixels on screen: zero aspect distortion.
+ * both buffer axes map to length `s` pixels on screen: upright and 1:1 undistorted.
  */
 internal fun calculatePreviewTransform(
     sensorOrientation: Int,
@@ -269,11 +272,9 @@ internal fun calculatePreviewTransform(
     val centerX = if (viewWidth > 0) viewWidth / 2f else 0f
     val centerY = if (viewHeight > 0) viewHeight / 2f else 0f
 
-    val netRotation = if (mirror) {
-        ((sensorOrientation + displayRotationDegrees) % 360 + 360) % 360
-    } else {
-        ((sensorOrientation - displayRotationDegrees) % 360 + 360) % 360
-    }
+    // Camera2's SurfaceTexture BufferQueue already rotates by sensorOrientation into
+    // natural orientation (ROTATION_0). Compensate solely for displayRotationDegrees.
+    val netRotation = ((-displayRotationDegrees) % 360 + 360) % 360
 
     if (viewWidth <= 0 || viewHeight <= 0) {
         return PreviewTransformCalculation(
@@ -289,14 +290,15 @@ internal fun calculatePreviewTransform(
     val vw = viewWidth.toFloat()
     val vh = viewHeight.toFloat()
     val rotated = netRotation == 90 || netRotation == 270
+    val sensorSwapsAxes = (((sensorOrientation % 180) + 180) % 180) == 90
 
-    // When explicit buffer dimensions are provided (all real camera sessions),
-    // normalise to landscape sensor dimensions (width >= height) and enforce
-    // strict 1:1 pixel geometry across every view ratio and orientation.
-    // When omitted (legacy 0x0 callers), assume the buffer already matches the
-    // view's post-rotation aspect ratio.
-    val (bw, bh) = if (bufferWidth > 0 && bufferHeight > 0) {
-        maxOf(bufferWidth, bufferHeight).toFloat() to minOf(bufferWidth, bufferHeight).toFloat()
+    // Natural-orientation dimensions of the buffer as delivered by BufferQueue into TextureView:
+    // on phones (sensorOrientation 90/270), a 1280x720 sensor buffer arrives as 720x1280 upright;
+    // on native-landscape tablets (sensorOrientation 0/180), it arrives as 1280x720.
+    val (naturalW, naturalH) = if (bufferWidth > 0 && bufferHeight > 0) {
+        val longSide = maxOf(bufferWidth, bufferHeight).toFloat()
+        val shortSide = minOf(bufferWidth, bufferHeight).toFloat()
+        if (sensorSwapsAxes) shortSide to longSide else longSide to shortSide
     } else if (rotated) {
         vh to vw
     } else {
@@ -305,18 +307,18 @@ internal fun calculatePreviewTransform(
 
     val uniformScale = if (rotated) {
         when (scaleMode) {
-            PreviewScaleMode.CenterCrop -> maxOf(vw / bh, vh / bw)
-            PreviewScaleMode.FitCenter -> minOf(vw / bh, vh / bw)
+            PreviewScaleMode.CenterCrop -> maxOf(vw / naturalH, vh / naturalW)
+            PreviewScaleMode.FitCenter -> minOf(vw / naturalH, vh / naturalW)
         }
     } else {
         when (scaleMode) {
-            PreviewScaleMode.CenterCrop -> maxOf(vw / bw, vh / bh)
-            PreviewScaleMode.FitCenter -> minOf(vw / bw, vh / bh)
+            PreviewScaleMode.CenterCrop -> maxOf(vw / naturalW, vh / naturalH)
+            PreviewScaleMode.FitCenter -> minOf(vw / naturalW, vh / naturalH)
         }
     }
 
-    val scaleX = uniformScale * bw / vw
-    val scaleY = uniformScale * bh / vh
+    val scaleX = uniformScale * naturalW / vw
+    val scaleY = uniformScale * naturalH / vh
 
     return PreviewTransformCalculation(
         netRotation = netRotation,
