@@ -55,8 +55,15 @@ struct FrameHeader {
 
 static_assert(sizeof(FrameHeader) == 68, "FrameHeader layout changed; bump kLayoutVersion");
 
+inline uint64_t Nv12Size64(uint32_t width, uint32_t height) {
+  const uint64_t w = static_cast<uint64_t>(width);
+  const uint64_t h = static_cast<uint64_t>(height);
+  return w * h + w * ((h + 1ull) / 2ull);
+}
+
 inline uint32_t Nv12Size(uint32_t width, uint32_t height) {
-  return width * height + width * ((height + 1) / 2);
+  const uint64_t bytes = Nv12Size64(width, height);
+  return bytes > 0xFFFFFFFFull ? 0u : static_cast<uint32_t>(bytes);
 }
 
 class FrameWriter {

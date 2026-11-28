@@ -1,17 +1,30 @@
 /**
- * PhoneCam Virtual Camera registration tool.
+ * PhoneCam Unified Virtual Camera registration tool (Windows 10 & Windows 11).
+ *
+ * Dynamically detects Windows 11 Media Foundation virtual camera availability
+ * at runtime via LoadLibraryW(L"mfsensorgroup.dll") + GetProcAddress
+ * ("MFCreateVirtualCamera") with ZERO static dependency on mfsensorgroup.lib.
+ *
+ * - On Windows 11 (22H2+): registers PhoneCamVirtualCamera.dll (Media Foundation)
+ *   by default, or PhoneCamDirectShowCam.dll when --directshow is passed.
+ * - On Windows 10 (1809-22H2): automatically registers PhoneCamDirectShowCam.dll
+ *   (user-mode DirectShow COM filter).
  *
  * Usage:
- *   phonecam-vcam-register.exe --register
+ *   phonecam-vcam-register.exe --register [--directshow]
+ *   phonecam-vcam-register.exe register [--directshow]
  *   phonecam-vcam-register.exe --unregister
- *   phonecam-vcam-register.exe --status
+ *   phonecam-vcam-register.exe unregister
+ *   phonecam-vcam-register.exe --status | status | --check
  */
 
 #include <windows.h>
+#include <dshow.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
 #include <mfvirtualcamera.h>
+#include <oleauto.h>
 #include <wchar.h>
 
 #include <iostream>
@@ -19,20 +32,91 @@
 #include <vector>
 
 #pragma comment(lib, "mfplat.lib")
-#pragma comment(lib, "mfsensorgroup.lib")
+#pragma comment(lib, "mf.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "strmiids.lib")
 #pragma comment(lib, "advapi32.lib")
 
 namespace {
 
-inline constexpr const wchar_t* kClsidVirtualCameraString = L"{B7593649-C791-4966-9321-7B8B1CE54D38}";
+inline constexpr const wchar_t* kClsidMfVirtualCameraString =
+    L"{B7593649-C791-4966-9321-7B8B1CE54D38}";
+inline constexpr const wchar_t* kClsidDirectShowCameraString =
+    L"{C84A21E7-4F3B-4E91-9A2D-6D7E5C1B8A42}";
 inline constexpr const wchar_t* kVirtualCameraFriendlyName = L"PhoneCam Camera";
+
+using PFN_MFCreateVirtualCamera = HRESULT(STDAPICALLTYPE*)(
+    MFVirtualCameraType type,
+    MFVirtualCameraLifetime lifetime,
+    MFVirtualCameraAccess access,
+    LPCWSTR friendlyName,
+    LPCWSTR sourceId,
+    const GUID* categories,
+    ULONG categoryCount,
+    IMFVirtualCamera** virtualCamera);
+
+using PFN_MFIsVirtualCameraTypeSupported = HRESULT(STDAPICALLTYPE*)(
+    MFVirtualCameraType type,
+    BOOL* supported);
+
+using PFN_DllRegisterServer = HRESULT(STDAPICALLTYPE*)();
+using PFN_DllUnregisterServer = HRESULT(STDAPICALLTYPE*)();
+
+struct MfVirtualCameraApi {
+  HMODULE module = nullptr;
+  PFN_MFCreateVirtualCamera createVirtualCamera = nullptr;
+  PFN_MFIsVirtualCameraTypeSupported isTypeSupported = nullptr;
+
+  MfVirtualCameraApi() {
+    module = LoadLibraryW(L"mfsensorgroup.dll");
+    if (module != nullptr) {
+      createVirtualCamera = reinterpret_cast<PFN_MFCreateVirtualCamera>(
+          GetProcAddress(module, "MFCreateVirtualCamera"));
+      isTypeSupported = reinterpret_cast<PFN_MFIsVirtualCameraTypeSupported>(
+          GetProcAddress(module, "MFIsVirtualCameraTypeSupported"));
+    }
+  }
+
+  ~MfVirtualCameraApi() {
+    if (module != nullptr) {
+      FreeLibrary(module);
+      module = nullptr;
+    }
+  }
+
+  MfVirtualCameraApi(const MfVirtualCameraApi&) = delete;
+  MfVirtualCameraApi& operator=(const MfVirtualCameraApi&) = delete;
+
+  bool HasSymbols() const {
+    return module != nullptr && createVirtualCamera != nullptr;
+  }
+
+  bool IsSoftwareCameraSupported() const {
+    if (!HasSymbols()) return false;
+    HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    if (FAILED(hr)) return false;
+
+    BOOL supported = FALSE;
+    if (isTypeSupported != nullptr) {
+      hr = isTypeSupported(MFVirtualCameraType_SoftwareCameraSource, &supported);
+      if (FAILED(hr)) supported = FALSE;
+    } else {
+      // If MFCreateVirtualCamera exists without MFIsVirtualCameraTypeSupported,
+      // treat MF virtual camera as available.
+      supported = TRUE;
+    }
+    MFShutdown();
+    return supported == TRUE;
+  }
+};
 
 std::wstring GetModuleDir() {
   wchar_t buffer[MAX_PATH] = {0};
-  if (GetModuleFileNameW(nullptr, buffer, MAX_PATH) > 0) {
-    std::wstring path(buffer);
-    size_t lastSlash = path.find_last_of(L"\\/");
+  const DWORD len = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
+  if (len > 0 && len < MAX_PATH) {
+    std::wstring path(buffer, len);
+    const size_t lastSlash = path.find_last_of(L"\\/");
     if (lastSlash != std::wstring::npos) {
       return path.substr(0, lastSlash);
     }
@@ -40,24 +124,19 @@ std::wstring GetModuleDir() {
   return L".";
 }
 
-std::wstring GetDllPath() {
-  std::wstring dir = GetModuleDir();
-  std::wstring candidate = dir + L"\\PhoneCamVirtualCamera.dll";
-  DWORD attrs = GetFileAttributesW(candidate.c_str());
-  if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-    return candidate;
-  }
-  return candidate;
+bool FileExists(const std::wstring& path) {
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-/**
- * True when `root\subKey` already points at `dllPath`.
- *
- * Checked before writing so that re-registering an unchanged installation does
- * not require elevation. Rebuilding the DLL in place is the common case, and
- * demanding administrator rights for a no-op write would be a needless barrier —
- * the key only has to change when the path changes or on a first install.
- */
+std::wstring GetMfDllPath() {
+  return GetModuleDir() + L"\\PhoneCamVirtualCamera.dll";
+}
+
+std::wstring GetDirectShowDllPath() {
+  return GetModuleDir() + L"\\PhoneCamDirectShowCam.dll";
+}
+
 bool ComServerKeyMatches(HKEY root, const std::wstring& subKey, const std::wstring& dllPath) {
   HKEY hKey = nullptr;
   if (RegOpenKeyExW(root, subKey.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS) return false;
@@ -70,9 +149,6 @@ bool ComServerKeyMatches(HKEY root, const std::wstring& subKey, const std::wstri
   RegCloseKey(hKey);
 
   if (status != ERROR_SUCCESS || type != REG_SZ) return false;
-
-  // Case-insensitive: Windows paths are, and the user may have typed the path
-  // with different capitalisation than GetModuleFileNameW returned.
   return _wcsicmp(existing, dllPath.c_str()) == 0;
 }
 
@@ -81,7 +157,6 @@ bool WriteComServerKey(HKEY root, const std::wstring& subKey, const std::wstring
   LSTATUS status = RegCreateKeyExW(
       root, subKey.c_str(), 0, nullptr,
       REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, nullptr);
-
   if (status != ERROR_SUCCESS) return false;
 
   status = RegSetValueExW(hKey, nullptr, 0, REG_SZ,
@@ -101,26 +176,17 @@ bool WriteComServerKey(HKEY root, const std::wstring& subKey, const std::wstring
   return true;
 }
 
-bool RegisterComServer(const std::wstring& dllPath) {
+bool RegisterMfComServer(const std::wstring& dllPath) {
   std::wstring subKey = L"Software\\Classes\\CLSID\\";
-  subKey += kClsidVirtualCameraString;
+  subKey += kClsidMfVirtualCameraString;
   subKey += L"\\InprocServer32";
 
-  // HKLM is the one that matters: the Frame Server runs as NT AUTHORITY\LocalService
-  // in its own process, so it only resolves COM classes from the machine store.
-  // A per-user HKCU registration is invisible to it.
   if (ComServerKeyMatches(HKEY_LOCAL_MACHINE, subKey, dllPath)) {
     std::wcout << L"COM server is already registered machine-wide for this DLL.\n";
     return true;
   }
 
   if (!WriteComServerKey(HKEY_LOCAL_MACHINE, subKey, dllPath)) {
-    // Distinguish "the machine key points at a different DLL" from "there is no
-    // key at all". Both surface as an access-denied write, but only the first
-    // one is a normal, non-elevated situation: the caller is running a build-tree
-    // binary while an installed copy owns the registration. Saying
-    // "re-run as administrator" there sends the user to a prompt that would
-    // repoint the registration at a developer build, which is not what they want.
     std::wstring existing;
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
@@ -140,53 +206,34 @@ bool RegisterComServer(const std::wstring& dllPath) {
                  << L"         " << existing << L"\n"
                  << L"         This tool is trying to register:\n"
                  << L"         " << dllPath << L"\n"
-                 << L"To change which copy owns the camera, run this tool as administrator.\n"
-                 << L"To repair the installed camera instead, run the copy that sits next to\n"
-                 << L"that DLL:\n"
-                 << L"         \"" << existing.substr(0, existing.find_last_of(L"\\/"))
-                 << L"\\phonecam-vcam-register.exe\" --register\n";
+                 << L"To change which copy owns the camera, run this tool as administrator.\n";
       return false;
     }
 
-    std::wcerr << L"ERROR: could not write HKEY_LOCAL_MACHINE\\" << subKey << L".\n"
+    std::wcerr << L"ERROR: could not write HKEY_LOCAL_MACHINE\\" << subKey << L" (Access is denied).\n"
                << L"The Frame Server runs as a service and can only load COM servers\n"
                << L"registered machine-wide. Re-run this tool as administrator.\n";
     return false;
   }
 
-  // Kept as a convenience for tools that resolve the class in the user's context.
   WriteComServerKey(HKEY_CURRENT_USER, subKey, dllPath);
   return true;
 }
 
-bool UnregisterComServer() {
+void UnregisterMfComServerUserKey() {
   std::wstring subKey = L"Software\\Classes\\CLSID\\";
-  subKey += kClsidVirtualCameraString;
-
-  // The machine-wide CLSID key is deliberately left in place.
-  //
-  // Removing it is what broke the camera. Disabling the virtual camera is a
-  // routine, non-elevated action — the core sends `set_vcam: false` when the
-  // stream stops and the toggle is off — but deleting HKLM requires elevation,
-  // so the next enable could not put it back and failed with "Windows needs
-  // permission to register the camera". Turning a feature off must not destroy
-  // the ability to turn it back on.
-  //
-  // Leaving the key is also harmless: the key alone does not make a camera
-  // appear. What applications enumerate is the device entry, which the caller
-  // removes through `IMFVirtualCamera::Remove`. `--status` now reports
-  // enumerability rather than the key, so a key left behind cannot be mistaken
-  // for a working camera.
+  subKey += kClsidMfVirtualCameraString;
+  // Intentionally keep the HKLM CLSID key so toggling MF vcam off/on does not
+  // require repeated UAC elevation; MFCreateVirtualCamera::Remove removes the
+  // enumerable device entry.
   RegDeleteTreeW(HKEY_CURRENT_USER, subKey.c_str());
-  return true;
 }
 
-bool CheckComServerRegistered() {
+bool CheckComServerRegistered(const wchar_t* clsidString) {
   std::wstring subKey = L"Software\\Classes\\CLSID\\";
-  subKey += kClsidVirtualCameraString;
+  subKey += clsidString;
   subKey += L"\\InprocServer32";
 
-  // Only the machine-wide key is loadable by the Frame Server.
   HKEY hKey = nullptr;
   if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
     RegCloseKey(hKey);
@@ -195,22 +242,7 @@ bool CheckComServerRegistered() {
   return false;
 }
 
-/**
- * True when a capture device with our friendly name is actually enumerable.
- *
- * The COM key alone is not proof that the camera exists. Registration is two
- * separate things: the machine-wide CLSID key, and a device entry created by
- * `MFCreateVirtualCamera` + `Start`. `--unregister` removes the device entry
- * (and the core calls it on every stream stop when the toggle is off) while the
- * CLSID key can survive, so a key-only check reported "PRESENT" for a camera
- * that OBS, NVIDIA Broadcast and even our own probe could not see. The core then
- * read that answer as "already in the desired state" and never re-registered,
- * which is exactly how the camera went missing.
- *
- * Enumerating devices is the only check that answers the question that matters:
- * can an application open this camera right now?
- */
-bool DeviceIsEnumerable() {
+bool MfDeviceIsEnumerable() {
   HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
   if (FAILED(hr)) return false;
 
@@ -231,8 +263,6 @@ bool DeviceIsEnumerable() {
         UINT32 length = 0;
         if (SUCCEEDED(devices[i]->GetString(
                 MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, name, 256, &length))) {
-          // The device name carries a suffix in some Windows builds
-          // ("PhoneCam Camera (Windows Virtual Camera)"), so match on the stem.
           if (wcsstr(name, kVirtualCameraFriendlyName) != nullptr) found = true;
         }
         devices[i]->Release();
@@ -247,10 +277,105 @@ bool DeviceIsEnumerable() {
   return found;
 }
 
-int DoRegister() {
-  std::wstring dllPath = GetDllPath();
-  std::wcout << L"Registering COM in-proc server for " << dllPath << L" ...\n";
-  if (!RegisterComServer(dllPath)) {
+bool DirectShowDeviceIsEnumerable() {
+  const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  const bool needUninit = SUCCEEDED(comHr);
+  if (FAILED(comHr) && comHr != RPC_E_CHANGED_MODE) {
+    return false;
+  }
+
+  bool found = false;
+  ICreateDevEnum* devEnum = nullptr;
+  HRESULT hr = CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&devEnum));
+  if (SUCCEEDED(hr) && devEnum != nullptr) {
+    IEnumMoniker* enumMoniker = nullptr;
+    hr = devEnum->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &enumMoniker, 0);
+    if (hr == S_OK && enumMoniker != nullptr) {
+      IMoniker* moniker = nullptr;
+      while (enumMoniker->Next(1, &moniker, nullptr) == S_OK) {
+        IPropertyBag* propBag = nullptr;
+        if (SUCCEEDED(moniker->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(&propBag))) &&
+            propBag != nullptr) {
+          VARIANT varClsid;
+          VariantInit(&varClsid);
+          if (SUCCEEDED(propBag->Read(L"CLSID", &varClsid, nullptr)) &&
+              varClsid.vt == VT_BSTR && varClsid.bstrVal != nullptr) {
+            if (_wcsicmp(varClsid.bstrVal, kClsidDirectShowCameraString) == 0) {
+              found = true;
+            }
+          }
+          VariantClear(&varClsid);
+          propBag->Release();
+        }
+        moniker->Release();
+        if (found) break;
+      }
+      enumMoniker->Release();
+    }
+    devEnum->Release();
+  }
+
+  if (needUninit) CoUninitialize();
+  return found;
+}
+
+int RegisterDirectShow() {
+  const std::wstring dllPath = GetDirectShowDllPath();
+  if (!FileExists(dllPath)) {
+    std::wcerr << L"ERROR: DirectShow virtual camera DLL not found: " << dllPath << L"\n";
+    return 1;
+  }
+
+  std::wcout << L"Registering DirectShow virtual camera: " << dllPath << L" ...\n";
+  HMODULE mod = LoadLibraryW(dllPath.c_str());
+  if (mod == nullptr) {
+    const DWORD err = GetLastError();
+    std::wcerr << L"ERROR: Failed to load " << dllPath << L" (Win32 error " << err << L").\n";
+    return 1;
+  }
+
+  auto regFn = reinterpret_cast<PFN_DllRegisterServer>(GetProcAddress(mod, "DllRegisterServer"));
+  if (regFn == nullptr) {
+    std::wcerr << L"ERROR: DllRegisterServer export not found in " << dllPath << L".\n";
+    FreeLibrary(mod);
+    return 1;
+  }
+
+  const HRESULT hr = regFn();
+  FreeLibrary(mod);
+
+  if (FAILED(hr)) {
+    if (hr == E_ACCESSDENIED || hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)) {
+      std::wcerr << L"ERROR: DirectShow registration failed: Access is denied (0x"
+                 << std::hex << static_cast<unsigned long>(hr) << std::dec << L").\n"
+                 << L"Re-run this tool as administrator to write HKEY_LOCAL_MACHINE.\n";
+    } else {
+      std::wcerr << L"ERROR: DirectShow DllRegisterServer failed: 0x"
+                 << std::hex << static_cast<unsigned long>(hr) << std::dec << L"\n";
+    }
+    return 1;
+  }
+
+  if (DirectShowDeviceIsEnumerable()) {
+    std::wcout << L"Successfully registered '" << kVirtualCameraFriendlyName
+               << L"' via DirectShow (backend: directshow, device is enumerable).\n";
+  } else {
+    std::wcerr << L"Registered '" << kVirtualCameraFriendlyName
+               << L"' via DirectShow, but device was not yet enumerated.\n";
+  }
+  return 0;
+}
+
+int RegisterMediaFoundation(const MfVirtualCameraApi& mfApi) {
+  const std::wstring dllPath = GetMfDllPath();
+  if (!FileExists(dllPath)) {
+    std::wcerr << L"ERROR: Media Foundation virtual camera DLL not found: " << dllPath << L"\n";
+    return 1;
+  }
+
+  std::wcout << L"Registering Media Foundation COM in-proc server for " << dllPath << L" ...\n";
+  if (!RegisterMfComServer(dllPath)) {
     std::wcerr << L"ERROR: Failed to register COM server in registry.\n";
     return 1;
   }
@@ -258,43 +383,30 @@ int DoRegister() {
 
   HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
   if (FAILED(hr)) {
-    std::wcerr << L"ERROR: MFStartup failed: 0x" << std::hex << hr << L"\n";
+    std::wcerr << L"ERROR: MFStartup failed: 0x" << std::hex << hr << std::dec << L"\n";
     return 1;
   }
 
-  BOOL supported = FALSE;
-  hr = MFIsVirtualCameraTypeSupported(MFVirtualCameraType_SoftwareCameraSource, &supported);
-  if (FAILED(hr) || !supported) {
-    std::wcerr << L"ERROR: Virtual camera type not supported on this Windows build: 0x"
-               << std::hex << hr << L"\n";
-    MFShutdown();
-    return 1;
-  }
-
-  // A surviving CLSID key does not mean the device exists: `--unregister` can
-  // remove the device entry while the key stays, and the device is the thing
-  // applications enumerate. Creating it is idempotent, so it is always done
-  // rather than skipped on the strength of the key alone.
   IMFVirtualCamera* pVirtualCamera = nullptr;
-  hr = MFCreateVirtualCamera(
+  hr = mfApi.createVirtualCamera(
       MFVirtualCameraType_SoftwareCameraSource,
       MFVirtualCameraLifetime_System,
       MFVirtualCameraAccess_CurrentUser,
       kVirtualCameraFriendlyName,
-      kClsidVirtualCameraString,
+      kClsidMfVirtualCameraString,
       nullptr,
       0,
       &pVirtualCamera);
 
-  if (FAILED(hr)) {
-    std::wcerr << L"ERROR: MFCreateVirtualCamera failed: 0x" << std::hex << hr << L"\n";
+  if (FAILED(hr) || pVirtualCamera == nullptr) {
+    std::wcerr << L"ERROR: MFCreateVirtualCamera failed: 0x" << std::hex << hr << std::dec << L"\n";
     MFShutdown();
     return 1;
   }
 
   hr = pVirtualCamera->Start(nullptr);
   if (FAILED(hr)) {
-    std::wcerr << L"ERROR: IMFVirtualCamera::Start failed: 0x" << std::hex << hr << L"\n";
+    std::wcerr << L"ERROR: IMFVirtualCamera::Start failed: 0x" << std::hex << hr << std::dec << L"\n";
     pVirtualCamera->Release();
     MFShutdown();
     return 1;
@@ -303,93 +415,189 @@ int DoRegister() {
   pVirtualCamera->Release();
   MFShutdown();
 
-  if (DeviceIsEnumerable()) {
+  if (MfDeviceIsEnumerable()) {
     std::wcout << L"Successfully registered '" << kVirtualCameraFriendlyName
-               << L"' (device is enumerable).\n";
+               << L"' via Media Foundation (backend: media_foundation, device is enumerable).\n";
   } else {
     std::wcerr << L"Registered '" << kVirtualCameraFriendlyName
                << L"', but the device is still not enumerable. Restart the app that\n"
-               << L"was looking for it (OBS, NVIDIA Broadcast) so it re-enumerates.\n";
+               << L"was looking for it (OBS, Zoom, Chrome) so it re-enumerates.\n";
   }
   return 0;
+}
+
+int DoRegister(bool forceDirectShow) {
+  MfVirtualCameraApi mfApi;
+  const bool mfSupported = !forceDirectShow && mfApi.IsSoftwareCameraSupported();
+
+  if (mfSupported) {
+    return RegisterMediaFoundation(mfApi);
+  }
+
+  if (forceDirectShow) {
+    std::wcout << L"DirectShow backend explicitly requested (--directshow).\n";
+  } else {
+    std::wcout << L"Windows 11 Media Foundation virtual camera API not available on this OS; "
+                  L"using Windows 10 DirectShow backend.\n";
+  }
+  return RegisterDirectShow();
 }
 
 int DoUnregister() {
   std::wcout << L"Unregistering '" << kVirtualCameraFriendlyName << L"' ...\n";
+  int exitCode = 0;
 
-  HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-  if (SUCCEEDED(hr)) {
-    IMFVirtualCamera* pVirtualCamera = nullptr;
-    hr = MFCreateVirtualCamera(
-        MFVirtualCameraType_SoftwareCameraSource,
-        MFVirtualCameraLifetime_System,
-        MFVirtualCameraAccess_CurrentUser,
-        kVirtualCameraFriendlyName,
-        kClsidVirtualCameraString,
-        nullptr,
-        0,
-        &pVirtualCamera);
-
-    if (SUCCEEDED(hr) && pVirtualCamera != nullptr) {
-      pVirtualCamera->Stop();
-      pVirtualCamera->Remove();
-      pVirtualCamera->Release();
+  // 1. Unregister Media Foundation virtual camera if supported on this OS.
+  MfVirtualCameraApi mfApi;
+  if (mfApi.HasSymbols()) {
+    HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    if (SUCCEEDED(hr)) {
+      IMFVirtualCamera* pVirtualCamera = nullptr;
+      hr = mfApi.createVirtualCamera(
+          MFVirtualCameraType_SoftwareCameraSource,
+          MFVirtualCameraLifetime_System,
+          MFVirtualCameraAccess_CurrentUser,
+          kVirtualCameraFriendlyName,
+          kClsidMfVirtualCameraString,
+          nullptr,
+          0,
+          &pVirtualCamera);
+      if (SUCCEEDED(hr) && pVirtualCamera != nullptr) {
+        pVirtualCamera->Stop();
+        pVirtualCamera->Remove();
+        pVirtualCamera->Release();
+      }
+      MFShutdown();
     }
-    MFShutdown();
+  }
+  UnregisterMfComServerUserKey();
+
+  // 2. Unregister DirectShow virtual camera if present/registered.
+  const bool dshowWasRegistered =
+      CheckComServerRegistered(kClsidDirectShowCameraString) || DirectShowDeviceIsEnumerable();
+  const std::wstring dshowDllPath = GetDirectShowDllPath();
+  if (dshowWasRegistered && FileExists(dshowDllPath)) {
+    HMODULE mod = LoadLibraryW(dshowDllPath.c_str());
+    if (mod != nullptr) {
+      auto unregFn =
+          reinterpret_cast<PFN_DllUnregisterServer>(GetProcAddress(mod, "DllUnregisterServer"));
+      if (unregFn != nullptr) {
+        const HRESULT hr = unregFn();
+        if (FAILED(hr)) {
+          if (hr == E_ACCESSDENIED || hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)) {
+            std::wcerr << L"ERROR: DirectShow unregistration failed: Access is denied. "
+                          L"Re-run as administrator.\n";
+            exitCode = 1;
+          } else {
+            std::wcerr << L"WARNING: DirectShow DllUnregisterServer returned 0x"
+                       << std::hex << static_cast<unsigned long>(hr) << std::dec << L"\n";
+          }
+        }
+      }
+      FreeLibrary(mod);
+    }
   }
 
-  UnregisterComServer();
-  std::wcout << L"Successfully unregistered '" << kVirtualCameraFriendlyName << L"'.\n";
-  return 0;
+  if (exitCode == 0) {
+    std::wcout << L"Successfully unregistered '" << kVirtualCameraFriendlyName << L"'.\n";
+  }
+  return exitCode;
 }
 
 int DoStatus() {
-  std::wcout << L"Virtual camera status check for '" << kVirtualCameraFriendlyName << L"':\n";
-  const bool comOk = CheckComServerRegistered();
-  std::wcout << L"  COM registration: " << (comOk ? L"PRESENT" : L"NOT FOUND") << L"\n";
+  MfVirtualCameraApi mfApi;
+  const bool mfAvailable = mfApi.IsSoftwareCameraSupported() && FileExists(GetMfDllPath());
+  const bool mfComOk = CheckComServerRegistered(kClsidMfVirtualCameraString);
+  const bool mfEnumerable = mfApi.HasSymbols() ? MfDeviceIsEnumerable() : false;
 
-  HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-  if (SUCCEEDED(hr)) {
-    BOOL supported = FALSE;
-    MFIsVirtualCameraTypeSupported(MFVirtualCameraType_SoftwareCameraSource, &supported);
-    std::wcout << L"  MF Software Camera Source support: " << (supported ? L"SUPPORTED" : L"UNSUPPORTED") << L"\n";
-    MFShutdown();
+  const bool dshowAvailable = FileExists(GetDirectShowDllPath());
+  const bool dshowComOk = CheckComServerRegistered(kClsidDirectShowCameraString);
+  const bool dshowEnumerable = DirectShowDeviceIsEnumerable();
+
+  const bool anyEnumerable = mfEnumerable || dshowEnumerable;
+  const wchar_t* activeBackend = L"none";
+  if (mfEnumerable) {
+    activeBackend = L"media_foundation";
+  } else if (dshowEnumerable) {
+    activeBackend = L"directshow";
   }
 
-  // The device entry is what applications enumerate. Reporting only the CLSID
-  // key let this tool answer "PRESENT" for a camera nothing could open.
-  const bool enumerable = DeviceIsEnumerable();
-  std::wcout << L"  Device enumerable: " << (enumerable ? L"YES" : L"NO") << L"\n";
+  const wchar_t* preferredBackend = mfAvailable ? L"media_foundation" : L"directshow";
 
-  // Exit code follows the device, because the caller is asking "can an app open
-  // this camera", not "is there a registry key".
-  return enumerable ? 0 : 1;
+  std::wcout << L"Virtual camera status check for '" << kVirtualCameraFriendlyName << L"':\n";
+  std::wcout << L"  backend: " << activeBackend << L"\n";
+  std::wcout << L"  preferred_backend: " << preferredBackend << L"\n";
+  std::wcout << L"  installed: " << (anyEnumerable ? L"yes" : L"no") << L"\n";
+  std::wcout << L"  media_foundation_available: " << (mfAvailable ? L"yes" : L"no") << L"\n";
+  std::wcout << L"  media_foundation_registered: " << (mfEnumerable ? L"yes" : L"no") << L"\n";
+  std::wcout << L"  directshow_available: " << (dshowAvailable ? L"yes" : L"no") << L"\n";
+  std::wcout << L"  directshow_registered: " << (dshowEnumerable ? L"yes" : L"no") << L"\n";
+  std::wcout << L"  COM registration: " << ((mfComOk || dshowComOk) ? L"PRESENT" : L"NOT FOUND")
+             << L"\n";
+  std::wcout << L"  MF Software Camera Source support: "
+             << (mfApi.IsSoftwareCameraSupported() ? L"SUPPORTED" : L"UNSUPPORTED") << L"\n";
+  std::wcout << L"  DirectShow capture filter: " << (dshowEnumerable ? L"PRESENT" : L"NOT FOUND")
+             << L"\n";
+  std::wcout << L"  Device enumerable: " << (anyEnumerable ? L"YES" : L"NO") << L"\n";
+
+  return anyEnumerable ? 0 : 1;
+}
+
+void PrintUsage() {
+  std::cout << "PhoneCam Virtual Camera Registrar (Windows 10 DirectShow & Windows 11 Media Foundation)\n"
+               "Usage:\n"
+               "  phonecam-vcam-register.exe --register [--directshow]\n"
+               "  phonecam-vcam-register.exe register [--directshow]\n"
+               "  phonecam-vcam-register.exe --unregister | unregister\n"
+               "  phonecam-vcam-register.exe --status | status | --check\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::cout << "PhoneCam Virtual Camera Registrar\n"
-                 "Usage:\n"
-                 "  phonecam-vcam-register.exe --register\n"
-                 "  phonecam-vcam-register.exe --unregister\n"
-                 "  phonecam-vcam-register.exe --status\n";
+    PrintUsage();
     return 0;
   }
 
-  std::string arg = argv[1];
-  if (arg == "--register" || arg == "-r") {
-    return DoRegister();
-  } else if (arg == "--unregister" || arg == "-u") {
-    return DoUnregister();
-  } else if (arg == "--status" || arg == "-s") {
-    return DoStatus();
-  } else if (arg == "--help" || arg == "-h") {
-    std::cout << "Usage: phonecam-vcam-register.exe [--register | --unregister | --status]\n";
-    return 0;
+  enum class Action { kNone, kRegister, kUnregister, kStatus, kHelp };
+  Action action = Action::kNone;
+  bool forceDirectShow = false;
+
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--register" || arg == "register" || arg == "-r") {
+      action = Action::kRegister;
+    } else if (arg == "--unregister" || arg == "unregister" || arg == "-u") {
+      action = Action::kUnregister;
+    } else if (arg == "--status" || arg == "status" || arg == "--check" || arg == "check" ||
+               arg == "-s") {
+      action = Action::kStatus;
+    } else if (arg == "--directshow" || arg == "--dshow") {
+      forceDirectShow = true;
+    } else if (arg == "--help" || arg == "help" || arg == "-h") {
+      action = Action::kHelp;
+    } else {
+      std::cerr << "Unknown argument: " << arg << "\n";
+      return 1;
+    }
   }
 
-  std::cerr << "Unknown argument: " << arg << "\n";
+  if (action == Action::kNone && forceDirectShow) {
+    action = Action::kRegister;
+  }
+
+  switch (action) {
+    case Action::kRegister:
+      return DoRegister(forceDirectShow);
+    case Action::kUnregister:
+      return DoUnregister();
+    case Action::kStatus:
+      return DoStatus();
+    case Action::kHelp:
+    case Action::kNone:
+      PrintUsage();
+      return 0;
+  }
   return 1;
 }

@@ -3,11 +3,16 @@
 #include "phonecam/nv12.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdarg>
 #include <cstdio>
 #include <chrono>
 #include <thread>
 #include "vcam_log.hpp"
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 
 #include <shlwapi.h>
 #include <ksmedia.h>
@@ -51,6 +56,12 @@ HRESULT CreateNV12MediaType(uint32_t width, uint32_t height, uint32_t fps, IMFMe
   HRESULT hr = MFCreateMediaType(&pType);
   if (FAILED(hr)) return hr;
 
+  const uint64_t sampleSize64 = phonecam::shm::Nv12Size64(width, height);
+  if (sampleSize64 == 0 || sampleSize64 > 0x7FFFFFFFull) {
+    pType->Release();
+    return E_INVALIDARG;
+  }
+
   hr = pType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
   if (SUCCEEDED(hr)) hr = pType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
   if (SUCCEEDED(hr)) hr = MFSetAttributeSize(pType, MF_MT_FRAME_SIZE, width, height);
@@ -58,6 +69,9 @@ HRESULT CreateNV12MediaType(uint32_t width, uint32_t height, uint32_t fps, IMFMe
   if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(pType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
   if (SUCCEEDED(hr)) hr = pType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
   if (SUCCEEDED(hr)) hr = pType->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
+  if (SUCCEEDED(hr)) hr = pType->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE);
+  if (SUCCEEDED(hr)) hr = pType->SetUINT32(MF_MT_DEFAULT_STRIDE, width);
+  if (SUCCEEDED(hr)) hr = pType->SetUINT32(MF_MT_SAMPLE_SIZE, static_cast<UINT32>(sampleSize64));
 
   if (FAILED(hr)) {
     pType->Release();
@@ -88,10 +102,11 @@ PhoneCamMediaStream::PhoneCamMediaStream(PhoneCamMediaSource* source, IMFStreamD
 
   // High-resolution waitable timer avoids Windows' default 15.6 ms sleep_for
   // quantum inside svchost.exe without modifying global system timer period.
+  // Fall back cleanly on Windows 10 builds prior to 1803 where the high-res flag is unsupported.
   paceTimer_ = CreateWaitableTimerExW(
       nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
   if (!paceTimer_) {
-    paceTimer_ = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+    paceTimer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
   }
   stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
@@ -384,7 +399,11 @@ HRESULT PhoneCamMediaStream::Pause() {
 }
 
 HRESULT PhoneCamMediaStream::DeliverFrame(IUnknown* pToken) {
-  const size_t expectedBytes = (static_cast<size_t>(width_) * height_ * 3) / 2;
+  const uint64_t expectedBytes64 = phonecam::shm::Nv12Size64(width_, height_);
+  if (expectedBytes64 == 0 || expectedBytes64 > 0x7FFFFFFFull) {
+    return E_INVALIDARG;
+  }
+  const size_t expectedBytes = static_cast<size_t>(expectedBytes64);
   const uint8_t* nv12Ptr = nullptr;
 
   if (!forceTestPattern_) {
@@ -418,16 +437,17 @@ HRESULT PhoneCamMediaStream::DeliverFrame(IUnknown* pToken) {
       lastReadOk_ = readOk;
       lastSnapshot_ = snap;
       if (readOk && snap.state == phonecam::shm::FrameState::kLive &&
-          snap.width > 0 && snap.height > 0) {
+          snap.width > 0 && snap.height > 0 &&
+          snap.width <= 7680u && snap.height <= 4320u) {
         // The frame's own presentation time, so the sample can be stamped with
         // it rather than with the moment the consumer happened to ask.
         deliveredPtsUs_ = snap.ptsUs;
         lastDeliveredFrameIndex_ = snap.frameIndex;
-        if (snap.width == width_ && snap.height == height_ && shmBuffer_.size() == expectedBytes) {
+        if (snap.width == width_ && snap.height == height_ && shmBuffer_.size() >= expectedBytes) {
           nv12Ptr = shmBuffer_.data();
         } else {
-          const size_t sourceBytes = (static_cast<size_t>(snap.width) * snap.height * 3) / 2;
-          if (shmBuffer_.size() >= sourceBytes) {
+          const uint64_t sourceBytes64 = phonecam::shm::Nv12Size64(snap.width, snap.height);
+          if (sourceBytes64 > 0 && sourceBytes64 <= shmBuffer_.size()) {
             scaledNv12_.resize(expectedBytes);
             phonecam::nv12::Scale(shmBuffer_.data(), snap.width, snap.height, scaledNv12_.data(),
                                   width_, height_);
@@ -609,7 +629,10 @@ HRESULT PhoneCamMediaSource::Initialize() {
 
   IMFSensorProfile* profile = nullptr;
   if (SUCCEEDED(MFCreateSensorProfile(KSCAMERAPROFILE_Legacy, 0, nullptr, &profile))) {
-    profile->AddProfileFilter(0, L"((RES==;FRT<=30,1;SUT==))");
+    // Allow up to 60 fps in the Legacy profile so OBS, Zoom, Google Meet,
+    // Discord, Chrome/WebRTC, and Windows Camera can enumerate and negotiate
+    // 60 fps directly without opting into KSCAMERAPROFILE_HighFrameRate.
+    profile->AddProfileFilter(0, L"((RES==;FRT<=60,1;SUT==))");
     profiles->AddProfile(profile);
     profile->Release();
   }
@@ -630,34 +653,35 @@ HRESULT PhoneCamMediaSource::Initialize() {
 }
 
 HRESULT PhoneCamMediaSource::BuildDescriptors() {
-  // Construct 5 standard formats:
-  // 1. 1920x1080 @ 30fps (Default)
-  // 2. 1920x1080 @ 60fps
-  // 3. 1280x720  @ 30fps
-  // 4. 1280x720  @ 60fps
-  // 5. 640x480   @ 30fps
   struct Mode { uint32_t w; uint32_t h; uint32_t fps; };
-  const Mode modes[5] = {
-      {1920, 1080, 30},
+  constexpr std::array<Mode, 9> kModes = {{
       {1920, 1080, 60},
-      {1280,  720, 30},
+      {1920, 1080, 30},
       {1280,  720, 60},
-      { 640,  480, 30}
-  };
+      {1280,  720, 30},
+      {2560, 1440, 60},
+      {2560, 1440, 30},
+      {3840, 2160, 30},
+      { 640,  480, 60},
+      { 640,  480, 30},
+  }};
 
-  IMFMediaType* mediaTypes[5] = {nullptr};
-  for (int i = 0; i < 5; ++i) {
-    HRESULT hr = CreateNV12MediaType(modes[i].w, modes[i].h, modes[i].fps, &mediaTypes[i]);
+  std::array<IMFMediaType*, kModes.size()> mediaTypes{};
+  for (size_t i = 0; i < kModes.size(); ++i) {
+    HRESULT hr = CreateNV12MediaType(kModes[i].w, kModes[i].h, kModes[i].fps, &mediaTypes[i]);
     if (FAILED(hr)) {
-      for (int j = 0; j < i; ++j) if (mediaTypes[j]) mediaTypes[j]->Release();
+      for (size_t j = 0; j < i; ++j) {
+        if (mediaTypes[j]) mediaTypes[j]->Release();
+      }
       return hr;
     }
   }
 
-  HRESULT hr = MFCreateStreamDescriptor(0, 5, mediaTypes, &streamDescriptor_);
+  HRESULT hr = MFCreateStreamDescriptor(
+      0, static_cast<DWORD>(mediaTypes.size()), mediaTypes.data(), &streamDescriptor_);
   if (FAILED(hr)) {
-    for (int i = 0; i < 5; ++i) {
-      if (mediaTypes[i]) mediaTypes[i]->Release();
+    for (IMFMediaType* mt : mediaTypes) {
+      if (mt) mt->Release();
     }
     return hr;
   }
@@ -669,8 +693,8 @@ HRESULT PhoneCamMediaSource::BuildDescriptors() {
     pHandler->SetCurrentMediaType(mediaTypes[0]);
     pHandler->Release();
   }
-  for (int i = 0; i < 5; ++i) {
-    if (mediaTypes[i]) mediaTypes[i]->Release();
+  for (IMFMediaType* mt : mediaTypes) {
+    if (mt) mt->Release();
   }
 
   // The Frame Server identifies and publishes the stream from these four

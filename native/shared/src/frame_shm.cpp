@@ -4,6 +4,8 @@
 #include <sddl.h>
 #include <windows.h>
 
+#include <atomic>
+
 #pragma comment(lib, "advapi32.lib")
 namespace phonecam::shm {
 namespace {
@@ -312,6 +314,7 @@ FrameReader::Snapshot FrameReader::Peek() const {
   for (int attempt = 0; attempt < 4; ++attempt) {
     const uint32_t before = header_->seq;
     if (before & 1u) continue;
+    std::atomic_thread_fence(std::memory_order_acquire);
     snapshot.width = header_->width;
     snapshot.height = header_->height;
     snapshot.ptsUs = header_->ptsUs;
@@ -319,6 +322,7 @@ FrameReader::Snapshot FrameReader::Peek() const {
     snapshot.state = header_->state;
     snapshot.mirror = header_->mirror != 0;
     snapshot.rotation = header_->rotation;
+    std::atomic_thread_fence(std::memory_order_acquire);
     if (before == header_->seq) return snapshot;
   }
   return snapshot;
@@ -330,20 +334,13 @@ bool FrameReader::HasNewFrame(uint64_t lastFrameIndex) const {
 
 bool FrameReader::Read(std::vector<uint8_t>* out, Snapshot* snapshot) {
   if (header_ == nullptr || out == nullptr) return false;
-  const uint32_t capacity = header_->capacity;
-  if (header_->width == 0 || header_->height == 0 || capacity == 0) return false;
 
-  // The copy below must stay inside the view. A header whose capacity is larger
-  // than the mapping means the writer recreated the file at a bigger size and
-  // this reader is still attached to the old one; reading it would fault inside
-  // the Frame Server. `IsStale` lets the caller reopen instead.
-  if (static_cast<uint64_t>(kHeaderBytes) + capacity > mappedBytes_) return false;
-
-  out->resize(capacity);
   for (int attempt = 0; attempt < 64; ++attempt) {
     const uint32_t before = header_->seq;
     if (before & 1u) { YieldProcessor(); continue; }
-    std::memcpy(out->data(), base_ + kHeaderBytes, capacity);
+    std::atomic_thread_fence(std::memory_order_acquire);
+
+    const uint32_t capacity = header_->capacity;
     Snapshot local;
     local.width = header_->width;
     local.height = header_->height;
@@ -352,6 +349,21 @@ bool FrameReader::Read(std::vector<uint8_t>* out, Snapshot* snapshot) {
     local.state = header_->state;
     local.mirror = header_->mirror != 0;
     local.rotation = header_->rotation;
+
+    if (local.width == 0 || local.height == 0 || capacity == 0) return false;
+
+    // The copy below must stay inside the view. A header whose capacity is larger
+    // than the mapping means the writer recreated the file at a bigger size and
+    // this reader is still attached to the old one; reading it would fault inside
+    // the Frame Server. `IsStale` lets the caller reopen instead.
+    if (static_cast<uint64_t>(kHeaderBytes) + capacity > mappedBytes_) return false;
+
+    // Grow-only capacity: std::vector::resize shrinks logical size without
+    // freeing previously reserved storage (e.g. after dropping from 4K to 1080p).
+    out->resize(capacity);
+    std::memcpy(out->data(), base_ + kHeaderBytes, capacity);
+
+    std::atomic_thread_fence(std::memory_order_acquire);
     if (before == header_->seq) {
       if (snapshot != nullptr) *snapshot = local;
       lastGood_ = local;
@@ -360,7 +372,7 @@ bool FrameReader::Read(std::vector<uint8_t>* out, Snapshot* snapshot) {
       return true;
     }
   }
-  if (haveLastGood_ && lastBuffer_.size() == capacity) {
+  if (haveLastGood_ && !lastBuffer_.empty()) {
     *out = lastBuffer_;
     if (snapshot != nullptr) *snapshot = lastGood_;
     return true;

@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-    Builds PhoneCamVirtualCamera.dll and phonecam-vcam-register.exe from C++ source
-    and stages them into dist/unpacked/.
+    Builds PhoneCamVirtualCamera.dll (Windows 11 Media Foundation),
+    PhoneCamDirectShowCam.dll (Windows 10/11 DirectShow), and
+    phonecam-vcam-register.exe from C++ source and stages them into dist/unpacked/.
 #>
 [CmdletBinding()]
 param(
@@ -35,10 +36,15 @@ try {
 
     $candidateDirs = @(
         (Join-Path $buildDir "bin\$Configuration"),
-        (Join-Path $buildDir "virtual-camera\$Configuration")
+        (Join-Path $buildDir "virtual-camera\$Configuration"),
+        (Join-Path $buildDir "directshow-camera\$Configuration")
     )
 
-    $artifacts = @("PhoneCamVirtualCamera.dll", "phonecam-vcam-register.exe")
+    $artifacts = @(
+        "PhoneCamVirtualCamera.dll",
+        "PhoneCamDirectShowCam.dll",
+        "phonecam-vcam-register.exe"
+    )
     $resolved = @{}
     foreach ($artifact in $artifacts) {
         $found = $null

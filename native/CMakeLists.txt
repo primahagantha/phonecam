@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 
-# PhoneCam Windows Media Foundation virtual camera native components.
-# Windows-only: Media Foundation software camera sources require Windows 11+
-# (MFCreateVirtualCamera, build 22621+).
+# PhoneCam Windows virtual camera native components:
+# - Media Foundation software camera source (Windows 11 22H2+, MFCreateVirtualCamera)
+# - User-mode DirectShow COM capture filter (Windows 10 1809+ and Windows 11)
 project(PhoneCamVirtualCameraNative LANGUAGES CXX)
 
 if(NOT WIN32)
@@ -37,3 +37,4 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 add_subdirectory(virtual-camera)
+add_subdirectory(directshow-camera)

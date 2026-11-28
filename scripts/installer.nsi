@@ -36,9 +36,10 @@ Section "PhoneCam Core (required)" SecCore
 
   SetOutPath "$INSTDIR"
 
-  ; Install unpacked binaries and resources
+  ; Install unpacked binaries and resources (Windows 10 1809+ DirectShow & Windows 11 Media Foundation)
   File "..\dist\unpacked\phonecam.exe"
   File "..\dist\unpacked\PhoneCamVirtualCamera.dll"
+  File "..\dist\unpacked\PhoneCamDirectShowCam.dll"
   File "..\dist\unpacked\phonecam-vcam-register.exe"
   File "..\dist\unpacked\adb.exe"
   File "..\dist\unpacked\AdbWinApi.dll"
@@ -46,7 +47,7 @@ Section "PhoneCam Core (required)" SecCore
   File "..\dist\unpacked\icon.ico"
   File "..\dist\unpacked\PhoneCam.apk"
 
-  ; Register Virtual Camera
+  ; Register Virtual Camera (auto-selects Media Foundation on Win11, DirectShow on Win10 1809+)
   DetailPrint "Registering PhoneCam virtual camera..."
   nsExec::ExecToLog '"$INSTDIR\phonecam-vcam-register.exe" --register'
 
@@ -100,6 +101,7 @@ Section "Uninstall"
   ; Remove installed files
   Delete "$INSTDIR\phonecam.exe"
   Delete "$INSTDIR\PhoneCamVirtualCamera.dll"
+  Delete "$INSTDIR\PhoneCamDirectShowCam.dll"
   Delete "$INSTDIR\phonecam-vcam-register.exe"
   Delete "$INSTDIR\adb.exe"
   Delete "$INSTDIR\AdbWinApi.dll"

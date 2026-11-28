@@ -95,8 +95,8 @@ class PhoneCamMediaStream : public IMFMediaStream2 {
 
   uint32_t width_{1920};
   uint32_t height_{1080};
-  uint32_t fps_{30};
-  uint64_t sampleDuration100ns_{333333};
+  uint32_t fps_{60};
+  uint64_t sampleDuration100ns_{166667};
   LONGLONG lastSampleTime100ns_{0};
 
   /**

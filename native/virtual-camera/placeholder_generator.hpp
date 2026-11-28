@@ -185,7 +185,7 @@ inline void GenerateColorBarsNV12(uint32_t width, uint32_t height, std::vector<u
       kColorMagenta, kColorRed, kColorBlue, kColorBlack
   };
 
-  const uint32_t barWidth = width / 8;
+  const uint32_t barWidth = std::max<uint32_t>(1, width / 8);
 
   for (uint32_t r = 0; r < height; ++r) {
     uint8_t* rowY = yPlane + static_cast<size_t>(r) * width;

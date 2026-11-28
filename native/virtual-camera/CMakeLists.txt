@@ -37,14 +37,16 @@ target_include_directories(phonecam-vcam-register PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
+# Note: Do NOT link mfsensorgroup.lib statically! mfsensorgroup.dll is Windows 11+
+# only and is loaded dynamically via LoadLibraryW so this registrar runs cleanly
+# on Windows 10 (1809-22H2) and falls back to PhoneCamDirectShowCam.dll.
 target_link_libraries(phonecam-vcam-register PRIVATE
     mfplat.lib
-    mfsensorgroup.lib
-    # MFEnumDeviceSources lives in mf.lib, not mfplat.lib. It is needed to answer
-    # "is the camera actually enumerable", which is the only check that catches
-    # a surviving CLSID key whose device entry was removed.
+    # MFEnumDeviceSources lives in mf.lib, not mfplat.lib.
     mf.lib
     ole32.lib
+    oleaut32.lib
+    strmiids.lib
     advapi32.lib
 )
 
