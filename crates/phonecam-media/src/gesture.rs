@@ -13,6 +13,23 @@
 use crate::face_detect::{is_skin_rgb, FaceRect, MAX_GRID_CELLS, MAX_GRID_H, MAX_GRID_W};
 use serde::{Deserialize, Serialize};
 
+/// Gesture classification repertoire mode.
+///
+/// - [`GestureMode::CoreThree`] restricts classification to the 3 most reliable,
+///   unambiguous gestures (Open Palm = Lock/Unlock, Peace V = 2.0x Zoom Toggle,
+///   Shaka / Thumbs-Up = Framing & Zoom Reset) with stricter confidence gating to
+///   minimize false triggers during normal calls.
+/// - [`GestureMode::AllSix`] enables the full 6-gesture OBSBOT-style repertoire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GestureMode {
+    /// Full 6-gesture repertoire (OpenPalm, PeaceV, IndexPoint, ShakaCall, PinchOk, ThumbsUp).
+    #[default]
+    AllSix,
+    /// High-reliability 3-gesture mode (OpenPalm, PeaceV, ShakaCall/ThumbsUp->Reset).
+    CoreThree,
+}
+
 /// Supported hand gesture classifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +119,7 @@ pub struct GestureDetector {
 
     pub debounce_ms: u32,
     pub cooldown_ms: u32,
+    pub mode: GestureMode,
 
     current_candidate: HandGesture,
     held_ms: u32,
@@ -115,8 +133,14 @@ impl Default for GestureDetector {
 }
 
 impl GestureDetector {
-    /// Creates a new `GestureDetector` with pre-allocated scratch buffers.
+    /// Creates a new `GestureDetector` with pre-allocated scratch buffers in [`GestureMode::AllSix`].
     pub fn new() -> Self {
+        Self::with_mode(GestureMode::AllSix)
+    }
+
+    /// Creates a new `GestureDetector` configured with the requested [`GestureMode`]
+    /// (`500 ms` hold debounce, `1500 ms` refractory cooldown).
+    pub fn with_mode(mode: GestureMode) -> Self {
         Self {
             skin_mask: vec![0u8; MAX_GRID_CELLS],
             filtered_mask: vec![0u8; MAX_GRID_CELLS],
@@ -127,11 +151,33 @@ impl GestureDetector {
 
             debounce_ms: DEFAULT_DEBOUNCE_MS,
             cooldown_ms: DEFAULT_COOLDOWN_MS,
+            mode,
 
             current_candidate: HandGesture::None,
             held_ms: 0,
             cooldown_remaining_ms: 0,
         }
+    }
+
+    /// Returns the active [`GestureMode`].
+    pub fn mode(&self) -> GestureMode {
+        self.mode
+    }
+
+    /// Updates the active [`GestureMode`] and clears any in-progress gesture hold.
+    pub fn set_mode(&mut self, mode: GestureMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.reset();
+        }
+    }
+
+    /// Returns normalized hold progress in `[0.0, 1.0]` toward confirming the current gesture.
+    pub fn hold_progress(&self) -> f32 {
+        if self.current_candidate == HandGesture::None || self.cooldown_remaining_ms > 0 {
+            return 0.0;
+        }
+        (self.held_ms as f32 / self.debounce_ms.max(1) as f32).clamp(0.0, 1.0)
     }
 
     /// Resets gesture detection state and wall-clock debouncers.
@@ -583,15 +629,19 @@ impl GestureDetector {
             let mut gesture = HandGesture::None;
             let mut confidence = 0.0f32;
 
+            let allow_all = self.mode == GestureMode::AllSix;
+
             // Classify with priority and precision:
             //
-            // 1. Pinch / OK Sign (🤏)
+            // 1. Pinch / OK Sign (🤏) — AllSix only (excluded in CoreThree to avoid shadow false triggers)
             // Presence of meaningful enclosed hole (circle loop) between thumb and index finger
             let bbox_area = bw * bh;
             let min_hole_cells = (cand.pixel_count / 20).max(6);
             let hole_to_bbox = enclosed_hole_cells as f32 / bbox_area.max(1) as f32;
-            if enclosed_hole_cells >= min_hole_cells
-                && (0.04..=0.55).contains(&hole_to_bbox)
+            let has_enclosed_hole =
+                enclosed_hole_cells >= min_hole_cells && (0.04..=0.55).contains(&hole_to_bbox);
+            if allow_all
+                && has_enclosed_hole
                 && (0.65..=2.30).contains(&aspect)
                 && lower_fill >= 0.25
                 && fill >= 0.25
@@ -641,8 +691,10 @@ impl GestureDetector {
                 }
             }
             // 4. Shaka / Hang Loose (🤙)
-            // Wide/lateral spread (aspect 0.50..=1.15), thumb & pinky on opposite outer edges
-            else if (0.50..=1.15).contains(&aspect)
+            // Wide/lateral spread (aspect 0.50..=1.15), thumb & pinky on opposite outer edges,
+            // open top gap (never an enclosed O-ring loop).
+            else if !has_enclosed_hole
+                && (0.50..=1.15).contains(&aspect)
                 && lower_fill >= 0.28
                 && peaks == 2
                 && peak_pos[0] <= (bw * 30) / 100
@@ -662,7 +714,7 @@ impl GestureDetector {
                     gesture = HandGesture::ShakaCall;
                 }
             }
-            // 5. Thumbs Up (👍)
+            // 5. Thumbs Up (👍) — in CoreThree maps to ShakaCall (Framing & Zoom Reset).
             // Solid fist base, 1 single peak on lateral side in upper half, compact aspect
             else if (0.70..=1.90).contains(&aspect)
                 && lower_fill >= 0.40
@@ -672,11 +724,16 @@ impl GestureDetector {
                 let aspect_score = 1.0 - ((aspect - 1.25).abs() / 0.6).min(1.0);
                 let fill_score = 1.0 - ((fill - 0.55).abs() / 0.30).min(1.0);
                 confidence = (aspect_score * 0.5 + fill_score * 0.5).clamp(0.0, 1.0);
-                gesture = HandGesture::ThumbsUp;
+                gesture = if allow_all {
+                    HandGesture::ThumbsUp
+                } else {
+                    HandGesture::ShakaCall
+                };
             }
-            // 6. Pointing Up / Index Point (☝)
+            // 6. Pointing Up / Index Point (☝) — AllSix only
             // Elongated tall aspect ratio 1.20..3.80, single central index finger peak, solid fist base
-            else if (1.20..=3.80).contains(&aspect)
+            else if allow_all
+                && (1.20..=3.80).contains(&aspect)
                 && lower_fill >= 0.35
                 && peaks == 1
                 && peak_pos[0] > (bw * 25) / 100
@@ -700,12 +757,16 @@ impl GestureDetector {
         }
 
         // 5. Wall-clock millisecond debouncing and rising-edge trigger with refractory cooldown
+        let min_conf = match self.mode {
+            GestureMode::CoreThree => 0.40,
+            GestureMode::AllSix => 0.30,
+        };
         let mut triggered = false;
         if self.cooldown_remaining_ms > 0 {
             // Do not accumulate hold time while in refractory cooldown so a continuously held
             // hand requires a fresh `debounce_ms` hold after cooldown expires.
             self.held_ms = 0;
-        } else if best_gesture != HandGesture::None && best_conf >= 0.30 {
+        } else if best_gesture != HandGesture::None && best_conf >= min_conf {
             if best_gesture == self.current_candidate {
                 self.held_ms = self.held_ms.saturating_add(dt_ms);
             } else {
@@ -1147,5 +1208,61 @@ mod tests {
             }
         }
         assert!(triggered_30, "30 FPS must trigger once >= 500 ms elapses");
+    }
+
+    #[test]
+    fn gesture_detector_core_three_mode_focuses_on_three_reliable_gestures() {
+        let (w, h) = (320, 240);
+
+        // 1. PinchOk & IndexPoint must be suppressed in CoreThree.
+        let mut det = GestureDetector::with_mode(GestureMode::CoreThree);
+        assert_eq!(det.mode(), GestureMode::CoreThree);
+        assert_eq!(det.debounce_ms, 500);
+        assert_eq!(det.cooldown_ms, 1500);
+
+        let mut pinch_bgra = make_background(w, h);
+        draw_skin_rect(&mut pinch_bgra, w, 130, 190, 110, 170);
+        for y in 128..=152 {
+            for x in 148..=172 {
+                let idx = (y * w + x) * 4;
+                pinch_bgra[idx..idx + 4].copy_from_slice(&[50, 50, 50, 255]);
+            }
+        }
+        let ev_pinch = det.detect_with_dt(&pinch_bgra, w, h, None, 100);
+        assert_eq!(ev_pinch.gesture, HandGesture::None);
+        assert!(!ev_pinch.triggered);
+
+        let mut index_bgra = make_background(w, h);
+        draw_skin_rect(&mut index_bgra, w, 140, 180, 130, 180);
+        draw_skin_rect(&mut index_bgra, w, 154, 166, 60, 130);
+        let ev_index = det.detect_with_dt(&index_bgra, w, h, None, 100);
+        assert_eq!(ev_index.gesture, HandGesture::None);
+
+        // 2. OpenPalm triggers after 500 ms hold and reports hold_progress.
+        let mut palm_bgra = make_background(w, h);
+        draw_skin_rect(&mut palm_bgra, w, 120, 200, 130, 190);
+        draw_skin_rect(&mut palm_bgra, w, 125, 135, 70, 130);
+        draw_skin_rect(&mut palm_bgra, w, 145, 155, 70, 130);
+        draw_skin_rect(&mut palm_bgra, w, 165, 175, 70, 130);
+        draw_skin_rect(&mut palm_bgra, w, 185, 195, 70, 130);
+
+        let ev_half = det.detect_with_dt(&palm_bgra, w, h, None, 250);
+        assert_eq!(ev_half.gesture, HandGesture::OpenPalm);
+        assert!(!ev_half.triggered);
+        assert!((det.hold_progress() - 0.5).abs() < 0.05);
+
+        let ev_fire = det.detect_with_dt(&palm_bgra, w, h, None, 250);
+        assert_eq!(ev_fire.gesture, HandGesture::OpenPalm);
+        assert!(ev_fire.triggered);
+        assert_eq!(det.hold_progress(), 0.0);
+
+        // 3. ThumbsUp maps cleanly to ShakaCall (Reset) in CoreThree.
+        det.reset();
+        let mut thumbs_bgra = make_background(w, h);
+        draw_skin_rect(&mut thumbs_bgra, w, 130, 190, 120, 175);
+        draw_skin_rect(&mut thumbs_bgra, w, 130, 145, 90, 120);
+        let ev_thumbs = det.detect_with_dt(&thumbs_bgra, w, h, None, 500);
+        assert_eq!(ev_thumbs.gesture, HandGesture::ShakaCall);
+        assert!(ev_thumbs.triggered);
     }
 }

@@ -722,6 +722,105 @@ impl BlurIntensity {
     }
 }
 
+/// Temporal EMA smoother with luma-difference motion gating for segmentation alpha mattes.
+///
+/// Stationary background/foreground boundaries are heavily stabilized (`stationary_alpha`) to
+/// eliminate edge shimmer and boiling across frames, while pixels whose frame-to-frame luma
+/// changes beyond `luma_gate_threshold` adapt rapidly (`motion_alpha`) so fast hand or head
+/// movements never ghost.
+#[derive(Debug, Clone)]
+pub struct MatteSmoother {
+    prev_matte: Vec<u8>,
+    prev_luma: Vec<u8>,
+    width: usize,
+    height: usize,
+    initialized: bool,
+    /// EMA blend factor in `[0.05, 1.0]` for stationary pixels (lower = smoother, less shimmer).
+    pub stationary_alpha: f32,
+    /// EMA blend factor in `[0.50, 1.0]` for pixels undergoing rapid luma motion.
+    pub motion_alpha: f32,
+    /// Absolute luma difference (`0..=255`) at which motion gating reaches `motion_alpha`.
+    pub luma_gate_threshold: u8,
+}
+
+impl Default for MatteSmoother {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MatteSmoother {
+    /// Creates a new `MatteSmoother` with webcam-tuned defaults (`stationary = 0.30`,
+    /// `motion = 0.92`, `luma_gate_threshold = 20`).
+    pub fn new() -> Self {
+        Self {
+            prev_matte: Vec::new(),
+            prev_luma: Vec::new(),
+            width: 0,
+            height: 0,
+            initialized: false,
+            stationary_alpha: 0.30,
+            motion_alpha: 0.92,
+            luma_gate_threshold: 20,
+        }
+    }
+
+    /// Resets temporal history (call on camera switch, resolution change, or reconnect).
+    pub fn reset(&mut self) {
+        self.initialized = false;
+    }
+
+    /// Temporally smooths `raw_matte` (`w * h`) using co-located `luma` (`w * h`) for motion
+    /// gating. Allocates only on the first call or when `(w, h)` grows; zero allocations in
+    /// steady state.
+    pub fn smooth(&mut self, raw_matte: &[u8], luma: &[u8], w: usize, h: usize) -> &[u8] {
+        let len = w.saturating_mul(h);
+        if len == 0 || raw_matte.len() < len || luma.len() < len {
+            return &[];
+        }
+
+        if !self.initialized || self.width != w || self.height != h {
+            self.prev_matte.resize(len, 0);
+            self.prev_luma.resize(len, 0);
+            self.prev_matte[..len].copy_from_slice(&raw_matte[..len]);
+            self.prev_luma[..len].copy_from_slice(&luma[..len]);
+            self.width = w;
+            self.height = h;
+            self.initialized = true;
+            return &self.prev_matte[..len];
+        }
+
+        let stat_q8 = (self.stationary_alpha.clamp(0.05, 1.0) * 256.0).round() as u32;
+        let mot_q8 = (self.motion_alpha.clamp(0.50, 1.0) * 256.0).round() as u32;
+        let span_q8 = mot_q8.saturating_sub(stat_q8);
+        let gate = (self.luma_gate_threshold.max(1)) as u32;
+
+        let prev_m = &mut self.prev_matte[..len];
+        let prev_y = &mut self.prev_luma[..len];
+        let raw_m = &raw_matte[..len];
+        let cur_y = &luma[..len];
+
+        for i in 0..len {
+            let ldiff = cur_y[i].abs_diff(prev_y[i]) as u32;
+            let alpha_q8 = if ldiff >= gate {
+                mot_q8
+            } else if ldiff <= 2 {
+                stat_q8
+            } else {
+                stat_q8 + (span_q8 * ldiff) / gate
+            };
+            let inv_q8 = 256 - alpha_q8;
+
+            let m = ((prev_m[i] as u32 * inv_q8 + raw_m[i] as u32 * alpha_q8 + 128) >> 8) as u8;
+            prev_m[i] = m;
+            // Track luma with a responsive 50/50 blend so sustained brightness changes settle fast.
+            prev_y[i] = ((prev_y[i] as u16 + cur_y[i] as u16 + 1) >> 1) as u8;
+        }
+
+        &self.prev_matte[..len]
+    }
+}
+
 /// Reusable scratch buffers for zero-allocation post-processing effects on the 60 FPS hot path.
 #[derive(Debug, Clone, Default)]
 pub struct EffectsScratch {
@@ -741,12 +840,36 @@ pub struct EffectsScratch {
     scale_x0: Vec<usize>,
     scale_x1: Vec<usize>,
     scale_wx: Vec<u16>,
+    /// Temporal EMA + luma-gated matte smoother for alpha-matte portrait bokeh.
+    pub matte_smoother: MatteSmoother,
+    /// Downscaled BGRA luma at segmentation matte resolution (`matte_w * matte_h`).
+    matte_luma_ds: Vec<u8>,
+    /// 1/4-resolution BGRA luma for joint-bilateral matte upsampling (`ds4_w * ds4_h`).
+    luma_ds4: Vec<u8>,
+    /// 1/4-resolution edge-refined alpha matte (`ds4_w * ds4_h`).
+    matte_ds4: Vec<u8>,
+    /// 1/4-res 4-channel premultiplied background `[B*w, G*w, R*w, w]` ping-pong A (`ds4_w * ds4_h * 4`).
+    bg_ds4_a: Vec<u16>,
+    /// 1/4-res 4-channel premultiplied background ping-pong B (`ds4_w * ds4_h * 4`).
+    bg_ds4_b: Vec<u16>,
+    /// 1/8-res 4-channel premultiplied background ping-pong A (`ds8_w * ds8_h * 4`).
+    bg_ds8_a: Vec<u16>,
+    /// 1/8-res 4-channel premultiplied background ping-pong B (`ds8_w * ds8_h * 4`).
+    bg_ds8_b: Vec<u16>,
+    /// Precomputed horizontal indices (`0..ds4_w`) for full-res edge-aware matte sampling.
+    matte_px0: Vec<usize>,
+    matte_px1: Vec<usize>,
 }
 
 impl EffectsScratch {
     /// Creates a new empty `EffectsScratch` buffer pool.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Resets the temporal matte smoother state (call on camera switch or stream reconnect).
+    pub fn reset_matte_smoother(&mut self) {
+        self.matte_smoother.reset();
     }
 }
 
@@ -1111,6 +1234,501 @@ fn apply_portrait_blur_impl(
                 >> 16;
 
             let idx = row_offset + x * 4;
+            let inv = 256 - blend_u32;
+            bgra[idx] = ((bgra[idx] as u32 * inv + bb * blend_u32 + 128) >> 8) as u8;
+            bgra[idx + 1] = ((bgra[idx + 1] as u32 * inv + bg * blend_u32 + 128) >> 8) as u8;
+            bgra[idx + 2] = ((bgra[idx + 2] as u32 * inv + br * blend_u32 + 128) >> 8) as u8;
+        }
+    }
+}
+
+/// Precomputed 256-entry Gaussian range-weight table for joint-bilateral luma edge guidance.
+///
+/// Maps `|luma_a - luma_b|` (`0..=255`) to fixed-point weight in `[1, 256]` (`sigma_r = 14.0`).
+/// A non-zero floor (`1`) ensures weight sums can never degenerate to zero on high-contrast corners.
+fn bilateral_range_lut() -> &'static [u16; 256] {
+    static LUT: OnceLock<[u16; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = [1u16; 256];
+        let two_sigma_sq = 2.0f32 * 14.0 * 14.0;
+        for d in 0..256usize {
+            let df = d as f32;
+            let w = ((-(df * df) / two_sigma_sq).exp() * 256.0).round() as u16;
+            lut[d] = w.max(1);
+        }
+        lut
+    })
+}
+
+/// Fast fixed-point BT.709 luma from `[B, G, R]` bytes (`(19*B + 183*G + 54*R) >> 8`).
+#[inline(always)]
+fn bgra_luma_u8(b: u8, g: u8, r: u8) -> u8 {
+    ((19u32 * b as u32 + 183u32 * g as u32 + 54u32 * r as u32 + 128) >> 8) as u8
+}
+
+/// 5-tap Dual-Kawase pass on 4-channel `u16` premultiplied background buffers `[B*w, G*w, R*w, w]`.
+///
+/// Maximum value per channel is `255 * 255 = 65,025`, so the 8-tap weighted sum fits comfortably
+/// in `u32` (`<= 520,200`) and shifts back into `u16` with zero overflow and zero allocations.
+fn kawase_pass_bg_u16(src: &[u16], dst: &mut [u16], w: usize, h: usize, offset: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let row_elems = w * 4;
+    let last_x = w - 1;
+    let last_y = h - 1;
+
+    for y in 0..h {
+        let ym = y.saturating_sub(offset);
+        let yp = (y + offset).min(last_y);
+        let row_c = &src[y * row_elems..(y + 1) * row_elems];
+        let row_m = &src[ym * row_elems..(ym + 1) * row_elems];
+        let row_p = &src[yp * row_elems..(yp + 1) * row_elems];
+        let out_row = &mut dst[y * row_elems..(y + 1) * row_elems];
+
+        for x in 0..w {
+            let xm = x.saturating_sub(offset) * 4;
+            let xp = (x + offset).min(last_x) * 4;
+            let xc = x * 4;
+
+            for c in 0..4 {
+                let sum = (row_c[xc + c] as u32) * 4
+                    + row_m[xm + c] as u32
+                    + row_m[xp + c] as u32
+                    + row_p[xm + c] as u32
+                    + row_p[xp + c] as u32;
+                out_row[xc + c] = ((sum + 4) >> 3) as u16;
+            }
+        }
+    }
+}
+
+/// Applies real foreground-excluded Alpha-Matte Portrait Bokeh to a premultiplied BGRA buffer
+/// with zero per-frame heap allocations once `scratch` is warmed up.
+///
+/// Pipeline:
+/// 1. Downscales BGRA luma to `matte_w × matte_h` and runs [`MatteSmoother`] (temporal EMA with
+///    luma-difference motion gating) to eliminate boundary shimmer without ghosting.
+/// 2. Performs 3×3 luma-guided joint-bilateral upsampling of the smoothed segmentation matte
+///    onto the `1/4×` processing grid so coarse `256×144` ML mattes snap crisply to hair,
+///    shoulders, and ears.
+/// 3. Builds a foreground-excluded premultiplied background buffer `(1 - alpha) * BGR` +
+///    `(1 - alpha)` weight, runs a `1/4×` + `1/8×` Dual-Kawase blur pyramid, and normalizes by
+///    the blurred background weight so foreground colors NEVER halo-bleed into the background.
+/// 4. Composites full-res BGRA with fast edge-aware matte refinement on boundary pixels while
+///    skipping pure-foreground interiors completely (zero foreground softening).
+///
+/// If `matte` is empty or has invalid dimensions, falls back cleanly to
+/// [`apply_portrait_blur_with_scratch`] (oval vignette) so callers never crash.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_portrait_bokeh_with_matte(
+    bgra: &mut [u8],
+    width: u32,
+    height: u32,
+    matte: &[u8],
+    matte_w: u32,
+    matte_h: u32,
+    blur_amount: f32,
+    scratch: &mut EffectsScratch,
+) {
+    let eff_amount = blur_amount.clamp(0.0, 1.0);
+    let w = width as usize;
+    let h = height as usize;
+    if eff_amount <= 0.001 || w < 2 || h < 2 {
+        return;
+    }
+
+    let mw = matte_w as usize;
+    let mh = matte_h as usize;
+    let Some(matte_len) = mw.checked_mul(mh) else {
+        apply_portrait_blur_impl(bgra, w, h, eff_amount, None, scratch);
+        return;
+    };
+    if mw == 0 || mh == 0 || matte.len() < matte_len {
+        apply_portrait_blur_impl(bgra, w, h, eff_amount, None, scratch);
+        return;
+    }
+
+    let Some(total_pixels) = w.checked_mul(h) else {
+        return;
+    };
+    let Some(byte_len) = total_pixels.checked_mul(4) else {
+        return;
+    };
+    if bgra.len() < byte_len {
+        return;
+    }
+
+    let row_bytes = w * 4;
+    let range_lut = bilateral_range_lut();
+
+    // 1. Extract co-located BGRA luma at matte resolution (`mw x mh`) and temporally smooth matte.
+    scratch.matte_luma_ds.resize(matte_len, 0);
+    for my in 0..mh {
+        let sy = ((my * h) + (mh / 2)) / mh;
+        let sy = sy.min(h - 1);
+        let src_row = &bgra[sy * row_bytes..(sy + 1) * row_bytes];
+        let dst_row = &mut scratch.matte_luma_ds[my * mw..(my + 1) * mw];
+        for mx in 0..mw {
+            let sx = (((mx * w) + (mw / 2)) / mw).min(w - 1) * 4;
+            dst_row[mx] = bgra_luma_u8(src_row[sx], src_row[sx + 1], src_row[sx + 2]);
+        }
+    }
+    let smoothed_len = scratch
+        .matte_smoother
+        .smooth(
+            &matte[..matte_len],
+            &scratch.matte_luma_ds[..matte_len],
+            mw,
+            mh,
+        )
+        .len();
+    if smoothed_len < matte_len {
+        apply_portrait_blur_impl(bgra, w, h, eff_amount, None, scratch);
+        return;
+    }
+
+    // 2. 1/4-res BGRA downsample (`blur_ds4_a` + `luma_ds4`) and 3x3 luma-guided joint-bilateral
+    //    matte upsampling (`matte_ds4`).
+    let ds4_w = (w / 4).max(1);
+    let ds4_h = (h / 4).max(1);
+    let ds4_pixels = ds4_w * ds4_h;
+    let ds4_row_bytes = ds4_w * 3;
+    let ds4_bg_elems = ds4_pixels * 4;
+
+    scratch.blur_ds4_a.resize(ds4_pixels * 3, 0);
+    scratch.luma_ds4.resize(ds4_pixels, 0);
+    scratch.matte_ds4.resize(ds4_pixels, 0);
+    scratch.bg_ds4_a.resize(ds4_bg_elems, 0);
+    scratch.bg_ds4_b.resize(ds4_bg_elems, 0);
+
+    for dy in 0..ds4_h {
+        let sy0 = (dy * 4).min(h - 1);
+        let sy1 = (dy * 4 + 3).min(h - 1);
+        let r0 = &bgra[sy0 * row_bytes..(sy0 + 1) * row_bytes];
+        let r1 = &bgra[sy1 * row_bytes..(sy1 + 1) * row_bytes];
+        let dst_rgb = &mut scratch.blur_ds4_a[dy * ds4_row_bytes..(dy + 1) * ds4_row_bytes];
+        let dst_luma = &mut scratch.luma_ds4[dy * ds4_w..(dy + 1) * ds4_w];
+
+        for dx in 0..ds4_w {
+            let sx0 = (dx * 4).min(w - 1) * 4;
+            let sx1 = (dx * 4 + 3).min(w - 1) * 4;
+            let di = dx * 3;
+
+            let b = ((r0[sx0] as u32 + r0[sx1] as u32 + r1[sx0] as u32 + r1[sx1] as u32 + 2) >> 2)
+                as u8;
+            let g = ((r0[sx0 + 1] as u32
+                + r0[sx1 + 1] as u32
+                + r1[sx0 + 1] as u32
+                + r1[sx1 + 1] as u32
+                + 2)
+                >> 2) as u8;
+            let r = ((r0[sx0 + 2] as u32
+                + r0[sx1 + 2] as u32
+                + r1[sx0 + 2] as u32
+                + r1[sx1 + 2] as u32
+                + 2)
+                >> 2) as u8;
+
+            dst_rgb[di] = b;
+            dst_rgb[di + 1] = g;
+            dst_rgb[di + 2] = r;
+            dst_luma[dx] = bgra_luma_u8(b, g, r);
+        }
+    }
+
+    // 3x3 joint-bilateral upsampling of `smoothed_matte` (`mw x mh`) guided by `luma_ds4`.
+    {
+        const SPATIAL_W: [[u32; 3]; 3] = [[1, 2, 1], [2, 4, 2], [1, 2, 1]];
+        let smoothed = &scratch.matte_smoother.prev_matte[..matte_len];
+        let m_luma = &scratch.matte_luma_ds[..matte_len];
+        let luma_ds4 = &scratch.luma_ds4[..ds4_pixels];
+        let out_matte = &mut scratch.matte_ds4[..ds4_pixels];
+
+        let max_mx = mw as isize - 1;
+        let max_my = mh as isize - 1;
+
+        for dy in 0..ds4_h {
+            let cy = (((dy * mh) + (ds4_h / 2)) / ds4_h).min(mh - 1) as isize;
+            let ds_row = dy * ds4_w;
+            for dx in 0..ds4_w {
+                let cx = (((dx * mw) + (ds4_w / 2)) / ds4_w).min(mw - 1) as isize;
+                let guide_y = luma_ds4[ds_row + dx];
+
+                let mut acc_a = 0u32;
+                let mut acc_w = 0u32;
+
+                for ky in 0..3usize {
+                    let sy = (cy + ky as isize - 1).clamp(0, max_my) as usize;
+                    let m_row = sy * mw;
+                    for kx in 0..3usize {
+                        let sx = (cx + kx as isize - 1).clamp(0, max_mx) as usize;
+                        let idx = m_row + sx;
+                        let diff = guide_y.abs_diff(m_luma[idx]) as usize;
+                        let w_tot = SPATIAL_W[ky][kx] * range_lut[diff] as u32;
+                        acc_a += smoothed[idx] as u32 * w_tot;
+                        acc_w += w_tot;
+                    }
+                }
+
+                out_matte[ds_row + dx] = if acc_w > 0 {
+                    ((acc_a + (acc_w >> 1)) / acc_w).min(255) as u8
+                } else {
+                    smoothed[cy as usize * mw + cx as usize]
+                };
+            }
+        }
+    }
+
+    // 3. Build foreground-excluded premultiplied background `[B*bg_w, G*bg_w, R*bg_w, bg_w]`.
+    //    Foreground pixels (`fg_alpha >= 224`) get exact weight `0`, making foreground color
+    //    bleed / haloing into the blurred background mathematically impossible.
+    for i in 0..ds4_pixels {
+        let fg = scratch.matte_ds4[i] as u32;
+        let bg_w: u16 = if fg >= 224 {
+            0
+        } else if fg == 0 {
+            255
+        } else {
+            (((224 - fg) * 255 + 112) / 224) as u16
+        };
+        let si = i * 3;
+        let di = i * 4;
+        scratch.bg_ds4_a[di] = scratch.blur_ds4_a[si] as u16 * bg_w;
+        scratch.bg_ds4_a[di + 1] = scratch.blur_ds4_a[si + 1] as u16 * bg_w;
+        scratch.bg_ds4_a[di + 2] = scratch.blur_ds4_a[si + 2] as u16 * bg_w;
+        scratch.bg_ds4_a[di + 3] = bg_w;
+    }
+
+    // Level 1 (1/4-res): 2 premultiplied Kawase passes.
+    kawase_pass_bg_u16(&scratch.bg_ds4_a, &mut scratch.bg_ds4_b, ds4_w, ds4_h, 1);
+    kawase_pass_bg_u16(&scratch.bg_ds4_b, &mut scratch.bg_ds4_a, ds4_w, ds4_h, 2);
+
+    // Level 2 (1/8-res): downsample + 2..3 premultiplied Kawase passes blended continuously
+    // with `eff_amount` for creamy optical bokeh.
+    if ds4_w >= 2 && ds4_h >= 2 && eff_amount > 0.20 {
+        let ds8_w = (ds4_w / 2).max(1);
+        let ds8_h = (ds4_h / 2).max(1);
+        let ds8_elems = ds8_w * ds8_h * 4;
+        scratch.bg_ds8_a.resize(ds8_elems, 0);
+        scratch.bg_ds8_b.resize(ds8_elems, 0);
+
+        let ds4_row_elems = ds4_w * 4;
+        let ds8_row_elems = ds8_w * 4;
+        for dy in 0..ds8_h {
+            let sy0 = (dy * 2).min(ds4_h - 1);
+            let sy1 = (dy * 2 + 1).min(ds4_h - 1);
+            let r0 = &scratch.bg_ds4_a[sy0 * ds4_row_elems..(sy0 + 1) * ds4_row_elems];
+            let r1 = &scratch.bg_ds4_a[sy1 * ds4_row_elems..(sy1 + 1) * ds4_row_elems];
+            let out_row = &mut scratch.bg_ds8_a[dy * ds8_row_elems..(dy + 1) * ds8_row_elems];
+            for dx in 0..ds8_w {
+                let sx0 = (dx * 2).min(ds4_w - 1) * 4;
+                let sx1 = (dx * 2 + 1).min(ds4_w - 1) * 4;
+                let di = dx * 4;
+                for c in 0..4 {
+                    let s = r0[sx0 + c] as u32
+                        + r0[sx1 + c] as u32
+                        + r1[sx0 + c] as u32
+                        + r1[sx1 + c] as u32;
+                    out_row[di + c] = ((s + 2) >> 2) as u16;
+                }
+            }
+        }
+
+        kawase_pass_bg_u16(&scratch.bg_ds8_a, &mut scratch.bg_ds8_b, ds8_w, ds8_h, 1);
+        kawase_pass_bg_u16(&scratch.bg_ds8_b, &mut scratch.bg_ds8_a, ds8_w, ds8_h, 2);
+        let ds8_src: &[u16] = if eff_amount > 0.65 {
+            kawase_pass_bg_u16(&scratch.bg_ds8_a, &mut scratch.bg_ds8_b, ds8_w, ds8_h, 3);
+            &scratch.bg_ds8_b
+        } else {
+            &scratch.bg_ds8_a
+        };
+
+        let deep_w = (((eff_amount - 0.20) / 0.80).clamp(0.0, 1.0) * 256.0).round() as u32;
+        let inv_deep_w = 256 - deep_w;
+
+        for dy in 0..ds4_h {
+            let fy = (((2 * dy as i64 + 1) * (ds8_h as i64) * 256) / (2 * ds4_h as i64) - 128)
+                .clamp(0, ((ds8_h - 1) as i64) * 256);
+            let y0 = (fy >> 8) as usize;
+            let wy = (fy & 0xFF) as u32;
+            let inv_wy = 256 - wy;
+            let y1 = (y0 + 1).min(ds8_h - 1);
+
+            let r0 = &ds8_src[y0 * ds8_row_elems..(y0 + 1) * ds8_row_elems];
+            let r1 = &ds8_src[y1 * ds8_row_elems..(y1 + 1) * ds8_row_elems];
+            let dst_row = &mut scratch.bg_ds4_a[dy * ds4_row_elems..(dy + 1) * ds4_row_elems];
+
+            for dx in 0..ds4_w {
+                let fx = (((2 * dx as i64 + 1) * (ds8_w as i64) * 256) / (2 * ds4_w as i64) - 128)
+                    .clamp(0, ((ds8_w - 1) as i64) * 256);
+                let x0 = ((fx >> 8) as usize) * 4;
+                let wx = (fx & 0xFF) as u32;
+                let inv_wx = 256 - wx;
+                let x1 = (((fx >> 8) as usize) + 1).min(ds8_w - 1) * 4;
+
+                let w00 = inv_wx * inv_wy;
+                let w10 = wx * inv_wy;
+                let w01 = inv_wx * wy;
+                let w11 = wx * wy;
+                let di = dx * 4;
+
+                for c in 0..4 {
+                    let up = ((r0[x0 + c] as u64 * w00 as u64
+                        + r0[x1 + c] as u64 * w10 as u64
+                        + r1[x0 + c] as u64 * w01 as u64
+                        + r1[x1 + c] as u64 * w11 as u64
+                        + 32_768)
+                        >> 16) as u32;
+                    dst_row[di + c] =
+                        ((dst_row[di + c] as u32 * inv_deep_w + up * deep_w + 128) >> 8) as u16;
+                }
+            }
+        }
+    }
+
+    // Normalize premultiplied background `[B*w, G*w, R*w] / w` back into `scratch.blur_ds4_a`.
+    for i in 0..ds4_pixels {
+        let bi = i * 4;
+        let w_sum = scratch.bg_ds4_a[bi + 3] as u32;
+        if w_sum > 0 {
+            let half = w_sum >> 1;
+            let si = i * 3;
+            scratch.blur_ds4_a[si] = ((scratch.bg_ds4_a[bi] as u32 + half) / w_sum).min(255) as u8;
+            scratch.blur_ds4_a[si + 1] =
+                ((scratch.bg_ds4_a[bi + 1] as u32 + half) / w_sum).min(255) as u8;
+            scratch.blur_ds4_a[si + 2] =
+                ((scratch.bg_ds4_a[bi + 2] as u32 + half) / w_sum).min(255) as u8;
+        }
+    }
+
+    // 4. Precompute horizontal bilinear upsample indices for 1/4-res -> full-res composite.
+    scratch.blur_x0.resize(w, 0);
+    scratch.blur_x1.resize(w, 0);
+    scratch.blur_wx.resize(w, 0);
+    scratch.matte_px0.resize(w, 0);
+    scratch.matte_px1.resize(w, 0);
+
+    let max_ds_x_fp = ((ds4_w - 1) as i64) * 256;
+    let max_ds_y_fp = ((ds4_h - 1) as i64) * 256;
+    for x in 0..w {
+        let fx = (((2 * x as i64 + 1) * (ds4_w as i64) * 256) / (2 * w as i64) - 128)
+            .clamp(0, max_ds_x_fp);
+        let x0 = (fx >> 8) as usize;
+        let x1 = (x0 + 1).min(ds4_w - 1);
+        scratch.blur_x0[x] = x0 * 3;
+        scratch.blur_x1[x] = x1 * 3;
+        scratch.blur_wx[x] = (fx & 0xFF) as u16;
+        scratch.matte_px0[x] = x0;
+        scratch.matte_px1[x] = x1;
+    }
+
+    // 5. Composite full-res BGRA with edge-aware joint-bilateral matte refinement on boundaries.
+    //    Pure-foreground interiors (`a00..a11 == 255`) skip immediately for bit-exact sharpness.
+    let eff_u32 = (eff_amount * 256.0).round() as u32;
+    let blurred = &scratch.blur_ds4_a;
+    let matte_ds4 = &scratch.matte_ds4;
+    let luma_ds4 = &scratch.luma_ds4;
+    let blur_x0 = &scratch.blur_x0;
+    let blur_x1 = &scratch.blur_x1;
+    let blur_wx = &scratch.blur_wx;
+    let matte_px0 = &scratch.matte_px0;
+    let matte_px1 = &scratch.matte_px1;
+
+    for y in 0..h {
+        let row_offset = y * row_bytes;
+
+        let fy = (((2 * y as i64 + 1) * (ds4_h as i64) * 256) / (2 * h as i64) - 128)
+            .clamp(0, max_ds_y_fp);
+        let y0 = (fy >> 8) as usize;
+        let wy = (fy & 0xFF) as u32;
+        let inv_wy = 256 - wy;
+        let y1 = (y0 + 1).min(ds4_h - 1);
+
+        let b_row0 = &blurred[y0 * ds4_row_bytes..(y0 + 1) * ds4_row_bytes];
+        let b_row1 = &blurred[y1 * ds4_row_bytes..(y1 + 1) * ds4_row_bytes];
+        let m_row0 = &matte_ds4[y0 * ds4_w..(y0 + 1) * ds4_w];
+        let m_row1 = &matte_ds4[y1 * ds4_w..(y1 + 1) * ds4_w];
+        let l_row0 = &luma_ds4[y0 * ds4_w..(y0 + 1) * ds4_w];
+        let l_row1 = &luma_ds4[y1 * ds4_w..(y1 + 1) * ds4_w];
+
+        for x in 0..w {
+            let mx0 = matte_px0[x];
+            let mx1 = matte_px1[x];
+            let a00 = m_row0[mx0];
+            let a10 = m_row0[mx1];
+            let a01 = m_row1[mx0];
+            let a11 = m_row1[mx1];
+
+            // Fast path 1: pure foreground -> leave pixel 100% untouched.
+            if a00 == 255 && a10 == 255 && a01 == 255 && a11 == 255 {
+                continue;
+            }
+
+            let wx = blur_wx[x] as u32;
+            let inv_wx = 256 - wx;
+            let w00 = inv_wx * inv_wy;
+            let w10 = wx * inv_wy;
+            let w01 = inv_wx * wy;
+            let w11 = wx * wy;
+
+            let idx = row_offset + x * 4;
+
+            let blend_u32 = if a00 == 0 && a10 == 0 && a01 == 0 && a11 == 0 {
+                // Fast path 2: pure background -> full continuous blur amount.
+                eff_u32
+            } else {
+                // Boundary pixel: 4-tap luma-guided joint-bilateral matte upsample.
+                let px_luma = bgra_luma_u8(bgra[idx], bgra[idx + 1], bgra[idx + 2]);
+                let jb00 =
+                    ((w00 >> 8) + 1) * range_lut[px_luma.abs_diff(l_row0[mx0]) as usize] as u32;
+                let jb10 =
+                    ((w10 >> 8) + 1) * range_lut[px_luma.abs_diff(l_row0[mx1]) as usize] as u32;
+                let jb01 =
+                    ((w01 >> 8) + 1) * range_lut[px_luma.abs_diff(l_row1[mx0]) as usize] as u32;
+                let jb11 =
+                    ((w11 >> 8) + 1) * range_lut[px_luma.abs_diff(l_row1[mx1]) as usize] as u32;
+                let jb_sum = jb00 + jb10 + jb01 + jb11;
+                let fg_alpha = if jb_sum > 0 {
+                    (a00 as u32 * jb00
+                        + a10 as u32 * jb10
+                        + a01 as u32 * jb01
+                        + a11 as u32 * jb11
+                        + (jb_sum >> 1))
+                        / jb_sum
+                } else {
+                    a00 as u32
+                };
+                let bg_alpha = 255u32.saturating_sub(fg_alpha.min(255));
+                (bg_alpha * eff_u32 + 127) / 255
+            };
+
+            if blend_u32 == 0 {
+                continue;
+            }
+
+            let x0 = blur_x0[x];
+            let x1 = blur_x1[x];
+
+            let bb = (b_row0[x0] as u32 * w00
+                + b_row0[x1] as u32 * w10
+                + b_row1[x0] as u32 * w01
+                + b_row1[x1] as u32 * w11
+                + 32_768)
+                >> 16;
+            let bg = (b_row0[x0 + 1] as u32 * w00
+                + b_row0[x1 + 1] as u32 * w10
+                + b_row1[x0 + 1] as u32 * w01
+                + b_row1[x1 + 1] as u32 * w11
+                + 32_768)
+                >> 16;
+            let br = (b_row0[x0 + 2] as u32 * w00
+                + b_row0[x1 + 2] as u32 * w10
+                + b_row1[x0 + 2] as u32 * w01
+                + b_row1[x1 + 2] as u32 * w11
+                + 32_768)
+                >> 16;
+
             let inv = 256 - blend_u32;
             bgra[idx] = ((bgra[idx] as u32 * inv + bb * blend_u32 + 128) >> 8) as u8;
             bgra[idx + 1] = ((bgra[idx + 1] as u32 * inv + bg * blend_u32 + 128) >> 8) as u8;
@@ -2745,5 +3363,242 @@ mod tests {
         let mut h_rt = vec![0u8; hd_bgra.len()];
         assert!(crate::write_planes_bgra(&h_planes, &mut h_rt, hw as usize));
         assert!(h_rt[2] >= 252 && h_rt[1] <= 3 && h_rt[0] <= 3);
+    }
+
+    #[test]
+    fn portrait_bokeh_with_matte_preserves_fg_blurs_bg_and_has_zero_halo_bleed() {
+        let (w, h) = (128u32, 96u32);
+        let (mw, mh) = (32u32, 24u32);
+        let mut base = vec![0u8; (w * h * 4) as usize];
+
+        // Left half (x < 64): high-contrast bright neon-red foreground `(B=0, G=0, R=255)`.
+        // Right half (x >= 64): dark blue checkerboard background `(B=200/40, G=16, R=0)`.
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = (y * w as usize + x) * 4;
+                if x < 64 {
+                    base[idx] = 0;
+                    base[idx + 1] = 0;
+                    base[idx + 2] = 255;
+                    base[idx + 3] = 255;
+                } else {
+                    let b = if ((x / 2) + (y / 2)) % 2 == 0 {
+                        200
+                    } else {
+                        40
+                    };
+                    base[idx] = b;
+                    base[idx + 1] = 16;
+                    base[idx + 2] = 0;
+                    base[idx + 3] = 255;
+                }
+            }
+        }
+
+        // Foreground matte matching left half (`mx < 16` => 255, `mx >= 16` => 0).
+        let mut matte = vec![0u8; (mw * mh) as usize];
+        for my in 0..mh as usize {
+            for mx in 0..mw as usize {
+                matte[my * mw as usize + mx] = if mx < 16 { 255 } else { 0 };
+            }
+        }
+
+        let mut scratch = EffectsScratch::new();
+        let mut out = base.clone();
+        apply_portrait_bokeh_with_matte(&mut out, w, h, &matte, mw, mh, 1.0, &mut scratch);
+
+        // 1. Foreground interior must stay 100% bit-for-bit untouched.
+        for y in 8..(h as usize - 8) {
+            for x in 4..56 {
+                let idx = (y * w as usize + x) * 4;
+                assert_eq!(
+                    &out[idx..idx + 4],
+                    &base[idx..idx + 4],
+                    "foreground pixel ({x},{y}) must stay sharp and untouched"
+                );
+            }
+        }
+
+        // 2. Zero foreground red halo bleed into the blurred background right next to the edge!
+        for y in 8..(h as usize - 8) {
+            for x in 68..(w as usize - 4) {
+                let idx = (y * w as usize + x) * 4;
+                assert_eq!(
+                    out[idx + 2],
+                    0,
+                    "red foreground must NOT halo-bleed into background at ({x},{y}): R={}",
+                    out[idx + 2]
+                );
+            }
+        }
+
+        // 3. Background checkerboard must be strongly blurred toward its mean (120).
+        let mut bg_dev_orig = 0u64;
+        let mut bg_dev_blur = 0u64;
+        for y in 16..(h as usize - 16) {
+            for x in 80..(w as usize - 16) {
+                let idx = (y * w as usize + x) * 4;
+                bg_dev_orig += (base[idx] as i32 - 120).unsigned_abs() as u64;
+                bg_dev_blur += (out[idx] as i32 - 120).unsigned_abs() as u64;
+            }
+        }
+        assert!(
+            bg_dev_blur * 4 < bg_dev_orig,
+            "background checkerboard should blur smoothly: orig_dev={bg_dev_orig}, blur_dev={bg_dev_blur}"
+        );
+    }
+
+    #[test]
+    fn portrait_bokeh_with_matte_continuous_slider_and_zero_steady_state_alloc() {
+        let (w, h) = (128u32, 96u32);
+        let (mw, mh) = (32u32, 24u32);
+        let mut base = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = (y * w as usize + x) * 4;
+                let v = if ((x / 2) + (y / 2)) % 2 == 0 {
+                    220
+                } else {
+                    20
+                };
+                base[idx] = v;
+                base[idx + 1] = v;
+                base[idx + 2] = v;
+                base[idx + 3] = 255;
+            }
+        }
+        let matte = vec![0u8; (mw * mh) as usize];
+        let mut scratch = EffectsScratch::new();
+
+        // Warm up at full blur_amount so all pyramid buffers reach steady-state capacity.
+        let mut warm = base.clone();
+        apply_portrait_bokeh_with_matte(&mut warm, w, h, &matte, mw, mh, 1.0, &mut scratch);
+
+        let ptrs_before = (
+            scratch.blur_ds4_a.as_ptr(),
+            scratch.bg_ds4_a.as_ptr(),
+            scratch.bg_ds4_b.as_ptr(),
+            scratch.bg_ds8_a.as_ptr(),
+            scratch.bg_ds8_b.as_ptr(),
+            scratch.matte_ds4.as_ptr(),
+            scratch.luma_ds4.as_ptr(),
+            scratch.matte_luma_ds.as_ptr(),
+        );
+        let caps_before = (
+            scratch.blur_ds4_a.capacity(),
+            scratch.bg_ds4_a.capacity(),
+            scratch.bg_ds4_b.capacity(),
+            scratch.bg_ds8_a.capacity(),
+            scratch.bg_ds8_b.capacity(),
+            scratch.matte_ds4.capacity(),
+            scratch.luma_ds4.capacity(),
+            scratch.matte_luma_ds.capacity(),
+        );
+
+        let bg_px = (48 * w as usize + 64) * 4;
+        let mut prev_diff = (base[bg_px] as i32 - 120).abs();
+        for amt in [0.15f32, 0.40, 0.70, 1.0] {
+            let mut buf = base.clone();
+            apply_portrait_bokeh_with_matte(&mut buf, w, h, &matte, mw, mh, amt, &mut scratch);
+
+            assert_eq!(
+                (
+                    scratch.blur_ds4_a.as_ptr(),
+                    scratch.bg_ds4_a.as_ptr(),
+                    scratch.bg_ds4_b.as_ptr(),
+                    scratch.bg_ds8_a.as_ptr(),
+                    scratch.bg_ds8_b.as_ptr(),
+                    scratch.matte_ds4.as_ptr(),
+                    scratch.luma_ds4.as_ptr(),
+                    scratch.matte_luma_ds.as_ptr(),
+                ),
+                ptrs_before,
+                "steady-state matte bokeh must not reallocate any scratch buffer"
+            );
+            assert_eq!(
+                (
+                    scratch.blur_ds4_a.capacity(),
+                    scratch.bg_ds4_a.capacity(),
+                    scratch.bg_ds4_b.capacity(),
+                    scratch.bg_ds8_a.capacity(),
+                    scratch.bg_ds8_b.capacity(),
+                    scratch.matte_ds4.capacity(),
+                    scratch.luma_ds4.capacity(),
+                    scratch.matte_luma_ds.capacity(),
+                ),
+                caps_before
+            );
+
+            let diff = (buf[bg_px] as i32 - 120).abs();
+            assert!(
+                diff <= prev_diff,
+                "blur_amount={amt} diff ({diff}) should not regress vs previous ({prev_diff})"
+            );
+            prev_diff = diff;
+        }
+        assert!(
+            prev_diff < 25,
+            "full blur should converge strongly toward mean"
+        );
+    }
+
+    #[test]
+    fn portrait_bokeh_with_matte_falls_back_to_oval_when_matte_absent() {
+        let (w, h) = (64u32, 48u32);
+        let mut base = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let v = if (x + y) % 2 == 0 { 220 } else { 40 };
+                let idx = (y * w as usize + x) * 4;
+                base[idx] = v;
+                base[idx + 1] = v;
+                base[idx + 2] = v;
+                base[idx + 3] = 255;
+            }
+        }
+
+        let mut via_matte_fallback = base.clone();
+        let mut via_oval = base.clone();
+        let mut s1 = EffectsScratch::new();
+        let mut s2 = EffectsScratch::new();
+
+        apply_portrait_bokeh_with_matte(&mut via_matte_fallback, w, h, &[], 0, 0, 0.75, &mut s1);
+        apply_portrait_blur_with_scratch(&mut via_oval, w, h, 0.75, None, &mut s2);
+
+        assert_eq!(
+            via_matte_fallback, via_oval,
+            "absent matte should fall back identically to oval portrait vignette"
+        );
+    }
+
+    #[test]
+    fn matte_smoother_stabilizes_stationary_shimmer_and_tracks_motion() {
+        let mut smoother = MatteSmoother::new();
+        let (w, h) = (4, 4);
+        let len = w * h;
+
+        let luma_still = vec![100u8; len];
+        let raw_fg = vec![240u8; len];
+        let first = smoother.smooth(&raw_fg, &luma_still, w, h).to_vec();
+        assert_eq!(first, raw_fg);
+
+        // Stationary frame with sudden noisy drop to 140: heavy EMA smoothing dampens shimmer.
+        let noisy_drop = vec![140u8; len];
+        let smoothed_still = smoother.smooth(&noisy_drop, &luma_still, w, h).to_vec();
+        assert!(
+            smoothed_still[0] > 195 && smoothed_still[0] < 225,
+            "stationary noise should be strongly damped, got {}",
+            smoothed_still[0]
+        );
+
+        // High-motion frame (luma jumps by +60) with matte drop to 20: motion gate opens immediately.
+        let luma_motion = vec![160u8; len];
+        let fast_bg = vec![20u8; len];
+        let smoothed_motion = smoother.smooth(&fast_bg, &luma_motion, w, h).to_vec();
+        assert!(
+            smoothed_motion[0] < 50,
+            "motion-gated pixel should adapt rapidly without ghosting, got {}",
+            smoothed_motion[0]
+        );
     }
 }

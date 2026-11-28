@@ -12,3 +12,7 @@ serde = { workspace = true }
 openh264 = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17"] }
+
+[target.'cfg(windows)'.dependencies]
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17", "directml"] }

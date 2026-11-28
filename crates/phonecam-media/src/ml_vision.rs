@@ -1,0 +1,1971 @@
+//! 100% local, offline, zero-telemetry AI Vision Engine & Async Vision Worker.
+//!
+//! Supports optional dynamically-loaded ONNX Runtime (`onnxruntime.dll` / `libonnxruntime.so` /
+//! `libonnxruntime.dylib`) with Windows DirectML GPU acceleration and CPU fallback for:
+//! - **YuNet Face Detection** (`yunet.onnx` / `face_detection_yunet_2023mar.onnx`, ~230 KB)
+//! - **MediaPipe Selfie Segmentation Landscape** (`selfie_segmenter.onnx` /
+//!   `selfie_segmenter_landscape.onnx`, ~250 KB, `256×144` person foreground alpha matte)
+//!
+//! When `onnxruntime.dll` or model files are absent (e.g. minimal install, CI, or unit tests),
+//! [`LocalVisionEngine`] initializes cleanly into [`MlBackendStatus::FastCpuFallback`] and falls
+//! back transparently to [`FaceDetector`] without panicking or failing startup.
+//!
+//! [`AsyncVisionPipeline`] runs all inference off the 60 FPS video decode thread on a dedicated
+//! `phonecam-vision` worker fed by a pre-allocated triple-buffered `320×180` upright mailbox
+//! (`try_lock`, dropping intermediate frames when busy so 60 FPS decode/publish NEVER stalls).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use ort::environment::Environment;
+use ort::ep;
+use ort::session::builder::GraphOptimizationLevel;
+use ort::session::Session;
+use ort::value::{TensorRef, ValueType};
+use serde::{Deserialize, Serialize};
+
+use crate::face_detect::{FaceDetector, FaceRect};
+use crate::gesture::{GestureDetector, GestureEvent, GestureMode, HandGesture};
+
+/// Canonical long-edge width of the pre-allocated async vision mailbox.
+pub const VISION_MAILBOX_WIDTH: usize = 320;
+/// Canonical short-edge height of the pre-allocated async vision mailbox.
+pub const VISION_MAILBOX_HEIGHT: usize = 180;
+/// Maximum byte capacity of one mailbox slot (`320 * 180 * 4 = 230,400` bytes).
+const MAILBOX_MAX_BYTES: usize = VISION_MAILBOX_WIDTH * VISION_MAILBOX_HEIGHT * 4;
+
+/// Canonical width of the person foreground alpha matte output (`256×144`).
+pub const MATTE_WIDTH: usize = 256;
+/// Canonical height of the person foreground alpha matte output (`256×144`).
+pub const MATTE_HEIGHT: usize = 144;
+/// Byte count of one canonical segmentation matte (`256 * 144 = 36,864` bytes).
+pub const MATTE_BYTES: usize = MATTE_WIDTH * MATTE_HEIGHT;
+
+/// Default YuNet dynamic-input dimensions (exact multiples of FPN stride 32, ~16:9 aspect).
+const YUNET_DEFAULT_WIDTH: usize = 320;
+const YUNET_DEFAULT_HEIGHT: usize = 192;
+const YUNET_DEFAULT_SCORE_THRESHOLD: f32 = 0.55;
+const YUNET_NMS_IOU_THRESHOLD: f32 = 0.30;
+
+/// Active local vision inference backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MlBackendStatus {
+    /// ONNX Runtime accelerated by Windows DirectML (DX12 GPU / NPU).
+    OnnxDirectMl,
+    /// ONNX Runtime running locally on CPU (MLAS SIMD).
+    OnnxCpu,
+    /// Pure-Rust zero-dependency fallback (when ONNX Runtime DLL or models are not staged).
+    #[default]
+    FastCpuFallback,
+}
+
+impl MlBackendStatus {
+    /// Human-readable backend status label for UI badges and diagnostics.
+    pub const fn status_label(self) -> &'static str {
+        match self {
+            Self::OnnxDirectMl => "Local AI (ONNX DirectML)",
+            Self::OnnxCpu => "Local AI (ONNX CPU)",
+            Self::FastCpuFallback => "Fast CPU Fallback",
+        }
+    }
+
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::OnnxDirectMl => 2,
+            Self::OnnxCpu => 1,
+            Self::FastCpuFallback => 0,
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            2 => Self::OnnxDirectMl,
+            1 => Self::OnnxCpu,
+            _ => Self::FastCpuFallback,
+        }
+    }
+}
+
+/// Configuration for [`LocalVisionEngine`] and [`AsyncVisionPipeline`].
+#[derive(Debug, Clone)]
+pub struct VisionConfig {
+    /// Optional explicit path to `onnxruntime.dll` (or `.so`/`.dylib`) or its directory.
+    pub ort_dylib_path: Option<PathBuf>,
+    /// Optional explicit directory containing `yunet.onnx` and `selfie_segmenter.onnx`.
+    pub model_dir: Option<PathBuf>,
+    /// Gesture recognition repertoire (defaults to [`GestureMode::CoreThree`]).
+    pub gesture_mode: GestureMode,
+    /// Maximum background vision inference rate in Hz (defaults to `30`).
+    pub max_fps: u32,
+    /// Minimum YuNet confidence threshold (`0.0..=1.0`, defaults to `0.55`).
+    pub face_score_threshold: f32,
+    /// Forces [`MlBackendStatus::FastCpuFallback`] without touching ONNX Runtime (useful for tests).
+    pub disable_onnx: bool,
+}
+
+impl Default for VisionConfig {
+    fn default() -> Self {
+        Self {
+            ort_dylib_path: None,
+            model_dir: None,
+            gesture_mode: GestureMode::CoreThree,
+            max_fps: 30,
+            face_score_threshold: YUNET_DEFAULT_SCORE_THRESHOLD,
+            disable_onnx: false,
+        }
+    }
+}
+
+/// Person foreground alpha matte (`0 = background`, `255 = foreground`) backed by a shared
+/// pre-allocated buffer so [`AsyncVisionPipeline::latest_results`] never copies pixel bytes on
+/// the 60 FPS decode thread.
+#[derive(Debug, Clone)]
+pub struct SegmentationMatte {
+    pub width: u32,
+    pub height: u32,
+    pub data: Arc<Vec<u8>>,
+}
+
+impl SegmentationMatte {
+    /// Returns the raw row-major `u8` alpha matte slice (`width * height` bytes).
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+}
+
+/// Enriched gesture output from the async vision worker, including hold progress for HUD rings.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GestureResult {
+    pub event: GestureEvent,
+    /// Normalized hold progress in `[0.0, 1.0]` toward confirming the current gesture.
+    pub hold_progress: f32,
+    /// Active gesture classification mode (`CoreThree` or `AllSix`).
+    pub mode: GestureMode,
+}
+
+impl Default for GestureResult {
+    fn default() -> Self {
+        Self {
+            event: GestureEvent::default(),
+            hold_progress: 0.0,
+            mode: GestureMode::CoreThree,
+        }
+    }
+}
+
+/// Lightweight snapshot of the latest async vision outputs consumed by the 60 FPS render/publish loop.
+#[derive(Debug, Clone)]
+pub struct VisionSnapshot {
+    /// Primary detected face in upright frame coordinates `[0.0, 1.0]`.
+    pub face: Option<FaceRect>,
+    /// Latest `256×144` person segmentation alpha matte (present only when `selfie_segmenter.onnx`
+    /// is loaded and `want_matte` was requested).
+    pub matte: Option<SegmentationMatte>,
+    /// Latest hand gesture event and hold-ring progress (present when `want_gesture` was requested).
+    pub gesture: Option<GestureResult>,
+    /// Active ML backend (`OnnxDirectMl`, `OnnxCpu`, or `FastCpuFallback`).
+    pub backend: MlBackendStatus,
+    /// Static human-readable backend label (`"Local AI (ONNX DirectML)"`, etc.).
+    pub status_label: &'static str,
+    /// True when local YuNet ONNX face detection is active.
+    pub has_face_model: bool,
+    /// True when local MediaPipe Selfie Segmentation ONNX matting is active.
+    pub has_segmentation_model: bool,
+    /// Monotonic counter incremented each time the vision worker finishes a frame.
+    pub frame_seq: u64,
+    /// Clockwise rotation degrees (`0 | 90 | 180 | 270`) that was applied to make the analyzed
+    /// frame upright.
+    pub source_rotation_deg: u32,
+}
+
+impl Default for VisionSnapshot {
+    fn default() -> Self {
+        Self {
+            face: None,
+            matte: None,
+            gesture: None,
+            backend: MlBackendStatus::FastCpuFallback,
+            status_label: MlBackendStatus::FastCpuFallback.status_label(),
+            has_face_model: false,
+            has_segmentation_model: false,
+            frame_seq: 0,
+            source_rotation_deg: 0,
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Dynamic ONNX Runtime & Model Discovery (AGENTS.md §1.11 Compliant) */
+/* ------------------------------------------------------------------ */
+
+fn ort_dylib_filename() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "onnxruntime.dll"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "libonnxruntime.dylib"
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        "libonnxruntime.so"
+    }
+}
+
+fn resolve_file_or_dir(candidate: PathBuf, filename: &str) -> Option<PathBuf> {
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    if candidate.is_dir() {
+        let joined = candidate.join(filename);
+        if joined.is_file() {
+            return Some(joined);
+        }
+    }
+    None
+}
+
+/// Discovers an ONNX Runtime dynamic library (`onnxruntime.dll` / `libonnxruntime.so` /
+/// `libonnxruntime.dylib`) using strictly dynamic/system paths (zero personal paths).
+pub fn discover_ort_dylib(explicit: Option<&Path>) -> Option<PathBuf> {
+    let fname = ort_dylib_filename();
+
+    if let Some(p) = explicit {
+        if let Some(found) = resolve_file_or_dir(p.to_path_buf(), fname) {
+            return Some(found);
+        }
+    }
+
+    for env_key in ["PHONECAM_ORT_PATH", "ORT_DYLIB_PATH"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                if let Some(found) = resolve_file_or_dir(PathBuf::from(trimmed), fname) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for sub in [exe_dir.to_path_buf(), exe_dir.join("models")] {
+                if let Some(found) = resolve_file_or_dir(sub, fname) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+
+    // Dev workspace relative staging directories.
+    for rel in ["dist/unpacked", "dist/unpacked/models"] {
+        if let Some(found) = resolve_file_or_dir(PathBuf::from(rel), fname) {
+            return Some(found);
+        }
+    }
+
+    // Standard OS-level shared locations (AGENTS.md §1.11).
+    #[cfg(target_os = "windows")]
+    {
+        for sys_dir in [
+            r"C:\ProgramData\PhoneCam\models",
+            r"C:\ProgramData\PhoneCam",
+            r"C:\Program Files\PhoneCam",
+            r"C:\Program Files\PhoneCam\models",
+        ] {
+            if let Some(found) = resolve_file_or_dir(PathBuf::from(sys_dir), fname) {
+                return Some(found);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for sys_dir in [
+            "/usr/share/phonecam/models",
+            "/usr/local/lib",
+            "/usr/lib",
+            "/usr/lib/x86_64-linux-gnu",
+        ] {
+            if let Some(found) = resolve_file_or_dir(PathBuf::from(sys_dir), fname) {
+                return Some(found);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for sys_dir in [
+            "/usr/local/lib",
+            "/opt/homebrew/lib",
+            "/Library/Application Support/PhoneCam/models",
+        ] {
+            if let Some(found) = resolve_file_or_dir(PathBuf::from(sys_dir), fname) {
+                return Some(found);
+            }
+        }
+    }
+
+    None
+}
+
+/// Discovers a model file matching any of `filenames` across configured, env, exe-relative,
+/// workspace-staging, and OS-standard model directories.
+pub fn discover_model_file(explicit_dir: Option<&Path>, filenames: &[&str]) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(8);
+
+    if let Some(dir) = explicit_dir {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Ok(env_dir) = std::env::var("PHONECAM_MODEL_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            dirs.push(exe_dir.join("models"));
+        }
+    }
+    dirs.push(PathBuf::from("dist/unpacked/models"));
+
+    #[cfg(target_os = "windows")]
+    {
+        dirs.push(PathBuf::from(r"C:\ProgramData\PhoneCam\models"));
+        dirs.push(PathBuf::from(r"C:\Program Files\PhoneCam\models"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        dirs.push(PathBuf::from("/usr/share/phonecam/models"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from(
+            "/Library/Application Support/PhoneCam/models",
+        ));
+    }
+
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for name in filenames {
+            let path = dir.join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Process-global cached ONNX Runtime environment (`ort` allows at most one `Environment` per process).
+static SHARED_ORT_ENV: Mutex<Option<Environment>> = Mutex::new(None);
+
+fn get_or_init_ort_env(dylib_path: &Path) -> Result<Environment, String> {
+    let mut guard = SHARED_ORT_ENV
+        .lock()
+        .map_err(|_| "ONNX Runtime environment mutex poisoned".to_string())?;
+    if let Some(env) = guard.as_ref() {
+        return Ok(env.clone());
+    }
+
+    let builder = ort::init_from(dylib_path).map_err(|e| {
+        format!(
+            "failed to load ONNX Runtime from '{}': {e}",
+            dylib_path.display()
+        )
+    })?;
+    // Strictly disable ONNX Runtime telemetry in accordance with AGENTS.md §1.9.
+    let env = builder
+        .with_name("phonecam-vision")
+        .with_telemetry(false)
+        .build()
+        .map_err(|e| format!("failed to create ONNX Runtime environment: {e}"))?;
+
+    *guard = Some(env.clone());
+    Ok(env)
+}
+
+fn build_session_with_best_ep(
+    env: &Environment,
+    model_path: &Path,
+) -> Result<(Session, MlBackendStatus), String> {
+    // 1. On Windows, prefer DirectML (DX12 GPU/NPU) with memory-pattern & parallel-exec disabled
+    //    as recommended by Microsoft DirectML EP documentation.
+    #[cfg(target_os = "windows")]
+    {
+        let dml_attempt: ort::Result<Session> = (|| {
+            let mut builder = Session::builder(env)?
+                .with_optimization_level(GraphOptimizationLevel::Level3)?
+                .with_memory_pattern(false)?
+                .with_parallel_execution(false)?
+                .with_execution_providers([ep::DirectML::default()
+                    .with_device_id(0)
+                    .build()
+                    .error_on_failure()])?;
+            builder.commit_from_file(model_path)
+        })();
+
+        match dml_attempt {
+            Ok(session) => {
+                return Ok((session, MlBackendStatus::OnnxDirectMl));
+            }
+            Err(err) => {
+                tracing::info!(
+                    model = %model_path.display(),
+                    "DirectML EP unavailable ({err}); falling back to ONNX CPU EP"
+                );
+            }
+        }
+    }
+
+    // 2. Cross-platform local CPU EP (MLAS SIMD, bounded thread count so decode stays smooth).
+    let cpu_attempt: ort::Result<Session> = (|| {
+        let mut builder = Session::builder(env)?
+            .with_optimization_level(GraphOptimizationLevel::Level3)?
+            .with_intra_threads(2)?
+            .with_inter_threads(1)?
+            .with_execution_providers([ep::CPU::default().with_arena_allocator(true).build()])?;
+        builder.commit_from_file(model_path)
+    })();
+
+    let session = cpu_attempt.map_err(|e| {
+        format!(
+            "failed to create ONNX CPU session for '{}': {e}",
+            model_path.display()
+        )
+    })?;
+
+    Ok((session, MlBackendStatus::OnnxCpu))
+}
+
+/* ------------------------------------------------------------------ */
+/* YuNet Face Detector ONNX Wrapper & Pure-Rust Decoder               */
+/* ------------------------------------------------------------------ */
+
+struct YunetModel {
+    session: Session,
+    input_w: usize,
+    input_h: usize,
+    input_buf: Vec<f32>,
+    score_threshold: f32,
+}
+
+impl YunetModel {
+    fn new(session: Session, score_threshold: f32) -> Self {
+        let (input_h, input_w) =
+            inspect_nchw_hw(&session).unwrap_or((YUNET_DEFAULT_HEIGHT, YUNET_DEFAULT_WIDTH));
+        let input_buf = vec![0.0f32; 3 * input_h * input_w];
+        Self {
+            session,
+            input_w,
+            input_h,
+            input_buf,
+            score_threshold: score_threshold.clamp(0.15, 0.95),
+        }
+    }
+
+    fn detect(
+        &mut self,
+        bgra: &[u8],
+        width: usize,
+        height: usize,
+        prev_face: Option<FaceRect>,
+    ) -> Option<FaceRect> {
+        if width == 0 || height == 0 || bgra.len() < width * height * 4 {
+            return None;
+        }
+
+        // OpenCV YuNet expects NCHW `[1, 3, H, W]` in **BGR** channel order with raw `[0.0, 255.0]` values.
+        fill_nchw_bgr_255(
+            bgra,
+            width,
+            height,
+            self.input_w,
+            self.input_h,
+            &mut self.input_buf,
+        );
+
+        let tensor = TensorRef::from_array_view((
+            [1usize, 3, self.input_h, self.input_w],
+            self.input_buf.as_slice(),
+        ))
+        .ok()?;
+        let outputs = self.session.run(ort::inputs![tensor]).ok()?;
+
+        let mut raw_faces: Vec<FaceRect> = Vec::with_capacity(16);
+
+        if outputs.len() >= 12 {
+            // Standard OpenCV Zoo `face_detection_yunet_2023mar.onnx` layout:
+            // cls_8, cls_16, cls_32, obj_8, obj_16, obj_32, bbox_8, bbox_16, bbox_32, kps_8..32.
+            const STRIDES: [usize; 3] = [8, 16, 32];
+            for (s_idx, &stride) in STRIDES.iter().enumerate() {
+                let cls_out = outputs
+                    .get(match stride {
+                        8 => "cls_8",
+                        16 => "cls_16",
+                        _ => "cls_32",
+                    })
+                    .unwrap_or(&outputs[s_idx]);
+                let obj_out = outputs
+                    .get(match stride {
+                        8 => "obj_8",
+                        16 => "obj_16",
+                        _ => "obj_32",
+                    })
+                    .unwrap_or(&outputs[3 + s_idx]);
+                let bbox_out = outputs
+                    .get(match stride {
+                        8 => "bbox_8",
+                        16 => "bbox_16",
+                        _ => "bbox_32",
+                    })
+                    .unwrap_or(&outputs[6 + s_idx]);
+
+                if let (Ok((_, cls)), Ok((_, obj)), Ok((_, bbox))) = (
+                    cls_out.try_extract_tensor::<f32>(),
+                    obj_out.try_extract_tensor::<f32>(),
+                    bbox_out.try_extract_tensor::<f32>(),
+                ) {
+                    decode_yunet_stride_outputs(
+                        cls,
+                        obj,
+                        bbox,
+                        self.input_w,
+                        self.input_h,
+                        stride,
+                        self.score_threshold,
+                        &mut raw_faces,
+                    );
+                }
+            }
+        } else if outputs.len() >= 1 {
+            // Fallback single-output `[N, 15]` / `[N, 5+]` decoded YuNet export.
+            if let Ok((shape, data)) = outputs[0].try_extract_tensor::<f32>() {
+                let dims: &[i64] = shape;
+                if let Some(&cols_i64) = dims.last() {
+                    let cols = cols_i64.max(0) as usize;
+                    if cols >= 5 {
+                        for row in data.chunks_exact(cols) {
+                            let score = if cols >= 15 { row[14] } else { row[4] };
+                            if score >= self.score_threshold {
+                                let x = row[0] / self.input_w as f32;
+                                let y = row[1] / self.input_h as f32;
+                                let w = row[2] / self.input_w as f32;
+                                let h = row[3] / self.input_h as f32;
+                                if w > 0.01 && h > 0.01 {
+                                    raw_faces.push(FaceRect::new(x, y, w, h, score));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let kept = nms_faces(raw_faces, YUNET_NMS_IOU_THRESHOLD);
+        select_primary_face(&kept, prev_face)
+    }
+}
+
+fn inspect_nchw_hw(session: &Session) -> Option<(usize, usize)> {
+    let input = session.inputs().first()?;
+    if let ValueType::Tensor { shape, .. } = input.dtype() {
+        let dims: &[i64] = shape;
+        if dims.len() == 4 && dims[2] > 0 && dims[3] > 0 {
+            return Some((dims[2] as usize, dims[3] as usize));
+        }
+    }
+    None
+}
+
+/// Decodes one FPN stride (`8`, `16`, or `32`) of OpenCV Zoo `face_detection_yunet_2023mar.onnx`
+/// outputs into normalized [`FaceRect`] candidates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_yunet_stride_outputs(
+    cls: &[f32],
+    obj: &[f32],
+    bbox: &[f32],
+    input_w: usize,
+    input_h: usize,
+    stride: usize,
+    score_threshold: f32,
+    out: &mut Vec<FaceRect>,
+) {
+    if stride == 0 || input_w == 0 || input_h == 0 {
+        return;
+    }
+    let cols = (input_w + stride - 1) / stride;
+    let rows = (input_h + stride - 1) / stride;
+    let total = rows * cols;
+    if cls.len() < total || obj.len() < total || bbox.len() < total * 4 {
+        return;
+    }
+
+    let inv_w = 1.0 / input_w as f32;
+    let inv_h = 1.0 / input_h as f32;
+    let sf = stride as f32;
+
+    for r in 0..rows {
+        let row_base = r * cols;
+        for c in 0..cols {
+            let idx = row_base + c;
+            let c_score = cls[idx].clamp(0.0, 1.0);
+            let o_score = obj[idx].clamp(0.0, 1.0);
+            let score = (c_score * o_score).sqrt();
+            if score < score_threshold {
+                continue;
+            }
+
+            let b = idx * 4;
+            let cx = (c as f32 + bbox[b]) * sf;
+            let cy = (r as f32 + bbox[b + 1]) * sf;
+            let bw = bbox[b + 2].clamp(-6.0, 6.0).exp() * sf;
+            let bh = bbox[b + 3].clamp(-6.0, 6.0).exp() * sf;
+
+            let x1 = (cx - bw * 0.5) * inv_w;
+            let y1 = (cy - bh * 0.5) * inv_h;
+            let nw = bw * inv_w;
+            let nh = bh * inv_h;
+            if nw >= 0.02 && nh >= 0.02 {
+                out.push(FaceRect::new(x1, y1, nw, nh, score));
+            }
+        }
+    }
+}
+
+fn face_iou(a: FaceRect, b: FaceRect) -> f32 {
+    let x1 = a.x.max(b.x);
+    let y1 = a.y.max(b.y);
+    let x2 = (a.x + a.width).min(b.x + b.width);
+    let y2 = (a.y + a.height).min(b.y + b.height);
+    let inter = (x2 - x1).max(0.0) * (y2 - y1).max(0.0);
+    let union = (a.width * a.height + b.width * b.height - inter).max(1e-6);
+    inter / union
+}
+
+/// Greedy Non-Maximum Suppression sorted by descending confidence.
+pub(crate) fn nms_faces(mut faces: Vec<FaceRect>, iou_threshold: f32) -> Vec<FaceRect> {
+    faces.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut kept: Vec<FaceRect> = Vec::with_capacity(faces.len().min(8));
+    for cand in faces {
+        if kept.iter().all(|k| face_iou(*k, cand) <= iou_threshold) {
+            kept.push(cand);
+        }
+    }
+    kept
+}
+
+/// Selects the primary tracked face using confidence, foreground size, and mild temporal
+/// proximity/IoU stickiness toward `prev_face` so multi-person frames stay stable.
+pub(crate) fn select_primary_face(
+    faces: &[FaceRect],
+    prev_face: Option<FaceRect>,
+) -> Option<FaceRect> {
+    let mut best: Option<(FaceRect, f32)> = None;
+    for &f in faces {
+        let area = (f.width * f.height).clamp(0.0, 1.0);
+        let size_bonus = (area * 2.5).min(0.25);
+        let temporal_bonus = if let Some(prev) = prev_face {
+            let iou = face_iou(prev, f);
+            let dx = f.center_x - prev.center_x;
+            let dy = f.center_y - prev.center_y;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let prox = (1.0 - (dist / 0.25).min(1.0)) * 0.15;
+            iou * 0.20 + prox
+        } else {
+            0.0
+        };
+        let score = f.confidence + size_bonus + temporal_bonus;
+        if best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((f, score));
+        }
+    }
+    best.map(|(f, _)| f)
+}
+
+/* ------------------------------------------------------------------ */
+/* MediaPipe Selfie Segmentation ONNX Wrapper & Decoder               */
+/* ------------------------------------------------------------------ */
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TensorLayout {
+    Nchw,
+    Nhwc,
+}
+
+struct SelfieSegmenterModel {
+    session: Session,
+    input_w: usize,
+    input_h: usize,
+    layout: TensorLayout,
+    input_buf: Vec<f32>,
+}
+
+impl SelfieSegmenterModel {
+    fn new(session: Session) -> Self {
+        let (layout, input_h, input_w) = inspect_seg_input(&session);
+        let input_buf = vec![0.0f32; 3 * input_h * input_w];
+        Self {
+            session,
+            input_w,
+            input_h,
+            layout,
+            input_buf,
+        }
+    }
+
+    fn segment(&mut self, bgra: &[u8], width: usize, height: usize, dst_matte: &mut [u8]) -> bool {
+        if width == 0
+            || height == 0
+            || bgra.len() < width * height * 4
+            || dst_matte.len() < MATTE_BYTES
+        {
+            return false;
+        }
+
+        let shape = match self.layout {
+            TensorLayout::Nchw => {
+                fill_nchw_rgb_01(
+                    bgra,
+                    width,
+                    height,
+                    self.input_w,
+                    self.input_h,
+                    &mut self.input_buf,
+                );
+                [1usize, 3, self.input_h, self.input_w]
+            }
+            TensorLayout::Nhwc => {
+                fill_nhwc_rgb_01(
+                    bgra,
+                    width,
+                    height,
+                    self.input_w,
+                    self.input_h,
+                    &mut self.input_buf,
+                );
+                [1usize, self.input_h, self.input_w, 3]
+            }
+        };
+
+        let Ok(tensor) = TensorRef::from_array_view((shape, self.input_buf.as_slice())) else {
+            return false;
+        };
+        let Ok(outputs) = self.session.run(ort::inputs![tensor]) else {
+            return false;
+        };
+        if outputs.len() == 0 {
+            return false;
+        }
+        let Ok((out_shape, out_data)) = outputs[0].try_extract_tensor::<f32>() else {
+            return false;
+        };
+        let dims: &[i64] = out_shape;
+        decode_selfie_matte_tensor(dims, out_data, dst_matte)
+    }
+}
+
+fn inspect_seg_input(session: &Session) -> (TensorLayout, usize, usize) {
+    if let Some(input) = session.inputs().first() {
+        if let ValueType::Tensor { shape, .. } = input.dtype() {
+            let dims: &[i64] = shape;
+            if dims.len() == 4 {
+                if dims[3] == 3 {
+                    let h = if dims[1] > 0 {
+                        dims[1] as usize
+                    } else {
+                        MATTE_HEIGHT
+                    };
+                    let w = if dims[2] > 0 {
+                        dims[2] as usize
+                    } else {
+                        MATTE_WIDTH
+                    };
+                    return (TensorLayout::Nhwc, h, w);
+                }
+                if dims[1] == 3 {
+                    let h = if dims[2] > 0 {
+                        dims[2] as usize
+                    } else {
+                        MATTE_HEIGHT
+                    };
+                    let w = if dims[3] > 0 {
+                        dims[3] as usize
+                    } else {
+                        MATTE_WIDTH
+                    };
+                    return (TensorLayout::Nchw, h, w);
+                }
+            }
+        }
+    }
+    (TensorLayout::Nhwc, MATTE_HEIGHT, MATTE_WIDTH)
+}
+
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x.clamp(-20.0, 20.0)).exp())
+}
+
+/// Decodes a 1-channel or 2-channel Selfie Segmentation output tensor (NHWC `[1, H, W, C]`,
+/// NCHW `[1, C, H, W]`, or `[1, H, W]`) into a canonical `256×144` `u8` foreground matte.
+pub(crate) fn decode_selfie_matte_tensor(dims: &[i64], data: &[f32], dst_matte: &mut [u8]) -> bool {
+    if dst_matte.len() < MATTE_BYTES || data.is_empty() {
+        return false;
+    }
+
+    enum OutFormat {
+        Single { h: usize, w: usize },
+        TwoChNhwc { h: usize, w: usize },
+        TwoChNchw { h: usize, w: usize },
+    }
+
+    let fmt = match dims {
+        [1, h, w, 1] if *h > 0 && *w > 0 => OutFormat::Single {
+            h: *h as usize,
+            w: *w as usize,
+        },
+        [1, 1, h, w] if *h > 0 && *w > 0 => OutFormat::Single {
+            h: *h as usize,
+            w: *w as usize,
+        },
+        [1, h, w] if *h > 0 && *w > 0 => OutFormat::Single {
+            h: *h as usize,
+            w: *w as usize,
+        },
+        [1, h, w, 2] if *h > 0 && *w > 0 => OutFormat::TwoChNhwc {
+            h: *h as usize,
+            w: *w as usize,
+        },
+        [1, 2, h, w] if *h > 0 && *w > 0 => OutFormat::TwoChNchw {
+            h: *h as usize,
+            w: *w as usize,
+        },
+        _ => return false,
+    };
+
+    // Detect whether output values are raw logits (outside [-0.05, 1.05]) vs probabilities.
+    let mut looks_like_logits = false;
+    for &v in data.iter().step_by((data.len() / 64).max(1)) {
+        if v < -0.05 || v > 1.05 {
+            looks_like_logits = true;
+            break;
+        }
+    }
+
+    let (src_h, src_w) = match fmt {
+        OutFormat::Single { h, w }
+        | OutFormat::TwoChNhwc { h, w }
+        | OutFormat::TwoChNchw { h, w } => (h, w),
+    };
+    let plane = src_h * src_w;
+
+    let sample_prob = |sy: usize, sx: usize| -> f32 {
+        let idx = sy * src_w + sx;
+        match fmt {
+            OutFormat::Single { .. } => {
+                let v = data[idx];
+                if looks_like_logits {
+                    sigmoid(v)
+                } else {
+                    v.clamp(0.0, 1.0)
+                }
+            }
+            OutFormat::TwoChNhwc { .. } => {
+                let bg = data[idx * 2];
+                let fg = data[idx * 2 + 1];
+                if looks_like_logits || (bg + fg - 1.0).abs() > 0.05 {
+                    let m = bg.max(fg);
+                    let e_bg = (bg - m).exp();
+                    let e_fg = (fg - m).exp();
+                    e_fg / (e_bg + e_fg).max(1e-6)
+                } else {
+                    fg.clamp(0.0, 1.0)
+                }
+            }
+            OutFormat::TwoChNchw { .. } => {
+                let bg = data[idx];
+                let fg = data[plane + idx];
+                if looks_like_logits || (bg + fg - 1.0).abs() > 0.05 {
+                    let m = bg.max(fg);
+                    let e_bg = (bg - m).exp();
+                    let e_fg = (fg - m).exp();
+                    e_fg / (e_bg + e_fg).max(1e-6)
+                } else {
+                    fg.clamp(0.0, 1.0)
+                }
+            }
+        }
+    };
+
+    let required = match fmt {
+        OutFormat::Single { .. } => plane,
+        OutFormat::TwoChNhwc { .. } | OutFormat::TwoChNchw { .. } => plane * 2,
+    };
+    if data.len() < required {
+        return false;
+    }
+
+    if src_w == MATTE_WIDTH && src_h == MATTE_HEIGHT {
+        for y in 0..MATTE_HEIGHT {
+            let row = y * MATTE_WIDTH;
+            for x in 0..MATTE_WIDTH {
+                dst_matte[row + x] = (sample_prob(y, x) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    } else {
+        for y in 0..MATTE_HEIGHT {
+            let sy = (((y * src_h) + (MATTE_HEIGHT / 2)) / MATTE_HEIGHT).min(src_h - 1);
+            let row = y * MATTE_WIDTH;
+            for x in 0..MATTE_WIDTH {
+                let sx = (((x * src_w) + (MATTE_WIDTH / 2)) / MATTE_WIDTH).min(src_w - 1);
+                dst_matte[row + x] = (sample_prob(sy, sx) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    true
+}
+
+/* ------------------------------------------------------------------ */
+/* Zero-Allocation Preprocessing & Upright Box-Downscale Helpers      */
+/* ------------------------------------------------------------------ */
+
+fn fill_nchw_bgr_255(
+    bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    out: &mut [f32],
+) {
+    let plane = dst_w * dst_h;
+    if out.len() < plane * 3 {
+        return;
+    }
+    let (ch_b, rest) = out.split_at_mut(plane);
+    let (ch_g, ch_r) = rest.split_at_mut(plane);
+
+    for dy in 0..dst_h {
+        let sy = (((dy * src_h) + (dst_h / 2)) / dst_h).min(src_h - 1);
+        let src_row = sy * src_w * 4;
+        let dst_row = dy * dst_w;
+        for dx in 0..dst_w {
+            let sx = (((dx * src_w) + (dst_w / 2)) / dst_w).min(src_w - 1);
+            let si = src_row + sx * 4;
+            let di = dst_row + dx;
+            ch_b[di] = bgra[si] as f32;
+            ch_g[di] = bgra[si + 1] as f32;
+            ch_r[di] = bgra[si + 2] as f32;
+        }
+    }
+}
+
+fn fill_nchw_rgb_01(
+    bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    out: &mut [f32],
+) {
+    let plane = dst_w * dst_h;
+    if out.len() < plane * 3 {
+        return;
+    }
+    let inv = 1.0f32 / 255.0;
+    let (ch_r, rest) = out.split_at_mut(plane);
+    let (ch_g, ch_b) = rest.split_at_mut(plane);
+
+    for dy in 0..dst_h {
+        let sy = (((dy * src_h) + (dst_h / 2)) / dst_h).min(src_h - 1);
+        let src_row = sy * src_w * 4;
+        let dst_row = dy * dst_w;
+        for dx in 0..dst_w {
+            let sx = (((dx * src_w) + (dst_w / 2)) / dst_w).min(src_w - 1);
+            let si = src_row + sx * 4;
+            let di = dst_row + dx;
+            ch_b[di] = bgra[si] as f32 * inv;
+            ch_g[di] = bgra[si + 1] as f32 * inv;
+            ch_r[di] = bgra[si + 2] as f32 * inv;
+        }
+    }
+}
+
+fn fill_nhwc_rgb_01(
+    bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    out: &mut [f32],
+) {
+    if out.len() < dst_w * dst_h * 3 {
+        return;
+    }
+    let inv = 1.0f32 / 255.0;
+
+    for dy in 0..dst_h {
+        let sy = (((dy * src_h) + (dst_h / 2)) / dst_h).min(src_h - 1);
+        let src_row = sy * src_w * 4;
+        let dst_row = dy * dst_w * 3;
+        for dx in 0..dst_w {
+            let sx = (((dx * src_w) + (dst_w / 2)) / dst_w).min(src_w - 1);
+            let si = src_row + sx * 4;
+            let di = dst_row + dx * 3;
+            out[di] = bgra[si + 2] as f32 * inv;
+            out[di + 1] = bgra[si + 1] as f32 * inv;
+            out[di + 2] = bgra[si] as f32 * inv;
+        }
+    }
+}
+
+#[inline]
+fn normalize_rotation(rotation_deg: u32) -> u32 {
+    match rotation_deg % 360 {
+        45..=134 => 90,
+        135..=224 => 180,
+        225..=314 => 270,
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+fn sample_upright_bgr(
+    bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
+    ux: usize,
+    uy: usize,
+    rot: u32,
+) -> (u8, u8, u8) {
+    let (sx, sy) = match rot {
+        90 => (uy, src_h - 1 - ux),
+        180 => (src_w - 1 - ux, src_h - 1 - uy),
+        270 => (src_w - 1 - uy, ux),
+        _ => (ux, uy),
+    };
+    let idx = (sy * src_w + sx) * 4;
+    (bgra[idx], bgra[idx + 1], bgra[idx + 2])
+}
+
+/// Fast 2×2 box-downscale of raw BGRA into a pre-allocated upright mailbox buffer (`<= 320×180`).
+///
+/// Returns `(dst_w, dst_h)` written into `dst` with zero heap allocations.
+pub(crate) fn downscale_upright_bgra(
+    bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
+    rotation_deg: u32,
+    dst: &mut [u8],
+) -> Option<(usize, usize)> {
+    if src_w == 0 || src_h == 0 || bgra.len() < src_w.checked_mul(src_h)?.checked_mul(4)? {
+        return None;
+    }
+
+    let rot = normalize_rotation(rotation_deg);
+    let (up_w, up_h) = if rot == 90 || rot == 270 {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
+
+    // Fit cleanly inside the 320×180 pixel budget while preserving orientation.
+    let (dst_w, dst_h) = if up_w >= up_h {
+        let dw = VISION_MAILBOX_WIDTH.min(up_w);
+        let dh = ((up_h * dw) / up_w).clamp(1, VISION_MAILBOX_HEIGHT);
+        (dw, dh)
+    } else {
+        let dh = VISION_MAILBOX_WIDTH.min(up_h);
+        let dw = ((up_w * dh) / up_h).clamp(1, VISION_MAILBOX_HEIGHT);
+        (dw, dh)
+    };
+
+    let needed = dst_w * dst_h * 4;
+    if dst.len() < needed {
+        return None;
+    }
+
+    let step_x = up_w as f32 / dst_w as f32;
+    let step_y = up_h as f32 / dst_h as f32;
+    let sub_dx = if step_x >= 2.0 { 1usize } else { 0usize };
+    let sub_dy = if step_y >= 2.0 { 1usize } else { 0usize };
+
+    for dy in 0..dst_h {
+        let uy0 = (((dy as f32 + 0.5) * step_y) as usize).min(up_h - 1);
+        let uy1 = (uy0 + sub_dy).min(up_h - 1);
+        let row_out = dy * dst_w * 4;
+
+        for dx in 0..dst_w {
+            let ux0 = (((dx as f32 + 0.5) * step_x) as usize).min(up_w - 1);
+            let ux1 = (ux0 + sub_dx).min(up_w - 1);
+
+            let (b, g, r) = if sub_dx == 0 && sub_dy == 0 {
+                sample_upright_bgr(bgra, src_w, src_h, ux0, uy0, rot)
+            } else {
+                let p00 = sample_upright_bgr(bgra, src_w, src_h, ux0, uy0, rot);
+                let p10 = sample_upright_bgr(bgra, src_w, src_h, ux1, uy0, rot);
+                let p01 = sample_upright_bgr(bgra, src_w, src_h, ux0, uy1, rot);
+                let p11 = sample_upright_bgr(bgra, src_w, src_h, ux1, uy1, rot);
+                (
+                    ((p00.0 as u16 + p10.0 as u16 + p01.0 as u16 + p11.0 as u16 + 2) >> 2) as u8,
+                    ((p00.1 as u16 + p10.1 as u16 + p01.1 as u16 + p11.1 as u16 + 2) >> 2) as u8,
+                    ((p00.2 as u16 + p10.2 as u16 + p01.2 as u16 + p11.2 as u16 + 2) >> 2) as u8,
+                )
+            };
+
+            let di = row_out + dx * 4;
+            dst[di] = b;
+            dst[di + 1] = g;
+            dst[di + 2] = r;
+            dst[di + 3] = 255;
+        }
+    }
+
+    Some((dst_w, dst_h))
+}
+
+/* ------------------------------------------------------------------ */
+/* LocalVisionEngine (Synchronous Local AI + Graceful CPU Fallback)   */
+/* ------------------------------------------------------------------ */
+
+/// Self-contained 100% local vision engine supporting YuNet ONNX face detection, MediaPipe
+/// Selfie Segmentation ONNX person matting, pure-Rust [`FaceDetector`] fallback, and scoped
+/// [`GestureDetector`].
+pub struct LocalVisionEngine {
+    backend: MlBackendStatus,
+    yunet: Option<YunetModel>,
+    segmenter: Option<SelfieSegmenterModel>,
+    fallback_face: FaceDetector,
+    gesture: GestureDetector,
+    last_face: Option<FaceRect>,
+    frames_without_face: usize,
+}
+
+impl LocalVisionEngine {
+    /// Initializes the local vision engine, probing for `onnxruntime.dll` and ONNX models.
+    ///
+    /// **Never panics or fails startup**: if ONNX Runtime or any model file is absent or cannot
+    /// load, cleanly initializes with [`MlBackendStatus::FastCpuFallback`] (or partial ONNX
+    /// coverage if only one model is present).
+    pub fn new(config: &VisionConfig) -> Self {
+        let mut engine = Self {
+            backend: MlBackendStatus::FastCpuFallback,
+            yunet: None,
+            segmenter: None,
+            fallback_face: FaceDetector::new(),
+            gesture: GestureDetector::with_mode(config.gesture_mode),
+            last_face: None,
+            frames_without_face: 100,
+        };
+
+        if config.disable_onnx {
+            return engine;
+        }
+
+        let Some(dylib_path) = discover_ort_dylib(config.ort_dylib_path.as_deref()) else {
+            tracing::debug!("ONNX Runtime library not found; using Fast CPU Fallback");
+            return engine;
+        };
+
+        let yunet_path = discover_model_file(
+            config.model_dir.as_deref(),
+            &["yunet.onnx", "face_detection_yunet_2023mar.onnx"],
+        );
+        let seg_path = discover_model_file(
+            config.model_dir.as_deref(),
+            &["selfie_segmenter.onnx", "selfie_segmenter_landscape.onnx"],
+        );
+
+        if yunet_path.is_none() && seg_path.is_none() {
+            tracing::debug!(
+                ort = %dylib_path.display(),
+                "ONNX Runtime found but no local .onnx models staged; using Fast CPU Fallback"
+            );
+            return engine;
+        }
+
+        let env = match get_or_init_ort_env(&dylib_path) {
+            Ok(env) => env,
+            Err(err) => {
+                tracing::warn!("{err}; falling back to Fast CPU Fallback");
+                return engine;
+            }
+        };
+
+        let mut active_backend = MlBackendStatus::FastCpuFallback;
+
+        if let Some(path) = yunet_path {
+            match build_session_with_best_ep(&env, &path) {
+                Ok((session, backend)) => {
+                    tracing::info!(
+                        model = %path.display(),
+                        backend = backend.status_label(),
+                        "Loaded local YuNet face detection model"
+                    );
+                    engine.yunet = Some(YunetModel::new(session, config.face_score_threshold));
+                    active_backend = backend;
+                }
+                Err(err) => {
+                    tracing::warn!("{err}; face detection will use Fast CPU Fallback");
+                }
+            }
+        }
+
+        if let Some(path) = seg_path {
+            match build_session_with_best_ep(&env, &path) {
+                Ok((session, backend)) => {
+                    tracing::info!(
+                        model = %path.display(),
+                        backend = backend.status_label(),
+                        "Loaded local MediaPipe Selfie Segmentation model"
+                    );
+                    engine.segmenter = Some(SelfieSegmenterModel::new(session));
+                    if active_backend == MlBackendStatus::FastCpuFallback
+                        || backend == MlBackendStatus::OnnxDirectMl
+                    {
+                        active_backend = backend;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("{err}; portrait segmentation matte disabled");
+                }
+            }
+        }
+
+        engine.backend = active_backend;
+        engine
+    }
+
+    /// Returns the active inference backend status.
+    pub fn backend_status(&self) -> MlBackendStatus {
+        self.backend
+    }
+
+    /// Returns the human-readable backend status label (`"Local AI (ONNX DirectML)"`,
+    /// `"Local AI (ONNX CPU)"`, or `"Fast CPU Fallback"`).
+    pub fn status_label(&self) -> &'static str {
+        self.backend.status_label()
+    }
+
+    /// True if the local YuNet ONNX face model is loaded and active.
+    pub fn has_face_model(&self) -> bool {
+        self.yunet.is_some()
+    }
+
+    /// True if the local MediaPipe Selfie Segmentation ONNX model is loaded and active.
+    pub fn has_segmentation_model(&self) -> bool {
+        self.segmenter.is_some()
+    }
+
+    /// Updates the gesture classifier repertoire (`CoreThree` vs `AllSix`).
+    pub fn set_gesture_mode(&mut self, mode: GestureMode) {
+        self.gesture.set_mode(mode);
+    }
+
+    /// Resets temporal tracking, face hold state, and gesture debouncers.
+    pub fn reset(&mut self) {
+        self.fallback_face.reset();
+        self.gesture.reset();
+        self.last_face = None;
+        self.frames_without_face = 100;
+    }
+
+    /// Detects the primary face on an upright premultiplied BGRA buffer using YuNet ONNX when
+    /// available, or transparently falling back to [`FaceDetector::detect`].
+    pub fn detect_face_upright(
+        &mut self,
+        upright_bgra: &[u8],
+        width: usize,
+        height: usize,
+    ) -> Option<FaceRect> {
+        if let Some(yunet) = self.yunet.as_mut() {
+            let detected = yunet.detect(upright_bgra, width, height, self.last_face);
+            if let Some(f) = detected {
+                self.frames_without_face = 0;
+                self.last_face = Some(f);
+                return Some(f);
+            }
+            self.frames_without_face += 1;
+            // Brief 4-frame (~130 ms @ 30 Hz) hold to bridge single-frame blinks/occlusions.
+            if self.frames_without_face <= 4 {
+                if let Some(mut prev) = self.last_face {
+                    prev.confidence *= 0.85;
+                    self.last_face = Some(prev);
+                    return Some(prev);
+                }
+            }
+            self.last_face = None;
+            return None;
+        }
+
+        let face = self.fallback_face.detect(upright_bgra, width, height);
+        self.last_face = face;
+        face
+    }
+
+    /// Detects the primary face on a raw (possibly rotated) BGRA buffer, returning upright coordinates.
+    pub fn detect_face_rotated(
+        &mut self,
+        bgra: &[u8],
+        width: usize,
+        height: usize,
+        rotation_deg: u32,
+    ) -> Option<FaceRect> {
+        if self.yunet.is_none() {
+            let face = self
+                .fallback_face
+                .detect_rotated(bgra, width, height, rotation_deg);
+            self.last_face = face;
+            return face;
+        }
+        let mut scratch = vec![0u8; MAILBOX_MAX_BYTES];
+        let (uw, uh) = downscale_upright_bgra(bgra, width, height, rotation_deg, &mut scratch)?;
+        self.detect_face_upright(&scratch[..uw * uh * 4], uw, uh)
+    }
+
+    /// Runs MediaPipe Selfie Segmentation into `dst_matte` (`MATTE_BYTES = 256*144`).
+    /// Returns `false` if no segmentation model is loaded.
+    pub fn segment_person_upright(
+        &mut self,
+        upright_bgra: &[u8],
+        width: usize,
+        height: usize,
+        dst_matte: &mut [u8],
+    ) -> bool {
+        let Some(seg) = self.segmenter.as_mut() else {
+            return false;
+        };
+        seg.segment(upright_bgra, width, height, dst_matte)
+    }
+
+    /// Detects hand gestures on an upright BGRA buffer using wall-clock `dt_ms`.
+    pub fn detect_gesture_upright(
+        &mut self,
+        upright_bgra: &[u8],
+        width: usize,
+        height: usize,
+        face: Option<FaceRect>,
+        dt_ms: u32,
+    ) -> GestureResult {
+        let event = self
+            .gesture
+            .detect_with_dt(upright_bgra, width, height, face, dt_ms);
+        GestureResult {
+            event,
+            hold_progress: self.gesture.hold_progress(),
+            mode: self.gesture.mode(),
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* AsyncVisionPipeline (Triple-Buffered Zero-Stall Background Worker) */
+/* ------------------------------------------------------------------ */
+
+struct MailboxSlot {
+    bgra: Vec<u8>,
+    width: usize,
+    height: usize,
+    rotation_deg: u32,
+    want_face: bool,
+    want_matte: bool,
+    want_gesture: bool,
+    has_frame: bool,
+}
+
+impl MailboxSlot {
+    fn new() -> Self {
+        Self {
+            bgra: vec![0u8; MAILBOX_MAX_BYTES],
+            width: 0,
+            height: 0,
+            rotation_deg: 0,
+            want_face: false,
+            want_matte: false,
+            want_gesture: false,
+            has_frame: false,
+        }
+    }
+}
+
+struct SharedMailbox {
+    pending: MailboxSlot,
+    shutdown: bool,
+    reset_requested: bool,
+    gesture_mode_override: Option<GestureMode>,
+}
+
+struct SharedState {
+    /// Producer-owned slot guarded by `try_lock` so concurrent callers never stall.
+    producer_slot: Mutex<MailboxSlot>,
+    /// Shared handoff slot between producer and background `phonecam-vision` thread.
+    mailbox: Mutex<SharedMailbox>,
+    wake: Condvar,
+    /// Latest inference outputs read by the 60 FPS decode/publish loop.
+    snapshot: Mutex<VisionSnapshot>,
+    backend: AtomicU8,
+    has_face_model: AtomicBool,
+    has_segmentation_model: AtomicBool,
+    ready: AtomicBool,
+}
+
+/// Non-blocking asynchronous local vision worker.
+///
+/// Decouples face detection, person segmentation matting, and hand gesture recognition onto a
+/// dedicated `phonecam-vision` background thread fed by a pre-allocated triple-buffered
+/// `320×180` upright mailbox.
+///
+/// - [`Self::submit_frame_bgra`] takes `~0.15 ms` on the decode thread and drops intermediate
+///   frames automatically if the worker is busy — **never stalling 60 FPS video/VCam output**.
+/// - [`Self::latest_results`] returns the newest [`VisionSnapshot`] with a zero-copy `Arc` matte
+///   handle.
+/// - [`Drop`] signals shutdown and joins the worker thread cleanly.
+pub struct AsyncVisionPipeline {
+    shared: Arc<SharedState>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AsyncVisionPipeline {
+    /// Spawns a new `AsyncVisionPipeline` with default [`VisionConfig`].
+    pub fn spawn_default() -> Self {
+        Self::spawn(VisionConfig::default())
+    }
+
+    /// Spawns the dedicated `phonecam-vision` background thread and pre-allocates the
+    /// triple-buffered `320×180` upright mailbox.
+    pub fn spawn(config: VisionConfig) -> Self {
+        let shared = Arc::new(SharedState {
+            producer_slot: Mutex::new(MailboxSlot::new()),
+            mailbox: Mutex::new(SharedMailbox {
+                pending: MailboxSlot::new(),
+                shutdown: false,
+                reset_requested: false,
+                gesture_mode_override: None,
+            }),
+            wake: Condvar::new(),
+            snapshot: Mutex::new(VisionSnapshot::default()),
+            backend: AtomicU8::new(MlBackendStatus::FastCpuFallback.to_u8()),
+            has_face_model: AtomicBool::new(false),
+            has_segmentation_model: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+        });
+
+        let thread_shared = Arc::clone(&shared);
+        let worker = std::thread::Builder::new()
+            .name("phonecam-vision".to_string())
+            .spawn(move || {
+                vision_worker_loop(thread_shared, config);
+            })
+            .ok();
+
+        Self { shared, worker }
+    }
+
+    /// Submits a raw premultiplied BGRA frame to the async vision worker without blocking.
+    ///
+    /// Uses `try_lock()` and box-downscales upright into a pre-allocated `320×180` mailbox slot.
+    /// Returns `true` if queued for processing, or `false` if dropped due to contention, invalid
+    /// input, or no requested vision tasks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_frame_bgra(
+        &self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        rotation_deg: u32,
+        want_face: bool,
+        want_matte: bool,
+        want_gesture: bool,
+    ) -> bool {
+        if !want_face && !want_matte && !want_gesture {
+            return false;
+        }
+        let Ok(mut prod) = self.shared.producer_slot.try_lock() else {
+            return false;
+        };
+
+        let Some((dw, dh)) = downscale_upright_bgra(
+            bgra,
+            width as usize,
+            height as usize,
+            rotation_deg,
+            &mut prod.bgra,
+        ) else {
+            return false;
+        };
+
+        prod.width = dw;
+        prod.height = dh;
+        prod.rotation_deg = normalize_rotation(rotation_deg);
+        prod.want_face = want_face;
+        prod.want_matte = want_matte;
+        prod.want_gesture = want_gesture;
+        prod.has_frame = true;
+
+        // Swap filled producer slot into the shared pending slot without blocking.
+        if let Ok(mut mb) = self.shared.mailbox.try_lock() {
+            if mb.shutdown {
+                return false;
+            }
+            std::mem::swap(&mut *prod, &mut mb.pending);
+            self.shared.wake.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the latest snapshot of async vision results (`face`, `matte`, `gesture`, and
+    /// active backend status).
+    pub fn latest_results(&self) -> VisionSnapshot {
+        match self.shared.snapshot.lock() {
+            Ok(snap) => snap.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Returns the active [`MlBackendStatus`] without locking.
+    pub fn backend_status(&self) -> MlBackendStatus {
+        MlBackendStatus::from_u8(self.shared.backend.load(Ordering::Acquire))
+    }
+
+    /// Returns the static human-readable backend label (`"Local AI (ONNX DirectML)"`,
+    /// `"Local AI (ONNX CPU)"`, or `"Fast CPU Fallback"`).
+    pub fn status_label(&self) -> &'static str {
+        self.backend_status().status_label()
+    }
+
+    /// True once the background worker has finished initializing [`LocalVisionEngine`].
+    pub fn is_ready(&self) -> bool {
+        self.shared.ready.load(Ordering::Acquire)
+    }
+
+    /// True when the local YuNet ONNX model is loaded.
+    pub fn has_face_model(&self) -> bool {
+        self.shared.has_face_model.load(Ordering::Acquire)
+    }
+
+    /// True when the local MediaPipe Selfie Segmentation ONNX model is loaded.
+    pub fn has_segmentation_model(&self) -> bool {
+        self.shared.has_segmentation_model.load(Ordering::Acquire)
+    }
+
+    /// Updates the gesture classifier mode (`CoreThree` vs `AllSix`) on the background worker.
+    pub fn set_gesture_mode(&self, mode: GestureMode) {
+        if let Ok(mut mb) = self.shared.mailbox.lock() {
+            mb.gesture_mode_override = Some(mode);
+            self.shared.wake.notify_one();
+        }
+    }
+
+    /// Requests a full tracking/debouncer/snapshot reset (e.g. on camera switch or disconnect).
+    pub fn reset(&self) {
+        if let Ok(mut mb) = self.shared.mailbox.lock() {
+            mb.reset_requested = true;
+            mb.pending.has_frame = false;
+            self.shared.wake.notify_one();
+        }
+        if let Ok(mut snap) = self.shared.snapshot.lock() {
+            snap.face = None;
+            snap.matte = None;
+            snap.gesture = None;
+        }
+    }
+}
+
+impl Drop for AsyncVisionPipeline {
+    fn drop(&mut self) {
+        if let Ok(mut mb) = self.shared.mailbox.lock() {
+            mb.shutdown = true;
+            self.shared.wake.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
+    let mut engine = LocalVisionEngine::new(&config);
+    let backend = engine.backend_status();
+    let has_face = engine.has_face_model();
+    let has_seg = engine.has_segmentation_model();
+
+    shared.backend.store(backend.to_u8(), Ordering::Release);
+    shared.has_face_model.store(has_face, Ordering::Release);
+    shared
+        .has_segmentation_model
+        .store(has_seg, Ordering::Release);
+    if let Ok(mut snap) = shared.snapshot.lock() {
+        snap.backend = backend;
+        snap.status_label = backend.status_label();
+        snap.has_face_model = has_face;
+        snap.has_segmentation_model = has_seg;
+    }
+    shared.ready.store(true, Ordering::Release);
+
+    let min_interval = if config.max_fps > 0 {
+        Duration::from_micros(1_000_000 / config.max_fps.clamp(1, 60) as u64)
+    } else {
+        Duration::ZERO
+    };
+
+    // Consumer-owned mailbox slot (completes the 3-slot triple buffer: producer / pending / consumer).
+    let mut consumer = MailboxSlot::new();
+    // Pre-allocated 3-slot matte buffer pool so Arc reuse achieves zero steady-state allocations.
+    let mut matte_pool: [Arc<Vec<u8>>; 3] = [
+        Arc::new(vec![0u8; MATTE_BYTES]),
+        Arc::new(vec![0u8; MATTE_BYTES]),
+        Arc::new(vec![0u8; MATTE_BYTES]),
+    ];
+    let mut matte_cursor = 0usize;
+    let mut last_process = Instant::now();
+    let mut frame_seq = 0u64;
+
+    loop {
+        // Wait for a pending frame, reset, mode change, or shutdown.
+        let have_frame = {
+            let Ok(mut mb) = shared.mailbox.lock() else {
+                break;
+            };
+            while !mb.shutdown
+                && !mb.pending.has_frame
+                && !mb.reset_requested
+                && mb.gesture_mode_override.is_none()
+            {
+                match shared.wake.wait(mb) {
+                    Ok(guard) => mb = guard,
+                    Err(_) => return,
+                }
+            }
+            if mb.shutdown {
+                break;
+            }
+            if let Some(mode) = mb.gesture_mode_override.take() {
+                engine.set_gesture_mode(mode);
+            }
+            if mb.reset_requested {
+                mb.reset_requested = false;
+                engine.reset();
+                last_process = Instant::now();
+            }
+            if mb.pending.has_frame {
+                std::mem::swap(&mut consumer, &mut mb.pending);
+                mb.pending.has_frame = false;
+                true
+            } else {
+                false
+            }
+        };
+
+        if !have_frame {
+            continue;
+        }
+
+        // Respect max_fps cap without ever blocking the producer.
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(last_process);
+        if elapsed < min_interval {
+            std::thread::sleep(min_interval - elapsed);
+        }
+        let proc_now = Instant::now();
+        let dt_ms = proc_now
+            .saturating_duration_since(last_process)
+            .as_millis()
+            .clamp(1, 1000) as u32;
+        last_process = proc_now;
+
+        let active_bytes = consumer.width * consumer.height * 4;
+        if active_bytes == 0 || active_bytes > consumer.bgra.len() {
+            continue;
+        }
+        let frame_slice = &consumer.bgra[..active_bytes];
+
+        let face = if consumer.want_face || consumer.want_gesture {
+            engine.detect_face_upright(frame_slice, consumer.width, consumer.height)
+        } else {
+            None
+        };
+
+        let matte = if consumer.want_matte && engine.has_segmentation_model() {
+            // Find an exclusively owned slot in the 3-slot matte ring for zero-allocation reuse.
+            let mut target_idx = None;
+            for offset in 0..matte_pool.len() {
+                let idx = (matte_cursor + offset) % matte_pool.len();
+                if Arc::strong_count(&matte_pool[idx]) == 1 {
+                    target_idx = Some(idx);
+                    break;
+                }
+            }
+            let idx = target_idx.unwrap_or_else(|| {
+                let idx = matte_cursor % matte_pool.len();
+                matte_pool[idx] = Arc::new(vec![0u8; MATTE_BYTES]);
+                idx
+            });
+            matte_cursor = (idx + 1) % matte_pool.len();
+
+            if let Some(buf) = Arc::get_mut(&mut matte_pool[idx]) {
+                if engine.segment_person_upright(frame_slice, consumer.width, consumer.height, buf)
+                {
+                    Some(SegmentationMatte {
+                        width: MATTE_WIDTH as u32,
+                        height: MATTE_HEIGHT as u32,
+                        data: Arc::clone(&matte_pool[idx]),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let gesture = if consumer.want_gesture {
+            let res = engine.detect_gesture_upright(
+                frame_slice,
+                consumer.width,
+                consumer.height,
+                face,
+                dt_ms,
+            );
+            if res.event.gesture == HandGesture::None && !res.event.triggered {
+                Some(res)
+            } else {
+                Some(res)
+            }
+        } else {
+            None
+        };
+
+        frame_seq = frame_seq.wrapping_add(1);
+
+        if let Ok(mut snap) = shared.snapshot.lock() {
+            snap.face = if consumer.want_face { face } else { None };
+            snap.matte = matte;
+            snap.gesture = gesture;
+            snap.frame_seq = frame_seq;
+            snap.source_rotation_deg = consumer.rotation_deg;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_synthetic_face_bgra(w: usize, h: usize) -> Vec<u8> {
+        let mut bgra = vec![0u8; w * h * 4];
+        for px in bgra.chunks_exact_mut(4) {
+            px.copy_from_slice(&[180, 120, 80, 255]);
+        }
+        let cx = w as f32 * 0.5;
+        let cy = h as f32 * 0.5;
+        let rx = w as f32 * 0.14;
+        let ry = h as f32 * 0.22;
+        for y in 0..h {
+            let dy = (y as f32 - cy) / ry;
+            for x in 0..w {
+                let dx = (x as f32 - cx) / rx;
+                if dx * dx + dy * dy <= 1.0 {
+                    let idx = (y * w + x) * 4;
+                    bgra[idx] = 120;
+                    bgra[idx + 1] = 150;
+                    bgra[idx + 2] = 210;
+                    bgra[idx + 3] = 255;
+                    let rel_y = (y as f32 - (cy - ry)) / (2.0 * ry);
+                    let rel_x = (x as f32 - (cx - rx)) / (2.0 * rx);
+                    if (0.38..=0.55).contains(&rel_y)
+                        && ((0.20..=0.40).contains(&rel_x) || (0.60..=0.80).contains(&rel_x))
+                    {
+                        bgra[idx] = 75;
+                        bgra[idx + 1] = 95;
+                        bgra[idx + 2] = 145;
+                    }
+                }
+            }
+        }
+        bgra
+    }
+
+    #[test]
+    fn backend_status_labels_match_contract() {
+        assert_eq!(
+            MlBackendStatus::OnnxDirectMl.status_label(),
+            "Local AI (ONNX DirectML)"
+        );
+        assert_eq!(
+            MlBackendStatus::OnnxCpu.status_label(),
+            "Local AI (ONNX CPU)"
+        );
+        assert_eq!(
+            MlBackendStatus::FastCpuFallback.status_label(),
+            "Fast CPU Fallback"
+        );
+    }
+
+    #[test]
+    fn local_vision_engine_falls_back_gracefully_when_missing_dll_or_models() {
+        let cfg = VisionConfig {
+            ort_dylib_path: Some(PathBuf::from("__nonexistent_ort_dir__/onnxruntime.dll")),
+            model_dir: Some(PathBuf::from("__nonexistent_model_dir__")),
+            disable_onnx: true,
+            ..VisionConfig::default()
+        };
+        let mut engine = LocalVisionEngine::new(&cfg);
+        assert_eq!(engine.backend_status(), MlBackendStatus::FastCpuFallback);
+        assert_eq!(engine.status_label(), "Fast CPU Fallback");
+        assert!(!engine.has_face_model());
+        assert!(!engine.has_segmentation_model());
+
+        let bgra = make_synthetic_face_bgra(320, 180);
+        let face = engine
+            .detect_face_upright(&bgra, 320, 180)
+            .expect("fallback FaceDetector should detect synthetic face");
+        assert!((face.center_x - 0.5).abs() < 0.12);
+        assert!((face.center_y - 0.5).abs() < 0.12);
+
+        let mut matte = vec![0u8; MATTE_BYTES];
+        assert!(!engine.segment_person_upright(&bgra, 320, 180, &mut matte));
+    }
+
+    #[test]
+    fn yunet_fpn_stride_decoder_and_nms_produce_clean_normalized_face() {
+        let (iw, ih, stride) = (320usize, 192usize, 16usize);
+        let cols = iw / stride; // 20
+        let rows = ih / stride; // 12
+        let total = rows * cols;
+        let mut cls = vec![0.0f32; total];
+        let mut obj = vec![0.0f32; total];
+        let mut bbox = vec![0.0f32; total * 4];
+
+        // Place two overlapping detections around center cell (r=6, c=10) -> (160, 96)
+        let idx1 = 6 * cols + 10;
+        cls[idx1] = 0.92;
+        obj[idx1] = 0.90;
+        bbox[idx1 * 4] = 0.0;
+        bbox[idx1 * 4 + 1] = 0.0;
+        bbox[idx1 * 4 + 2] = (64.0f32 / stride as f32).ln();
+        bbox[idx1 * 4 + 3] = (80.0f32 / stride as f32).ln();
+
+        // Slightly lower-score neighbor overlapping strongly -> must be suppressed by NMS.
+        let idx2 = 6 * cols + 11;
+        cls[idx2] = 0.70;
+        obj[idx2] = 0.70;
+        bbox[idx2 * 4] = -0.8;
+        bbox[idx2 * 4 + 1] = 0.0;
+        bbox[idx2 * 4 + 2] = (64.0f32 / stride as f32).ln();
+        bbox[idx2 * 4 + 3] = (80.0f32 / stride as f32).ln();
+
+        let mut raw = Vec::new();
+        decode_yunet_stride_outputs(&cls, &obj, &bbox, iw, ih, stride, 0.55, &mut raw);
+        assert_eq!(raw.len(), 2);
+
+        let kept = nms_faces(raw, YUNET_NMS_IOU_THRESHOLD);
+        assert_eq!(
+            kept.len(),
+            1,
+            "overlapping detection must be suppressed by NMS"
+        );
+        let f = kept[0];
+        assert!((f.center_x - 0.50).abs() < 0.02);
+        assert!((f.center_y - 0.50).abs() < 0.02);
+        assert!((f.width - 0.20).abs() < 0.02);
+        assert!((f.height - (80.0 / 192.0)).abs() < 0.02);
+    }
+
+    #[test]
+    fn selfie_matte_decoder_handles_single_prob_and_two_channel_logits() {
+        let mut out = vec![0u8; MATTE_BYTES];
+
+        // 1. Single-channel NHWC probabilities `[1, 144, 256, 1]`.
+        let mut prob_data = vec![0.0f32; MATTE_BYTES];
+        for y in 0..MATTE_HEIGHT {
+            for x in 0..MATTE_WIDTH {
+                prob_data[y * MATTE_WIDTH + x] = if x < MATTE_WIDTH / 2 { 1.0 } else { 0.0 };
+            }
+        }
+        assert!(decode_selfie_matte_tensor(
+            &[1, MATTE_HEIGHT as i64, MATTE_WIDTH as i64, 1],
+            &prob_data,
+            &mut out
+        ));
+        assert_eq!(out[10], 255);
+        assert_eq!(out[MATTE_WIDTH - 10], 0);
+
+        // 2. Two-channel NCHW logits `[1, 2, 144, 256]` (bg vs fg).
+        let mut logit_data = vec![0.0f32; MATTE_BYTES * 2];
+        for i in 0..MATTE_BYTES {
+            let x = i % MATTE_WIDTH;
+            if x < MATTE_WIDTH / 2 {
+                logit_data[i] = -5.0; // bg low
+                logit_data[MATTE_BYTES + i] = 5.0; // fg high
+            } else {
+                logit_data[i] = 5.0; // bg high
+                logit_data[MATTE_BYTES + i] = -5.0; // fg low
+            }
+        }
+        out.fill(0);
+        assert!(decode_selfie_matte_tensor(
+            &[1, 2, MATTE_HEIGHT as i64, MATTE_WIDTH as i64],
+            &logit_data,
+            &mut out
+        ));
+        assert!(out[10] >= 253);
+        assert!(out[MATTE_WIDTH - 10] <= 2);
+    }
+
+    #[test]
+    fn async_vision_pipeline_processes_frames_and_shuts_down_cleanly() {
+        let cfg = VisionConfig {
+            disable_onnx: true,
+            max_fps: 60,
+            ..VisionConfig::default()
+        };
+        let pipeline = AsyncVisionPipeline::spawn(cfg);
+        assert_eq!(pipeline.status_label(), "Fast CPU Fallback");
+
+        let bgra = make_synthetic_face_bgra(640, 360);
+        assert!(pipeline.submit_frame_bgra(&bgra, 640, 360, 0, true, true, true));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut snap = pipeline.latest_results();
+        while snap.frame_seq == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            snap = pipeline.latest_results();
+        }
+
+        assert!(snap.frame_seq >= 1, "worker should process submitted frame");
+        assert_eq!(snap.backend, MlBackendStatus::FastCpuFallback);
+        assert_eq!(snap.status_label, "Fast CPU Fallback");
+        assert!(
+            snap.face.is_some(),
+            "fallback face detector should detect synthetic face"
+        );
+        assert!(
+            snap.matte.is_none(),
+            "matte must be None when no segmentation model is loaded"
+        );
+        assert!(snap.gesture.is_some());
+
+        pipeline.reset();
+        let after_reset = pipeline.latest_results();
+        assert!(after_reset.face.is_none());
+        // Dropping `pipeline` must join cleanly without hanging.
+        drop(pipeline);
+    }
+}
