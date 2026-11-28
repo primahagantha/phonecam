@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_GRID_W: usize = 160;
 pub const MAX_GRID_H: usize = 120;
 pub const MAX_GRID_CELLS: usize = MAX_GRID_W * MAX_GRID_H;
+/// Fixed upper bound on tracked candidate blobs (guarantees zero heap growth on noisy frames).
+pub const MAX_CANDIDATES: usize = 64;
 
 /// Normalized bounding box of a detected human face.
 ///
@@ -50,6 +52,41 @@ impl FaceRect {
             center_x,
             center_y,
             confidence: confidence.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Maps an upright face box detected after clockwise `rotation_degrees` (`0 | 90 | 180 | 270`)
+    /// back into the unrotated raw source frame coordinate space.
+    pub fn unrotate(self, rotation_degrees: u32) -> Self {
+        let rot = match rotation_degrees % 360 {
+            45..=134 => 90,
+            135..=224 => 180,
+            225..=314 => 270,
+            _ => 0,
+        };
+        match rot {
+            90 => Self::new(
+                self.y,
+                1.0 - self.x - self.width,
+                self.height,
+                self.width,
+                self.confidence,
+            ),
+            180 => Self::new(
+                1.0 - self.x - self.width,
+                1.0 - self.y - self.height,
+                self.width,
+                self.height,
+                self.confidence,
+            ),
+            270 => Self::new(
+                1.0 - self.y - self.height,
+                self.x,
+                self.height,
+                self.width,
+                self.confidence,
+            ),
+            _ => self,
         }
     }
 }
@@ -92,7 +129,7 @@ impl FaceDetector {
             luma: vec![0u8; MAX_GRID_CELLS],
             visited: vec![false; MAX_GRID_CELLS],
             queue: Vec::with_capacity(MAX_GRID_CELLS),
-            candidates: Vec::with_capacity(64),
+            candidates: Vec::with_capacity(MAX_CANDIDATES),
             last_face: None,
             frames_since_detection: 100,
         }
@@ -104,22 +141,50 @@ impl FaceDetector {
         self.frames_since_detection = 100;
     }
 
-    /// Detects the primary human face in a premultiplied BGRA image buffer.
+    /// Detects the primary human face in an upright premultiplied BGRA image buffer.
     ///
     /// Guarantees zero heap allocations when called repeatedly at 60 FPS.
     pub fn detect(&mut self, bgra: &[u8], width: usize, height: usize) -> Option<FaceRect> {
+        self.detect_rotated(bgra, width, height, 0)
+    }
+
+    /// Detects the primary human face in a premultiplied BGRA buffer that will be displayed
+    /// with clockwise `rotation_degrees` (`0 | 90 | 180 | 270`).
+    ///
+    /// Samples the source frame virtually upright into the pre-allocated analysis grid so
+    /// vertical facial geometry and eye-band Haar verification remain accurate at 90°/270°
+    /// with zero extra buffer allocations. Returns coordinates in the upright rotated frame.
+    pub fn detect_rotated(
+        &mut self,
+        bgra: &[u8],
+        width: usize,
+        height: usize,
+        rotation_degrees: u32,
+    ) -> Option<FaceRect> {
         if width == 0 || height == 0 || bgra.len() < width * height * 4 {
             return None;
         }
 
-        // Determine downscaled grid dimensions preserving aspect ratio
-        let (grid_w, grid_h) = if width >= height {
+        let rot = match rotation_degrees % 360 {
+            45..=134 => 90,
+            135..=224 => 180,
+            225..=314 => 270,
+            _ => 0,
+        };
+        let (upright_w, upright_h) = if rot == 90 || rot == 270 {
+            (height, width)
+        } else {
+            (width, height)
+        };
+
+        // Determine downscaled upright grid dimensions preserving aspect ratio
+        let (grid_w, grid_h) = if upright_w >= upright_h {
             let gw = MAX_GRID_W;
-            let gh = ((height * MAX_GRID_W) / width).clamp(45, MAX_GRID_H);
+            let gh = ((upright_h * MAX_GRID_W) / upright_w).clamp(45, MAX_GRID_H);
             (gw, gh)
         } else {
             let gh = MAX_GRID_W;
-            let gw = ((width * MAX_GRID_W) / height).clamp(45, MAX_GRID_H);
+            let gw = ((upright_w * MAX_GRID_W) / upright_h).clamp(45, MAX_GRID_H);
             (gw, gh)
         };
 
@@ -128,22 +193,38 @@ impl FaceDetector {
             return None;
         }
 
-        let step_x = width as f32 / grid_w as f32;
-        let step_y = height as f32 / grid_h as f32;
+        let step_x = upright_w as f32 / grid_w as f32;
+        let step_y = upright_h as f32 / grid_h as f32;
 
-        // 1. Skin-chrominance segmentation & luma extraction
+        // 1. Virtual upright 2x2-averaged skin-chrominance segmentation & luma extraction
+        let sub_dx = if step_x >= 2.0 { 1usize } else { 0usize };
+        let sub_dy = if step_y >= 2.0 { 1usize } else { 0usize };
+
         for gy in 0..grid_h {
-            let py = ((gy as f32 + 0.5) * step_y) as usize;
-            let row_offset = py.min(height - 1) * width * 4;
+            let uy0 = (((gy as f32 + 0.5) * step_y) as usize).min(upright_h - 1);
+            let uy1 = (uy0 + sub_dy).min(upright_h - 1);
             let grid_row = gy * grid_w;
 
             for gx in 0..grid_w {
-                let px = ((gx as f32 + 0.5) * step_x) as usize;
-                let px_idx = row_offset + px.min(width - 1) * 4;
+                let ux0 = (((gx as f32 + 0.5) * step_x) as usize).min(upright_w - 1);
+                let ux1 = (ux0 + sub_dx).min(upright_w - 1);
 
-                let b = bgra[px_idx];
-                let g = bgra[px_idx + 1];
-                let r = bgra[px_idx + 2];
+                let (b, g, r) = if sub_dx == 0 && sub_dy == 0 {
+                    sample_rotated_bgr(bgra, width, height, ux0, uy0, rot)
+                } else {
+                    let p00 = sample_rotated_bgr(bgra, width, height, ux0, uy0, rot);
+                    let p10 = sample_rotated_bgr(bgra, width, height, ux1, uy0, rot);
+                    let p01 = sample_rotated_bgr(bgra, width, height, ux0, uy1, rot);
+                    let p11 = sample_rotated_bgr(bgra, width, height, ux1, uy1, rot);
+                    (
+                        ((p00.0 as u16 + p10.0 as u16 + p01.0 as u16 + p11.0 as u16 + 2) >> 2)
+                            as u8,
+                        ((p00.1 as u16 + p10.1 as u16 + p01.1 as u16 + p11.1 as u16 + 2) >> 2)
+                            as u8,
+                        ((p00.2 as u16 + p10.2 as u16 + p01.2 as u16 + p11.2 as u16 + 2) >> 2)
+                            as u8,
+                    )
+                };
 
                 let (is_skin, y) = is_skin_rgb(r, g, b);
                 let cell_idx = grid_row + gx;
@@ -253,19 +334,31 @@ impl FaceDetector {
                     let fill = pixel_count as f32 / (bw * bh) as f32;
 
                     if (0.75..=2.3).contains(&aspect) && (0.28..=0.96).contains(&fill) {
-                        self.candidates.push(CandidateRegion {
+                        let cand = CandidateRegion {
                             min_gx,
                             max_gx,
                             min_gy,
                             max_gy,
                             pixel_count,
-                        });
+                        };
+                        if self.candidates.len() < MAX_CANDIDATES {
+                            self.candidates.push(cand);
+                        } else if let Some((min_idx, min_cand)) = self
+                            .candidates
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, c)| c.pixel_count)
+                        {
+                            if cand.pixel_count > min_cand.pixel_count {
+                                self.candidates[min_idx] = cand;
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 4. Facial Geometry & Haar-like Feature Verification
+        // 4. Facial Geometry & Haar-like Eye-Region Verification
         let mut best_candidate: Option<(FaceRect, f32)> = None;
 
         for cand in &self.candidates {
@@ -287,7 +380,7 @@ impl FaceDetector {
                 self.average_luma(cand.min_gx, cand.max_gx, y_eye_start, y_eye_end, grid_w);
             let luma_ck = self.average_luma(cand.min_gx, cand.max_gx, y_ck_start, y_ck_end, grid_w);
 
-            // Eye sockets are typically darker than forehead and cheeks
+            // Eye sockets are darker than forehead and cheeks (Haar-like vertical polarity).
             let eye_contrast = ((luma_fh + luma_ck) * 0.5 - luma_eye).max(0.0);
 
             // Bilateral symmetry
@@ -301,14 +394,19 @@ impl FaceDetector {
             let aspect_score = 1.0 - ((aspect - 1.35).abs() / 1.0).min(1.0);
             let fill_score = 1.0 - ((fill - 0.60).abs() / 0.40).min(1.0);
             let size_score = (cand.pixel_count as f32 / grid_cells as f32 * 8.0).clamp(0.2, 1.0);
-            let contrast_score = (eye_contrast / 15.0).clamp(0.0, 0.4);
+            let contrast_score = (eye_contrast / 14.0).clamp(0.0, 1.0);
 
-            let confidence = (aspect_score * 0.30
-                + fill_score * 0.30
-                + sym_score * 0.20
+            let raw_confidence = aspect_score * 0.24
+                + fill_score * 0.22
+                + sym_score * 0.16
                 + size_score * 0.10
-                + contrast_score * 0.10)
-                .clamp(0.0, 1.0);
+                + contrast_score * 0.28;
+            // Suppress flat uniform beige/wood surfaces with zero facial eye-band contrast.
+            let confidence = if eye_contrast < 1.5 {
+                (raw_confidence * 0.55).clamp(0.0, 1.0)
+            } else {
+                raw_confidence.clamp(0.0, 1.0)
+            };
 
             let norm_x = cand.min_gx as f32 / grid_w as f32;
             let norm_y = cand.min_gy as f32 / grid_h as f32;
@@ -328,9 +426,8 @@ impl FaceDetector {
                 }
             }
 
-            if confidence >= 0.28
-                && (best_candidate.is_none() || total_score > best_candidate.as_ref().unwrap().1)
-            {
+            let is_better = best_candidate.is_none_or(|(_, best_score)| total_score > best_score);
+            if confidence >= 0.30 && is_better {
                 let rect = FaceRect::new(norm_x, norm_y, norm_w, norm_h, confidence);
                 best_candidate = Some((rect, total_score));
             }
@@ -398,6 +495,27 @@ impl FaceDetector {
     }
 }
 
+/// Samples `(B, G, R)` from a raw BGRA buffer at upright coordinates `(ux, uy)` given clockwise
+/// display rotation `rot` (`0 | 90 | 180 | 270`).
+#[inline(always)]
+fn sample_rotated_bgr(
+    bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
+    ux: usize,
+    uy: usize,
+    rot: u32,
+) -> (u8, u8, u8) {
+    let (sx, sy) = match rot {
+        90 => (uy, src_h - 1 - ux),
+        180 => (src_w - 1 - ux, src_h - 1 - uy),
+        270 => (src_w - 1 - uy, ux),
+        _ => (ux, uy),
+    };
+    let idx = (sy * src_w + sx) * 4;
+    (bgra[idx], bgra[idx + 1], bgra[idx + 2])
+}
+
 /// Standalone face detection function with zero allocations on the hot path.
 #[inline]
 pub fn detect_face(
@@ -407,6 +525,18 @@ pub fn detect_face(
     height: usize,
 ) -> Option<FaceRect> {
     detector.detect(bgra, width, height)
+}
+
+/// Standalone upright-rotated face detection function with zero allocations on the hot path.
+#[inline]
+pub fn detect_face_rotated(
+    detector: &mut FaceDetector,
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+    rotation_degrees: u32,
+) -> Option<FaceRect> {
+    detector.detect_rotated(bgra, width, height, rotation_degrees)
 }
 
 /// Chrominance skin classification in YCbCr space using fixed-point BT.601 math.
@@ -540,6 +670,81 @@ mod tests {
             let _ = detector.detect(&bgra, w, h);
         }
         assert!(detector.queue.capacity() <= MAX_GRID_CELLS);
-        assert!(detector.candidates.capacity() <= 64);
+        assert!(detector.candidates.capacity() <= MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn face_detector_caps_candidates_on_noisy_skin_grid() {
+        let mut detector = FaceDetector::new();
+        let (w, h) = (160, 120);
+        let mut bgra = vec![0u8; w * h * 4];
+        // Create > 100 isolated skin blobs (each 5x6 separated by non-skin gaps).
+        for by in (2..h - 8).step_by(8) {
+            for bx in (2..w - 7).step_by(7) {
+                for y in by..by + 6 {
+                    for x in bx..bx + 5 {
+                        let idx = (y * w + x) * 4;
+                        bgra[idx] = 120;
+                        bgra[idx + 1] = 150;
+                        bgra[idx + 2] = 210;
+                        bgra[idx + 3] = 255;
+                    }
+                }
+            }
+        }
+        let ptr_before = detector.candidates.as_ptr();
+        let cap_before = detector.candidates.capacity();
+        let _ = detector.detect(&bgra, w, h);
+        assert_eq!(detector.candidates.capacity(), cap_before);
+        assert_eq!(detector.candidates.as_ptr(), ptr_before);
+        assert!(detector.candidates.len() <= MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn face_detector_detect_rotated_finds_90deg_sideways_face() {
+        let mut detector = FaceDetector::new();
+        // Raw 320x240 landscape buffer holding a portrait face rotated 90° CCW (needs 90° CW to be upright).
+        let (raw_w, raw_h) = (320usize, 240usize);
+        let mut bgra = vec![0u8; raw_w * raw_h * 4];
+        for chunk in bgra.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&[180, 120, 80, 255]);
+        }
+
+        // Upright dimensions after 90° CW are 240x320.
+        // Draw upright face centered at (120, 160), rx=40, ry=55, writing into raw (sx=uy, sy=raw_h-1-ux).
+        let (up_w, up_h) = (raw_h, raw_w);
+        for uy in 0..up_h {
+            let dy = (uy as f32 - 160.0) / 55.0;
+            for ux in 0..up_w {
+                let dx = (ux as f32 - 120.0) / 40.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    let sx = uy;
+                    let sy = raw_h - 1 - ux;
+                    let idx = (sy * raw_w + sx) * 4;
+                    bgra[idx] = 120;
+                    bgra[idx + 1] = 150;
+                    bgra[idx + 2] = 210;
+                    bgra[idx + 3] = 255;
+
+                    if (150..=165).contains(&uy)
+                        && ((95..=112).contains(&ux) || (128..=145).contains(&ux))
+                    {
+                        bgra[idx] = 80;
+                        bgra[idx + 1] = 100;
+                        bgra[idx + 2] = 150;
+                    }
+                }
+            }
+        }
+
+        let face = detector
+            .detect_rotated(&bgra, raw_w, raw_h, 90)
+            .expect("90-degree rotated face should be detected upright");
+        assert!((face.center_x - 0.50).abs() < 0.12);
+        assert!((face.center_y - 0.50).abs() < 0.12);
+
+        let raw_face = face.unrotate(90);
+        assert!((raw_face.center_x - 0.50).abs() < 0.12);
+        assert!((raw_face.center_y - 0.50).abs() < 0.12);
     }
 }

@@ -11,49 +11,78 @@
 //! A drop protects a stream the user is watching; a climb is a guess about a
 //! link that has only just recovered.
 
-use phonecam_protocol::ThermalState;
+use std::collections::BTreeMap;
+
+use phonecam_protocol::{parse_resolution, ThermalState};
 
 /// One rung of the ladder, ordered worst-first so `+1` is always an improvement.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum QualityRung {
     P480_30 = 0,
-    P720_30 = 1,
+    P480_60 = 1,
+    P720_30 = 2,
+    P720_60 = 3,
     #[default]
-    P1080_30 = 2,
-    P1080_60 = 3,
+    P1080_30 = 4,
+    P1080_60 = 5,
+    P1440_30 = 6,
+    P1440_60 = 7,
+    P2160_30 = 8,
 }
 
-pub const QUALITY_RUNG_COUNT: usize = 4;
+pub const QUALITY_RUNG_COUNT: usize = 9;
 
 impl QualityRung {
     pub const ALL: [QualityRung; QUALITY_RUNG_COUNT] = [
         QualityRung::P480_30,
+        QualityRung::P480_60,
         QualityRung::P720_30,
+        QualityRung::P720_60,
         QualityRung::P1080_30,
         QualityRung::P1080_60,
+        QualityRung::P1440_30,
+        QualityRung::P1440_60,
+        QualityRung::P2160_30,
     ];
 
     pub fn resolution(self) -> &'static str {
         match self {
-            Self::P480_30 => "640x480",
-            Self::P720_30 => "1280x720",
+            Self::P480_30 | Self::P480_60 => "640x480",
+            Self::P720_30 | Self::P720_60 => "1280x720",
             Self::P1080_30 | Self::P1080_60 => "1920x1080",
+            Self::P1440_30 | Self::P1440_60 => "2560x1440",
+            Self::P2160_30 => "3840x2160",
+        }
+    }
+
+    pub fn pixels(self) -> u64 {
+        match self {
+            Self::P480_30 | Self::P480_60 => 640 * 480,
+            Self::P720_30 | Self::P720_60 => 1280 * 720,
+            Self::P1080_30 | Self::P1080_60 => 1920 * 1080,
+            Self::P1440_30 | Self::P1440_60 => 2560 * 1440,
+            Self::P2160_30 => 3840 * 2160,
         }
     }
 
     pub fn fps(self) -> u32 {
         match self {
-            Self::P1080_60 => 60,
-            _ => 30,
+            Self::P480_60 | Self::P720_60 | Self::P1080_60 | Self::P1440_60 => 60,
+            Self::P480_30 | Self::P720_30 | Self::P1080_30 | Self::P1440_30 | Self::P2160_30 => 30,
         }
     }
 
     pub fn bitrate(self) -> u64 {
         match self {
             Self::P480_30 => 1_500_000,
+            Self::P480_60 => 2_500_000,
             Self::P720_30 => 4_000_000,
+            Self::P720_60 => 6_000_000,
             Self::P1080_30 => 8_000_000,
             Self::P1080_60 => 12_000_000,
+            Self::P1440_30 => 12_000_000,
+            Self::P1440_60 => 16_000_000,
+            Self::P2160_30 => 20_000_000,
         }
     }
 
@@ -61,39 +90,81 @@ impl QualityRung {
     /// every change is announced with this.
     pub fn label(self) -> &'static str {
         match self {
-            Self::P480_30 => "480p",
-            Self::P720_30 => "720p",
+            Self::P480_30 => "480p30",
+            Self::P480_60 => "480p60",
+            Self::P720_30 => "720p30",
+            Self::P720_60 => "720p60",
             Self::P1080_30 => "1080p30",
             Self::P1080_60 => "1080p60",
+            Self::P1440_30 => "1440p30",
+            Self::P1440_60 => "1440p60",
+            Self::P2160_30 => "4K30",
         }
     }
 
     pub fn step_down(self) -> Option<Self> {
-        match self {
-            Self::P480_30 => None,
-            Self::P720_30 => Some(Self::P480_30),
-            Self::P1080_30 => Some(Self::P720_30),
-            Self::P1080_60 => Some(Self::P1080_30),
+        let idx = self as usize;
+        if idx == 0 {
+            None
+        } else {
+            Some(Self::ALL[idx - 1])
         }
     }
 
     pub fn step_up(self) -> Option<Self> {
-        match self {
-            Self::P480_30 => Some(Self::P720_30),
-            Self::P720_30 => Some(Self::P1080_30),
-            Self::P1080_30 => Some(Self::P1080_60),
-            Self::P1080_60 => None,
-        }
+        let idx = self as usize;
+        Self::ALL.get(idx + 1).copied()
     }
 
     /// The rung a stream at `resolution` x `fps` corresponds to.
     ///
-    /// 1080p30 and 1080p60 share a resolution string, so fps is the
-    /// discriminator.
+    /// Handles both landscape (`1280x720`) and portrait (`720x1280`) orientation strings.
     pub fn for_stream(resolution: &str, fps: u32) -> Option<Self> {
-        Self::ALL
+        if let Some(exact) = Self::ALL
             .into_iter()
             .find(|r| r.resolution() == resolution && r.fps() == fps)
+        {
+            return Some(exact);
+        }
+        let (w, h) = parse_resolution(resolution)?;
+        let (long, short) = (w.max(h), w.min(h));
+        Self::ALL.into_iter().find(|r| {
+            r.fps() == fps
+                && parse_resolution(r.resolution())
+                    .map(|(rw, rh)| (rw.max(rh), rw.min(rh)) == (long, short))
+                    .unwrap_or(false)
+        })
+    }
+
+    /// Computes the highest ladder rung allowed by a user's `resolution` and `max_fps`
+    /// (`max_fps == 0` means auto FPS, permitting up to 60 fps).
+    ///
+    /// Never silently downgrades `720p60` to `720p30` or caps above-1080p requests.
+    pub fn ceiling_for(resolution: &str, max_fps: u32) -> Self {
+        let effective_fps = if max_fps == 0 { 60 } else { max_fps };
+
+        if resolution.trim().is_empty() || resolution.trim().eq_ignore_ascii_case("auto") {
+            return if effective_fps >= 60 {
+                Self::P1080_60
+            } else {
+                Self::P1080_30
+            };
+        }
+
+        if let Some((w, h)) = parse_resolution(resolution.trim()) {
+            let req_pixels = (w as u64).saturating_mul(h as u64);
+            return Self::ALL
+                .into_iter()
+                .rev()
+                .find(|r| r.pixels() <= req_pixels && r.fps() <= effective_fps)
+                .unwrap_or(Self::P480_30);
+        }
+
+        if effective_fps >= 60 {
+            Self::P1080_60
+        } else {
+            Self::P1080_30
+        }
     }
 
     /// The highest rung a camera can actually serve.
@@ -103,6 +174,24 @@ impl QualityRung {
     pub fn highest_supported(resolutions: &[String], frame_rates: &[u32]) -> Option<Self> {
         Self::ALL.into_iter().rev().find(|r| {
             resolutions.iter().any(|s| s == r.resolution()) && frame_rates.contains(&r.fps())
+        })
+    }
+
+    /// Camera capability ceiling that respects per-resolution `resolution_max_fps` caps
+    /// when reported by the phone, falling back to flat `frame_rates` for older phones.
+    pub fn highest_supported_for_camera(
+        resolutions: &[String],
+        frame_rates: &[u32],
+        resolution_max_fps: &BTreeMap<String, u32>,
+    ) -> Option<Self> {
+        if resolution_max_fps.is_empty() {
+            return Self::highest_supported(resolutions, frame_rates);
+        }
+        Self::ALL.into_iter().rev().find(|r| {
+            let size = r.resolution();
+            let has_size = resolutions.iter().any(|s| s == size);
+            let max_for_size = resolution_max_fps.get(size).copied().unwrap_or(0);
+            has_size && max_for_size >= r.fps()
         })
     }
 }
@@ -254,6 +343,15 @@ impl AdaptiveQuality {
         self.clean_since_ms = -1;
     }
 
+    /// Clears any unconfirmed pending target and resets bad/clean dwell streaks.
+    ///
+    /// Should be called whenever the user manually changes resolution, FPS, or camera
+    /// so stale dwell timers or unconfirmed adaptive targets do not fight the user.
+    pub fn reset_pending_and_streaks(&mut self) {
+        self.pending = None;
+        self.reset_streaks();
+    }
+
     /// One controller tick. `now_ms` must be monotonic, never wall clock.
     pub fn observe(&mut self, sample: &QualitySample, now_ms: i64) -> QualityDecision {
         self.current = sample.current;
@@ -293,9 +391,8 @@ impl AdaptiveQuality {
             return QualityDecision::hold();
         }
 
-        let can_step_down = sample.current != QualityRung::P480_30;
-        let can_step_up =
-            sample.current != QualityRung::P1080_60 && sample.current < sample.max_rung;
+        let can_step_down = sample.current.step_down().is_some();
+        let can_step_up = sample.current.step_up().is_some() && sample.current < sample.max_rung;
 
         // Critical thermal skips the dwell: the platform is about to clamp the
         // encoder anyway, so a controlled step keeps the stream alive instead of
@@ -367,29 +464,47 @@ mod tests {
     #[test]
     fn rung_table_matches_the_spec() {
         assert_eq!(QualityRung::P480_30.resolution(), "640x480");
+        assert_eq!(QualityRung::P480_30.fps(), 30);
         assert_eq!(QualityRung::P480_30.bitrate(), 1_500_000);
+        assert_eq!(QualityRung::P480_60.resolution(), "640x480");
+        assert_eq!(QualityRung::P480_60.fps(), 60);
+        assert_eq!(QualityRung::P480_60.bitrate(), 2_500_000);
         assert_eq!(QualityRung::P720_30.resolution(), "1280x720");
+        assert_eq!(QualityRung::P720_30.fps(), 30);
         assert_eq!(QualityRung::P720_30.bitrate(), 4_000_000);
+        assert_eq!(QualityRung::P720_60.resolution(), "1280x720");
+        assert_eq!(QualityRung::P720_60.fps(), 60);
+        assert_eq!(QualityRung::P720_60.bitrate(), 6_000_000);
         assert_eq!(QualityRung::P1080_30.resolution(), "1920x1080");
         assert_eq!(QualityRung::P1080_30.fps(), 30);
         assert_eq!(QualityRung::P1080_30.bitrate(), 8_000_000);
         assert_eq!(QualityRung::P1080_60.fps(), 60);
         assert_eq!(QualityRung::P1080_60.bitrate(), 12_000_000);
+        assert_eq!(QualityRung::P1440_30.resolution(), "2560x1440");
+        assert_eq!(QualityRung::P1440_30.fps(), 30);
+        assert_eq!(QualityRung::P1440_60.resolution(), "2560x1440");
+        assert_eq!(QualityRung::P1440_60.fps(), 60);
+        assert_eq!(QualityRung::P1440_60.bitrate(), 16_000_000);
+        assert_eq!(QualityRung::P2160_30.resolution(), "3840x2160");
+        assert_eq!(QualityRung::P2160_30.fps(), 30);
+        assert_eq!(QualityRung::P2160_30.bitrate(), 20_000_000);
         assert_eq!(QualityRung::P1080_30.label(), "1080p30");
         assert_eq!(QualityRung::P1080_60.label(), "1080p60");
+        assert_eq!(QualityRung::P720_60.label(), "720p60");
+        assert_eq!(QualityRung::P2160_30.label(), "4K30");
     }
 
     #[test]
     fn ladder_order_is_worst_first() {
-        assert!(QualityRung::P480_30 < QualityRung::P720_30);
-        assert!(QualityRung::P720_30 < QualityRung::P1080_30);
-        assert!(QualityRung::P1080_30 < QualityRung::P1080_60);
+        for pair in QualityRung::ALL.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} must be < {:?}", pair[0], pair[1]);
+        }
     }
 
     #[test]
     fn step_down_and_up_are_symmetric_and_bounded() {
         assert_eq!(QualityRung::P480_30.step_down(), None);
-        assert_eq!(QualityRung::P1080_60.step_up(), None);
+        assert_eq!(QualityRung::P2160_30.step_up(), None);
         for rung in QualityRung::ALL {
             if let Some(down) = rung.step_down() {
                 assert_eq!(down.step_up(), Some(rung));
@@ -401,7 +516,27 @@ mod tests {
     }
 
     #[test]
-    fn for_stream_distinguishes_1080p30_from_1080p60() {
+    fn for_stream_maps_all_resolutions_and_60fps_rungs() {
+        assert_eq!(
+            QualityRung::for_stream("640x480", 30),
+            Some(QualityRung::P480_30)
+        );
+        assert_eq!(
+            QualityRung::for_stream("640x480", 60),
+            Some(QualityRung::P480_60)
+        );
+        assert_eq!(
+            QualityRung::for_stream("1280x720", 30),
+            Some(QualityRung::P720_30)
+        );
+        assert_eq!(
+            QualityRung::for_stream("1280x720", 60),
+            Some(QualityRung::P720_60)
+        );
+        assert_eq!(
+            QualityRung::for_stream("720x1280", 60),
+            Some(QualityRung::P720_60)
+        );
         assert_eq!(
             QualityRung::for_stream("1920x1080", 30),
             Some(QualityRung::P1080_30)
@@ -411,16 +546,63 @@ mod tests {
             Some(QualityRung::P1080_60)
         );
         assert_eq!(
-            QualityRung::for_stream("1280x720", 30),
-            Some(QualityRung::P720_30)
+            QualityRung::for_stream("2560x1440", 30),
+            Some(QualityRung::P1440_30)
         );
         assert_eq!(
-            QualityRung::for_stream("640x480", 30),
-            Some(QualityRung::P480_30)
+            QualityRung::for_stream("2560x1440", 60),
+            Some(QualityRung::P1440_60)
         );
-        // A size the ladder does not have is not a rung.
-        assert_eq!(QualityRung::for_stream("3840x2160", 30), None);
+        assert_eq!(
+            QualityRung::for_stream("3840x2160", 30),
+            Some(QualityRung::P2160_30)
+        );
+        // Unsupported resolution or FPS is not a rung.
+        assert_eq!(QualityRung::for_stream("800x600", 30), None);
         assert_eq!(QualityRung::for_stream("1280x720", 24), None);
+        assert_eq!(QualityRung::for_stream("3840x2160", 60), None);
+    }
+
+    #[test]
+    fn ceiling_for_never_silently_downgrades_720p60() {
+        assert_eq!(
+            QualityRung::ceiling_for("1280x720", 60),
+            QualityRung::P720_60
+        );
+        assert_eq!(
+            QualityRung::ceiling_for("1280x720", 0),
+            QualityRung::P720_60
+        );
+        assert_eq!(
+            QualityRung::ceiling_for("1280x720", 30),
+            QualityRung::P720_30
+        );
+        assert_eq!(
+            QualityRung::ceiling_for("640x480", 60),
+            QualityRung::P480_60
+        );
+        assert_eq!(
+            QualityRung::ceiling_for("1920x1080", 60),
+            QualityRung::P1080_60
+        );
+        assert_eq!(
+            QualityRung::ceiling_for("1920x1080", 30),
+            QualityRung::P1080_30
+        );
+        assert_eq!(
+            QualityRung::ceiling_for("2560x1440", 60),
+            QualityRung::P1440_60
+        );
+        assert_eq!(
+            QualityRung::ceiling_for("3840x2160", 30),
+            QualityRung::P2160_30
+        );
+        assert_eq!(
+            QualityRung::ceiling_for("3840x2160", 60),
+            QualityRung::P2160_30
+        );
+        assert_eq!(QualityRung::ceiling_for("auto", 60), QualityRung::P1080_60);
+        assert_eq!(QualityRung::ceiling_for("auto", 30), QualityRung::P1080_30);
     }
 
     #[test]
@@ -439,6 +621,21 @@ mod tests {
             Some(QualityRung::P480_30)
         );
         assert_eq!(QualityRung::highest_supported(&[], &[30]), None);
+
+        // Per-resolution FPS map prevents 4K@60 hallucination while honoring 4K@30 and 1080p@60.
+        let mut per_res = BTreeMap::new();
+        per_res.insert("3840x2160".to_string(), 30);
+        per_res.insert("1920x1080".to_string(), 60);
+        per_res.insert("1280x720".to_string(), 60);
+        let res_4k = vec![
+            "3840x2160".to_string(),
+            "1920x1080".to_string(),
+            "1280x720".to_string(),
+        ];
+        assert_eq!(
+            QualityRung::highest_supported_for_camera(&res_4k, &[30, 60], &per_res),
+            Some(QualityRung::P2160_30)
+        );
     }
 
     #[test]
@@ -464,7 +661,7 @@ mod tests {
         // At the dwell: one step down, never two.
         assert_eq!(
             q.observe(&s, STEP_DOWN_DWELL_MS).action,
-            QualityAction::StepDown(QualityRung::P720_30)
+            QualityAction::StepDown(QualityRung::P720_60)
         );
     }
 
@@ -496,6 +693,34 @@ mod tests {
     }
 
     #[test]
+    fn reset_pending_and_streaks_clears_inflight_state() {
+        let mut q = AdaptiveQuality::new();
+        let mut bad = sample(QualityRung::P1080_60);
+        bad.dropped_percent = 40.0;
+
+        q.observe(&bad, 0);
+        let d = q.observe(&bad, STEP_DOWN_DWELL_MS);
+        assert_eq!(d.action, QualityAction::StepDown(QualityRung::P1080_30));
+        assert_eq!(q.pending(), Some(QualityRung::P1080_30));
+
+        // User manually changes resolution/FPS -> clears pending and streaks immediately.
+        q.reset_pending_and_streaks();
+        assert_eq!(q.pending(), None);
+
+        // A clean stream starts its 30s dwell fresh from this point.
+        let clean = sample(QualityRung::P720_60);
+        assert_eq!(q.observe(&clean, 20_000).action, QualityAction::Hold);
+        assert_eq!(
+            q.observe(&clean, 20_000 + STEP_UP_DWELL_MS - 1).action,
+            QualityAction::Hold
+        );
+        assert_eq!(
+            q.observe(&clean, 20_000 + STEP_UP_DWELL_MS).action,
+            QualityAction::StepUp(QualityRung::P1080_30)
+        );
+    }
+
+    #[test]
     fn critical_thermal_skips_the_dwell() {
         let mut q = AdaptiveQuality::new();
         let mut s = sample(QualityRung::P1080_30);
@@ -503,7 +728,7 @@ mod tests {
         // No dwell has elapsed at all, yet it steps immediately.
         assert_eq!(
             q.observe(&s, 0).action,
-            QualityAction::StepDown(QualityRung::P720_30)
+            QualityAction::StepDown(QualityRung::P720_60)
         );
     }
 
@@ -515,7 +740,7 @@ mod tests {
         assert_eq!(q.observe(&s, 0).action, QualityAction::Hold);
         assert_eq!(
             q.observe(&s, STEP_DOWN_DWELL_MS).action,
-            QualityAction::StepDown(QualityRung::P720_30)
+            QualityAction::StepDown(QualityRung::P720_60)
         );
     }
 
@@ -530,7 +755,19 @@ mod tests {
         );
         assert_eq!(
             q.observe(&s, STEP_UP_DWELL_MS).action,
-            QualityAction::StepUp(QualityRung::P1080_30)
+            QualityAction::StepUp(QualityRung::P720_60)
+        );
+    }
+
+    #[test]
+    fn stepping_up_above_1080p60_works_when_ceiling_allows() {
+        let mut q = AdaptiveQuality::new();
+        let mut s = sample(QualityRung::P1080_60);
+        s.max_rung = QualityRung::P2160_30;
+        assert_eq!(q.observe(&s, 0).action, QualityAction::Hold);
+        assert_eq!(
+            q.observe(&s, STEP_UP_DWELL_MS).action,
+            QualityAction::StepUp(QualityRung::P1440_30)
         );
     }
 
@@ -555,7 +792,7 @@ mod tests {
         assert_eq!(q.observe(&s, 0).action, QualityAction::Hold);
         assert_eq!(
             q.observe(&s, STEP_DOWN_DWELL_MS).action,
-            QualityAction::StepDown(QualityRung::P720_30)
+            QualityAction::StepDown(QualityRung::P720_60)
         );
     }
 
@@ -575,7 +812,7 @@ mod tests {
         s.decode_struggling = true;
         q.observe(&s, 0);
         let d = q.observe(&s, STEP_DOWN_DWELL_MS);
-        assert_eq!(d.action, QualityAction::StepDown(QualityRung::P720_30));
+        assert_eq!(d.action, QualityAction::StepDown(QualityRung::P720_60));
         assert!(d.reason.contains("dropped"), "reason was {:?}", d.reason);
     }
 
@@ -593,28 +830,38 @@ mod tests {
     #[test]
     fn the_ceiling_caps_the_climb_but_never_the_drop() {
         let mut q = AdaptiveQuality::new();
-        let mut s = sample(QualityRung::P480_30);
-        s.max_rung = QualityRung::P720_30;
+        let mut s = sample(QualityRung::P720_30);
+        s.max_rung = QualityRung::P720_60;
 
-        // At the ceiling, a clean stream holds instead of climbing to 1080p.
+        // Clean stream climbs to ceiling (720p60) and stops there.
         assert_eq!(q.observe(&s, 0).action, QualityAction::Hold);
         assert_eq!(
             q.observe(&s, STEP_UP_DWELL_MS).action,
-            QualityAction::StepUp(QualityRung::P720_30)
+            QualityAction::StepUp(QualityRung::P720_60)
         );
 
-        // Confirm the climb before the next decision, since one change at a time
-        // means an unconfirmed target holds the ladder.
-        q.confirm(QualityRung::P720_30);
+        q.confirm(QualityRung::P720_60);
 
-        // A bad stream still steps down from below the ceiling.
-        let mut bad = sample(QualityRung::P720_30);
-        bad.max_rung = QualityRung::P720_30;
+        // At the ceiling (720p60), a clean stream holds instead of climbing to 1080p30.
+        let mut at_ceil = sample(QualityRung::P720_60);
+        at_ceil.max_rung = QualityRung::P720_60;
+        assert_eq!(
+            q.observe(&at_ceil, STEP_UP_DWELL_MS).action,
+            QualityAction::Hold
+        );
+        assert_eq!(
+            q.observe(&at_ceil, STEP_UP_DWELL_MS * 3).action,
+            QualityAction::Hold
+        );
+
+        // A bad stream still steps down from the ceiling.
+        let mut bad = sample(QualityRung::P720_60);
+        bad.max_rung = QualityRung::P720_60;
         bad.dropped_percent = 20.0;
         q.observe(&bad, 0);
         assert_eq!(
             q.observe(&bad, STEP_DOWN_DWELL_MS).action,
-            QualityAction::StepDown(QualityRung::P480_30)
+            QualityAction::StepDown(QualityRung::P720_30)
         );
     }
 
@@ -647,7 +894,7 @@ mod tests {
         );
         assert_eq!(
             q.observe(&s, STEP_UP_DWELL_MS * 2).action,
-            QualityAction::StepUp(QualityRung::P1080_30)
+            QualityAction::StepUp(QualityRung::P720_60)
         );
     }
 }

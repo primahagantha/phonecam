@@ -29,11 +29,15 @@ pub mod gesture;
 pub mod sps;
 
 pub use effects::{
-    apply_lut, apply_portrait_blur, apply_portrait_blur_with_scratch, bgra_to_nv12,
-    AutoFramingTracker, BlurIntensity, CropRect, EffectsScratch, LutPreset,
+    apply_lut, apply_lut_preset_with_strength, apply_lut_with_strength, apply_portrait_blur,
+    apply_portrait_blur_with_scratch, bgra_to_nv12, AutoFramingTracker, BlurIntensity, CropRect,
+    CropRectF, EffectsScratch, Lut3D, LutPreset, OneEuroFilter, LUT_3D_SIZE,
 };
-pub use face_detect::{detect_face, FaceDetector, FaceRect};
-pub use gesture::{detect_gesture, GestureDetector, GestureEvent, HandGesture};
+pub use face_detect::{detect_face, detect_face_rotated, FaceDetector, FaceRect, MAX_CANDIDATES};
+pub use gesture::{
+    detect_gesture, detect_gesture_with_dt, GestureDetector, GestureEvent, HandGesture,
+    DEFAULT_COOLDOWN_MS, DEFAULT_DEBOUNCE_MS,
+};
 pub use sps::{parse_avc_dimensions, Dimensions};
 
 use openh264::decoder::{DecodeOptions, Decoder, DecoderConfig, Flush};

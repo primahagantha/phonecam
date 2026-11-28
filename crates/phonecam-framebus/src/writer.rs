@@ -686,11 +686,58 @@ mod imp {
 
     pub struct Inner {
         fd: libc::c_int,
+        width: u32,
+        height: u32,
+        out_width: u32,
+        out_height: u32,
         capacity: usize,
+        mirror: bool,
+        rotation: u32,
         staging: Vec<u8>,
+        transformed: Vec<u8>,
+        scaled: Vec<u8>,
     }
 
     impl Inner {
+        fn configure_v4l2_format(
+            fd: libc::c_int,
+            width: u32,
+            height: u32,
+        ) -> Result<(), std::io::Error> {
+            let capacity = crate::nv12_size(width, height);
+            let mut fmt = V4l2Format {
+                r#type: V4L2_BUF_TYPE_VIDEO_OUTPUT,
+                fmt: V4l2FormatData {
+                    raw_data: [0u8; 200],
+                },
+            };
+            // SAFETY: writing the active `pix` variant of the repr(C) union.
+            unsafe {
+                fmt.fmt.pix = V4l2PixFormat {
+                    width,
+                    height,
+                    pixelformat: V4L2_PIX_FMT_NV12,
+                    field: V4L2_FIELD_NONE,
+                    bytesperline: width,
+                    sizeimage: capacity,
+                    colorspace: 0,
+                    priv_field: 0,
+                    flags: 0,
+                    ycbcr_enc: 0,
+                    quantization: 0,
+                    xfer_func: 0,
+                };
+            }
+
+            // SAFETY: `fd` is an open V4L2 device descriptor and `fmt` matches `struct v4l2_format`.
+            let rc = unsafe { libc::ioctl(fd, VIDIOC_S_FMT as _, &mut fmt) };
+            if rc < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+
         pub fn open(path: &str, width: u32, height: u32) -> Result<Self, WriterError> {
             let dev_path = if path.starts_with("/dev/") {
                 path.to_string()
@@ -714,34 +761,7 @@ mod imp {
             }
 
             let capacity = crate::nv12_size(width, height) as usize;
-            let mut fmt = V4l2Format {
-                r#type: V4L2_BUF_TYPE_VIDEO_OUTPUT,
-                fmt: V4l2FormatData {
-                    raw_data: [0u8; 200],
-                },
-            };
-            // SAFETY: writing the active `pix` variant of the repr(C) union.
-            unsafe {
-                fmt.fmt.pix = V4l2PixFormat {
-                    width,
-                    height,
-                    pixelformat: V4L2_PIX_FMT_NV12,
-                    field: V4L2_FIELD_NONE,
-                    bytesperline: width,
-                    sizeimage: capacity as u32,
-                    colorspace: 0,
-                    priv_field: 0,
-                    flags: 0,
-                    ycbcr_enc: 0,
-                    quantization: 0,
-                    xfer_func: 0,
-                };
-            }
-
-            // SAFETY: `fd` is an open V4L2 device descriptor and `fmt` matches `struct v4l2_format`.
-            let rc = unsafe { libc::ioctl(fd, VIDIOC_S_FMT as _, &mut fmt) };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
+            if let Err(err) = Self::configure_v4l2_format(fd, width, height) {
                 // SAFETY: `fd` is valid and owned by this function on error path.
                 unsafe {
                     libc::close(fd);
@@ -753,13 +773,60 @@ mod imp {
 
             Ok(Self {
                 fd,
+                width,
+                height,
+                out_width: width,
+                out_height: height,
                 capacity,
+                mirror: false,
+                rotation: 0,
                 staging: vec![0u8; capacity],
+                transformed: vec![0u8; capacity],
+                scaled: Vec::new(),
             })
         }
 
         pub fn reader_count(&self) -> u32 {
             0
+        }
+
+        fn write_transformed(&mut self, frame: &[u8]) -> Result<(), PublishRejection> {
+            if !self.mirror && self.rotation == 0 {
+                return write_all_fd(self.fd, frame);
+            }
+            if self.transformed.len() != self.capacity {
+                self.transformed.resize(self.capacity, 0);
+            }
+            let (tw, th) = nv12::transform(
+                frame,
+                self.width,
+                self.height,
+                self.mirror,
+                self.rotation,
+                &mut self.transformed,
+            );
+            if tw == 0 || th == 0 {
+                return write_all_fd(self.fd, frame);
+            }
+            if tw == self.out_width && th == self.out_height {
+                write_all_fd(self.fd, &self.transformed)
+            } else {
+                // If v4l2loopback refused live dimension swap while a consumer holds it open,
+                // scale the transformed frame to the negotiated output dimensions so sizeimage matches.
+                let out_cap = crate::nv12_size(self.out_width, self.out_height) as usize;
+                if self.scaled.len() != out_cap {
+                    self.scaled.resize(out_cap, 0);
+                }
+                nv12::scale(
+                    &self.transformed,
+                    tw,
+                    th,
+                    &mut self.scaled,
+                    self.out_width,
+                    self.out_height,
+                );
+                write_all_fd(self.fd, &self.scaled)
+            }
         }
 
         pub fn publish(
@@ -775,7 +842,7 @@ mod imp {
                     actual: frame.len(),
                 });
             }
-            write_all_fd(self.fd, frame)?;
+            self.write_transformed(frame)?;
             *frame_index += 1;
             Ok(())
         }
@@ -807,15 +874,77 @@ mod imp {
                     actual: 0,
                 });
             }
-            write_all_fd(self.fd, &self.staging)?;
-            *frame_index += 1;
 
             let mean =
                 sample_luma_dims.map(|(w, h)| FrameWriter::compute_mean_luma(&self.staging, w, h));
+
+            if !self.mirror && self.rotation == 0 {
+                write_all_fd(self.fd, &self.staging)?;
+            } else {
+                if self.transformed.len() != self.capacity {
+                    self.transformed.resize(self.capacity, 0);
+                }
+                let (tw, th) = nv12::transform(
+                    &self.staging,
+                    self.width,
+                    self.height,
+                    self.mirror,
+                    self.rotation,
+                    &mut self.transformed,
+                );
+                if tw == 0 || th == 0 {
+                    write_all_fd(self.fd, &self.staging)?;
+                } else if tw == self.out_width && th == self.out_height {
+                    write_all_fd(self.fd, &self.transformed)?;
+                } else {
+                    let out_cap = crate::nv12_size(self.out_width, self.out_height) as usize;
+                    if self.scaled.len() != out_cap {
+                        self.scaled.resize(out_cap, 0);
+                    }
+                    nv12::scale(
+                        &self.transformed,
+                        tw,
+                        th,
+                        &mut self.scaled,
+                        self.out_width,
+                        self.out_height,
+                    );
+                    write_all_fd(self.fd, &self.scaled)?;
+                }
+            }
+
+            *frame_index += 1;
             Ok(mean)
         }
 
-        pub fn set_transform(&mut self, _mirror: bool, _rotation: u32) {}
+        pub fn set_transform(&mut self, mirror: bool, rotation: u32) {
+            let rot = nv12::normalize_rotation(rotation);
+            self.mirror = mirror;
+            self.rotation = rot;
+
+            let (desired_w, desired_h) = if rot == 90 || rot == 270 {
+                (self.height, self.width)
+            } else {
+                (self.width, self.height)
+            };
+            if desired_w != self.out_width || desired_h != self.out_height {
+                match Self::configure_v4l2_format(self.fd, desired_w, desired_h) {
+                    Ok(()) => {
+                        self.out_width = desired_w;
+                        self.out_height = desired_h;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "v4l2loopback VIDIOC_S_FMT resize to {}x{} rejected ({err}); scaling transformed frames to {}x{}",
+                            desired_w,
+                            desired_h,
+                            self.out_width,
+                            self.out_height
+                        );
+                    }
+                }
+            }
+        }
     }
 
     impl Drop for Inner {

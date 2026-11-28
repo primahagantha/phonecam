@@ -6,6 +6,7 @@
 //! newer phone may send more than this build knows.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /* ------------------------------------------------------------------ */
 /* Enums (§5.2, §5.3, §7.1)                                           */
@@ -256,12 +257,13 @@ impl QrPayload {
 /* Capabilities (§6.3, PRD §44)                                        */
 /* ------------------------------------------------------------------ */
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CameraFacing {
     Back,
     Front,
     External,
+    #[default]
     Unknown,
 }
 
@@ -284,7 +286,7 @@ impl CameraFacing {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CameraCapability {
     pub id: String,
     pub facing: CameraFacing,
@@ -305,6 +307,20 @@ pub struct CameraCapability {
     /// Sensor rotation relative to the device's natural orientation.
     #[serde(rename = "orientationDegrees")]
     pub orientation_degrees: u32,
+    /// Maximum achievable FPS per `WxH` resolution (normal AE or verified high-speed).
+    #[serde(
+        rename = "resolutionMaxFps",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub resolution_max_fps: BTreeMap<String, u32>,
+    /// `WxH` resolutions that require a constrained high-speed session for 60 fps.
+    #[serde(
+        rename = "highSpeedSizes",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub high_speed_sizes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -504,6 +520,13 @@ pub struct PhoneState {
     pub orientation: Option<u32>,
     #[serde(default, rename = "audioSampleRate")]
     pub audio_sample_rate: Option<u32>,
+    /// Capture FPS path used on the phone (`"normal_ae"`, `"high_speed"`, or `"fallback"`).
+    #[serde(
+        default,
+        rename = "actualFpsMode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub actual_fps_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -1088,5 +1111,88 @@ mod tests {
         let v = serde_json::to_value(&audio).unwrap();
         assert_eq!(v["t"], "set_audio_stream");
         assert_eq!(v["enabled"], true);
+    }
+
+    #[test]
+    fn camera_capability_roundtrip_and_backward_compat() {
+        // Legacy phone JSON without resolutionMaxFps or highSpeedSizes must deserialize cleanly.
+        let old_json = r#"{
+            "id": "0",
+            "facing": "back",
+            "resolutions": ["3840x2160", "1920x1080", "1280x720"],
+            "fps": [24, 30, 60],
+            "torch": true,
+            "focus": true,
+            "zoom": true,
+            "exposure": true,
+            "whiteBalance": true,
+            "minZoom": 1.0,
+            "maxZoom": 8.0,
+            "orientationDegrees": 90
+        }"#;
+        let cap: CameraCapability = serde_json::from_str(old_json).unwrap();
+        assert_eq!(cap.id, "0");
+        assert!(cap.resolution_max_fps.is_empty());
+        assert!(cap.high_speed_sizes.is_empty());
+
+        // Serializing empty additive fields must omit them for wire compactness/compat.
+        let old_val = serde_json::to_value(&cap).unwrap();
+        assert!(old_val.get("resolutionMaxFps").is_none());
+        assert!(old_val.get("highSpeedSizes").is_none());
+
+        // New phone JSON with per-resolution FPS caps and high-speed sizes round-trips cleanly.
+        let new_json = r#"{
+            "id": "0",
+            "facing": "back",
+            "resolutions": ["3840x2160", "1920x1080", "1280x720"],
+            "fps": [24, 30, 60],
+            "torch": true,
+            "focus": true,
+            "zoom": true,
+            "exposure": true,
+            "whiteBalance": true,
+            "minZoom": 1.0,
+            "maxZoom": 8.0,
+            "orientationDegrees": 90,
+            "resolutionMaxFps": {"3840x2160": 30, "1920x1080": 60, "1280x720": 60},
+            "highSpeedSizes": ["1920x1080", "1280x720"]
+        }"#;
+        let cap2: CameraCapability = serde_json::from_str(new_json).unwrap();
+        assert_eq!(cap2.resolution_max_fps.get("3840x2160"), Some(&30));
+        assert_eq!(cap2.resolution_max_fps.get("1920x1080"), Some(&60));
+        assert_eq!(cap2.high_speed_sizes, vec!["1920x1080", "1280x720"]);
+
+        let roundtrip: CameraCapability =
+            serde_json::from_str(&serde_json::to_string(&cap2).unwrap()).unwrap();
+        assert_eq!(roundtrip, cap2);
+    }
+
+    #[test]
+    fn phone_state_actual_fps_mode_roundtrip_and_backward_compat() {
+        let old_json = r#"{"t":"state","streaming":true,"camera":"0","resolution":"1280x720",
+            "fps":60,"actualResolution":"1280x720","actualFps":60,"bitrate":6000000,
+            "mirror":false,"rotation":0,"torch":false,"zoom":1.0,"battery":85,
+            "charging":false,"thermal":"none"}"#;
+        let parsed: PhoneToDesktop = serde_json::from_str(old_json).unwrap();
+        let PhoneToDesktop::State(old_state) = parsed else {
+            panic!("expected state");
+        };
+        assert_eq!(old_state.actual_fps_mode, None);
+        let old_val = serde_json::to_value(&old_state).unwrap();
+        assert!(old_val.get("actualFpsMode").is_none());
+
+        let new_json = r#"{"t":"state","streaming":true,"camera":"0","resolution":"1920x1080",
+            "fps":60,"actualResolution":"1920x1080","actualFps":60,"bitrate":12000000,
+            "mirror":false,"rotation":0,"torch":false,"zoom":1.0,"battery":85,
+            "charging":true,"thermal":"none","actualFpsMode":"high_speed"}"#;
+        let parsed2: PhoneToDesktop = serde_json::from_str(new_json).unwrap();
+        let PhoneToDesktop::State(new_state) = parsed2 else {
+            panic!("expected state");
+        };
+        assert_eq!(new_state.actual_fps_mode.as_deref(), Some("high_speed"));
+        let val = serde_json::to_value(&new_state).unwrap();
+        assert_eq!(val["actualFpsMode"], "high_speed");
+        let rt: PhoneState = serde_json::from_value(val).unwrap();
+        assert_eq!(rt, new_state);
     }
 }

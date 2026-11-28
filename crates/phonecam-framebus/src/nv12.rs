@@ -359,6 +359,100 @@ pub fn fill_black(dst: &mut [u8], width: u32, height: u32) {
     chroma.fill(128);
 }
 
+/// Normalizes an arbitrary degree angle into `{0, 90, 180, 270}`.
+#[inline]
+pub fn normalize_rotation(rotation: u32) -> u32 {
+    match rotation % 360 {
+        45..=134 => 90,
+        135..=224 => 180,
+        225..=314 => 270,
+        _ => 0,
+    }
+}
+
+/// Applies software NV12 clockwise `rotation` (`0 | 90 | 180 | 270`) followed by
+/// optional horizontal `mirror`, matching the Windows virtual camera and GPUI
+/// preview transform contract (rotation before mirror).
+///
+/// Returns the output `(out_width, out_height)` written into `dst`, or `(0, 0)`
+/// if dimensions are invalid or buffers are too small. Interleaved `[U, V]` chroma
+/// pairs are always moved atomically so U/V channels never swap.
+pub fn transform(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    mirror: bool,
+    rotation: u32,
+    dst: &mut [u8],
+) -> (u32, u32) {
+    if !crate::dimensions_are_valid(width, height) {
+        return (0, 0);
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let total_bytes = w * h * 3 / 2;
+    if src.len() < total_bytes || dst.len() < total_bytes {
+        return (0, 0);
+    }
+
+    let rot = normalize_rotation(rotation);
+    if !mirror && rot == 0 {
+        dst[..total_bytes].copy_from_slice(&src[..total_bytes]);
+        return (width, height);
+    }
+
+    let (out_w, out_h) = if rot == 90 || rot == 270 {
+        (h, w)
+    } else {
+        (w, h)
+    };
+
+    // 1. Transform luma (Y) plane.
+    let (src_y, src_uv) = src[..total_bytes].split_at(w * h);
+    let (dst_y, dst_uv) = dst[..total_bytes].split_at_mut(out_w * out_h);
+
+    for dy in 0..out_h {
+        let dst_row = &mut dst_y[dy * out_w..(dy + 1) * out_w];
+        for (dx, dst_px) in dst_row.iter_mut().enumerate() {
+            let rx = if mirror { out_w - 1 - dx } else { dx };
+            let ry = dy;
+            let (sx, sy) = match rot {
+                90 => (ry, h - 1 - rx),
+                180 => (w - 1 - rx, h - 1 - ry),
+                270 => (w - 1 - ry, rx),
+                _ => (rx, ry),
+            };
+            *dst_px = src_y[sy * w + sx];
+        }
+    }
+
+    // 2. Transform interleaved chroma (UV) plane in 2-byte [U, V] units.
+    let cw = w / 2;
+    let ch = h / 2;
+    let out_cw = out_w / 2;
+    let out_ch = out_h / 2;
+
+    for dy in 0..out_ch {
+        let dst_row = &mut dst_uv[dy * out_w..(dy + 1) * out_w];
+        for dx in 0..out_cw {
+            let rx = if mirror { out_cw - 1 - dx } else { dx };
+            let ry = dy;
+            let (sx, sy) = match rot {
+                90 => (ry, ch - 1 - rx),
+                180 => (cw - 1 - rx, ch - 1 - ry),
+                270 => (cw - 1 - ry, rx),
+                _ => (rx, ry),
+            };
+            let s_off = sy * w + sx * 2;
+            let d_off = dx * 2;
+            dst_row[d_off] = src_uv[s_off];
+            dst_row[d_off + 1] = src_uv[s_off + 1];
+        }
+    }
+
+    (out_w as u32, out_h as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,5 +640,69 @@ mod tests {
         let ms_id = elapsed_id.as_secs_f64() * 1000.0 / f64::from(iters);
         let fps_id = 1000.0 / ms_id.max(1e-6);
         eprintln!("nv12::scale 1920x1080 identity: {ms_id:.3} ms/frame ({fps_id:.1} FPS)");
+    }
+
+    #[test]
+    fn transform_identity_and_mirror_preserve_uv_order() {
+        let (w, h) = (6u32, 4u32);
+        let src = pattern(w as usize, h as usize);
+        let mut dst = vec![0u8; src.len()];
+
+        assert_eq!(transform(&src, w, h, false, 0, &mut dst), (w, h));
+        assert_eq!(dst, src);
+
+        assert_eq!(transform(&src, w, h, true, 0, &mut dst), (w, h));
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                assert_eq!(
+                    dst[y * w as usize + x],
+                    src[y * w as usize + (w as usize - 1 - x)]
+                );
+            }
+        }
+        let chroma = (w * h) as usize;
+        for &[u, v] in dst[chroma..].as_chunks::<2>().0 {
+            assert_eq!((u, v), (40, 210), "mirror must not swap U/V");
+        }
+    }
+
+    #[test]
+    fn transform_rotations_and_mirror_combinations() {
+        let (w, h) = (4u32, 2u32);
+        let mut src = vec![0u8; (w * h * 3 / 2) as usize];
+        // Distinct luma value at every coordinate: y*10 + x + 1
+        // Row 0: [1, 2, 3, 4], Row 1: [11, 12, 13, 14]
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                src[y * w as usize + x] = (y * 10 + x + 1) as u8;
+            }
+        }
+        // Distinct UV pairs at (0,0) -> (40, 200), (1,0) -> (60, 220)
+        src[8] = 40;
+        src[9] = 200;
+        src[10] = 60;
+        src[11] = 220;
+
+        let mut dst = vec![0u8; src.len()];
+
+        // 90° CW: 4x2 -> 2x4, rows: [11, 1], [12, 2], [13, 3], [14, 4]
+        assert_eq!(transform(&src, w, h, false, 90, &mut dst), (2, 4));
+        assert_eq!(&dst[..8], &[11, 1, 12, 2, 13, 3, 14, 4]);
+        assert_eq!(&dst[8..12], &[40, 200, 60, 220]);
+
+        // 90° CW + mirror: rows horizontally flipped -> [1, 11], [2, 12], [3, 13], [4, 14]
+        assert_eq!(transform(&src, w, h, true, 90, &mut dst), (2, 4));
+        assert_eq!(&dst[..8], &[1, 11, 2, 12, 3, 13, 4, 14]);
+        assert_eq!(&dst[8..12], &[40, 200, 60, 220]);
+
+        // 180°: 4x2 -> 4x2, rows: [14, 13, 12, 11], [4, 3, 2, 1]
+        assert_eq!(transform(&src, w, h, false, 180, &mut dst), (4, 2));
+        assert_eq!(&dst[..8], &[14, 13, 12, 11, 4, 3, 2, 1]);
+        assert_eq!(&dst[8..12], &[60, 220, 40, 200]);
+
+        // 270° CW (90° CCW): 4x2 -> 2x4, rows: [4, 14], [3, 13], [2, 12], [1, 11]
+        assert_eq!(transform(&src, w, h, false, 270, &mut dst), (2, 4));
+        assert_eq!(&dst[..8], &[4, 14, 3, 13, 2, 12, 1, 11]);
+        assert_eq!(&dst[8..12], &[60, 220, 40, 200]);
     }
 }

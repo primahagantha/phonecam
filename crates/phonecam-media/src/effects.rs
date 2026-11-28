@@ -1,11 +1,19 @@
-//! Video post-processing effects engine: Color LUT presets, Portrait Bokeh blur,
-//! and Auto-Framing digital pan/crop.
+//! Video post-processing effects engine: 3D Color LUT presets & `.cube` loader,
+//! 1/4-res Dual-Kawase Portrait Bokeh blur, One-Euro Auto-Framing digital pan/crop,
+//! and AVX2/SSE2 SIMD BGRA -> NV12 conversion.
+
+use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 /* ------------------------------------------------------------------ */
-/* Color LUT Presets (§Pro Controls)                                 */
+/* 3D Color LUT Engine & `.cube` Loader (§Pro Controls)               */
 /* ------------------------------------------------------------------ */
+
+/// Standard 3D LUT edge resolution (`17×17×17 = 4,913` RGB entries, ~59 KB in L2 cache).
+pub const LUT_3D_SIZE: usize = 17;
+const LUT_3D_ENTRIES: usize = LUT_3D_SIZE * LUT_3D_SIZE * LUT_3D_SIZE;
 
 /// Preset color grading filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -45,87 +53,638 @@ impl LutPreset {
     }
 }
 
-/// Applies a color grading filter preset in-place to a premultiplied BGRA pixel buffer.
-/// Channel order: [B, G, R, A]. Alpha channel is preserved.
-pub fn apply_lut(bgra: &mut [u8], preset: LutPreset) {
-    if preset == LutPreset::None || preset == LutPreset::Natural {
-        return;
+/// Pre-baked `17×17×17` RGB 3D Look-Up Table evaluated with tetrahedral interpolation
+/// and zero heap allocations on the 60 FPS hot path.
+///
+/// Entries follow the Adobe `.cube` memory order: R varies fastest, G middle, B slowest,
+/// stored in `[0.0, 255.0]` output units for branchless hot-path evaluation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lut3D {
+    title: Option<String>,
+    /// Length is always `LUT_3D_ENTRIES` (`17^3 = 4,913`), channels in `[0.0, 255.0]`.
+    table: Vec<[f32; 3]>,
+}
+
+/// Precomputed `(index0, frac)` lookup tables for mapping `0..=255` onto a `17`-point axis.
+struct LutAxisTables {
+    idx0: [u8; 256],
+    frac: [f32; 256],
+}
+
+fn axis_tables_17() -> &'static LutAxisTables {
+    static TABLES: OnceLock<LutAxisTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut idx0 = [0u8; 256];
+        let mut frac = [0.0f32; 256];
+        let scale = (LUT_3D_SIZE - 1) as f32 / 255.0;
+        for c in 0..256usize {
+            if c == 255 {
+                idx0[c] = (LUT_3D_SIZE - 2) as u8;
+                frac[c] = 1.0;
+            } else {
+                let pos = c as f32 * scale;
+                let i = (pos as usize).min(LUT_3D_SIZE - 2);
+                idx0[c] = i as u8;
+                frac[c] = pos - i as f32;
+            }
+        }
+        LutAxisTables { idx0, frac }
+    })
+}
+
+/// Evaluates an arbitrary `size^3` RGB LUT (channels in any linear scale) at normalized
+/// `(r, g, b)` coordinates in `[0.0, 1.0]` using exact tetrahedral interpolation.
+#[inline]
+fn tetrahedral_eval_generic(table: &[[f32; 3]], size: usize, r: f32, g: f32, b: f32) -> [f32; 3] {
+    let max_i = (size - 1) as f32;
+    let fr = r.clamp(0.0, 1.0) * max_i;
+    let fg = g.clamp(0.0, 1.0) * max_i;
+    let fb = b.clamp(0.0, 1.0) * max_i;
+
+    let r0 = (fr as usize).min(size - 2);
+    let g0 = (fg as usize).min(size - 2);
+    let b0 = (fb as usize).min(size - 2);
+
+    let dr = fr - r0 as f32;
+    let dg = fg - g0 as f32;
+    let db = fb - b0 as f32;
+
+    tetrahedral_eval_indexed(table, size, r0, g0, b0, dr, dg, db)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn tetrahedral_eval_indexed(
+    table: &[[f32; 3]],
+    size: usize,
+    r0: usize,
+    g0: usize,
+    b0: usize,
+    dr: f32,
+    dg: f32,
+    db: f32,
+) -> [f32; 3] {
+    let sg = size;
+    let sb = size * size;
+    let base = b0 * sb + g0 * sg + r0;
+
+    let c000 = table[base];
+    let c111 = table[base + sb + sg + 1];
+
+    let (w0, c1, w1, c2, w2, w3) = if dr >= dg {
+        if dg >= db {
+            // dr >= dg >= db
+            (
+                1.0 - dr,
+                table[base + 1],
+                dr - dg,
+                table[base + sg + 1],
+                dg - db,
+                db,
+            )
+        } else if dr >= db {
+            // dr >= db > dg
+            (
+                1.0 - dr,
+                table[base + 1],
+                dr - db,
+                table[base + sb + 1],
+                db - dg,
+                dg,
+            )
+        } else {
+            // db > dr >= dg
+            (
+                1.0 - db,
+                table[base + sb],
+                db - dr,
+                table[base + sb + 1],
+                dr - dg,
+                dg,
+            )
+        }
+    } else if db >= dg {
+        // db >= dg > dr
+        (
+            1.0 - db,
+            table[base + sb],
+            db - dg,
+            table[base + sb + sg],
+            dg - dr,
+            dr,
+        )
+    } else if db >= dr {
+        // dg > db >= dr
+        (
+            1.0 - dg,
+            table[base + sg],
+            dg - db,
+            table[base + sb + sg],
+            db - dr,
+            dr,
+        )
+    } else {
+        // dg > dr > db
+        (
+            1.0 - dg,
+            table[base + sg],
+            dg - dr,
+            table[base + sg + 1],
+            dr - db,
+            db,
+        )
+    };
+
+    [
+        c000[0] * w0 + c1[0] * w1 + c2[0] * w2 + c111[0] * w3,
+        c000[1] * w0 + c1[1] * w1 + c2[1] * w2 + c111[1] * w3,
+        c000[2] * w0 + c1[2] * w1 + c2[2] * w2 + c111[2] * w3,
+    ]
+}
+
+#[inline]
+fn bt709_luma(r: f32, g: f32, b: f32) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = max_c - min_c;
+    let s = if max_c > 1e-6 { delta / max_c } else { 0.0 };
+    let h = if delta <= 1e-6 {
+        0.0
+    } else if (max_c - r).abs() <= 1e-6 {
+        60.0 * (((g - b) / delta).rem_euclid(6.0))
+    } else if (max_c - g).abs() <= 1e-6 {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    (h, s, max_c)
+}
+
+/// Smooth protection weight in `[0.0, 1.0]` for human skin tones centered on the
+/// `15°..=45°` hue wedge (feathered smoothly across `5°..15°` and `45°..55°`).
+#[inline]
+fn skin_hue_protection(hue_deg: f32, saturation: f32) -> f32 {
+    let sat_gate = smoothstep(0.08, 0.20, saturation);
+    let low_edge = smoothstep(5.0, 15.0, hue_deg);
+    let high_edge = 1.0 - smoothstep(45.0, 55.0, hue_deg);
+    (low_edge * high_edge * sat_gate).clamp(0.0, 1.0)
+}
+
+/// Filmic S-curve with gentle highlight roll-off, preserving `0.0 -> 0.0` and `1.0 -> 1.0`.
+#[inline]
+fn filmic_tone_curve(x: f32, contrast_blend: f32, shoulder_strength: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    let s = x * x * (3.0 - 2.0 * x);
+    let curved = x * (1.0 - contrast_blend) + s * contrast_blend;
+    // Soft highlight shoulder above 0.72 that eases cleanly into 1.0 without clipping.
+    if shoulder_strength > 0.0 && curved > 0.72 {
+        let t = (curved - 0.72) / 0.28;
+        let rolled = 0.72 + 0.28 * (t - shoulder_strength * t * (1.0 - t));
+        rolled.clamp(0.0, 1.0)
+    } else {
+        curved.clamp(0.0, 1.0)
+    }
+}
+
+/// Applies a luminance tone curve while preserving RGB chromaticity ratios cleanly.
+#[inline]
+fn apply_luma_curve(r: f32, g: f32, b: f32, contrast_blend: f32, shoulder: f32) -> [f32; 3] {
+    let y = bt709_luma(r, g, b);
+    if y <= 1e-6 {
+        return [0.0, 0.0, 0.0];
+    }
+    let y_new = filmic_tone_curve(y, contrast_blend, shoulder);
+    let ratio = y_new / y;
+    // Blend between ratio-scaled chroma and additive luma shift near highlights to prevent channel clipping.
+    let hi_blend = smoothstep(0.75, 0.98, y);
+    let delta = y_new - y;
+    let r_out = (r * ratio) * (1.0 - hi_blend) + (r + delta) * hi_blend;
+    let g_out = (g * ratio) * (1.0 - hi_blend) + (g + delta) * hi_blend;
+    let b_out = (b * ratio) * (1.0 - hi_blend) + (b + delta) * hi_blend;
+    [
+        r_out.clamp(0.0, 1.0),
+        g_out.clamp(0.0, 1.0),
+        b_out.clamp(0.0, 1.0),
+    ]
+}
+
+impl Lut3D {
+    /// Builds an identity `17×17×17` 3D LUT.
+    pub fn identity() -> Self {
+        Self::bake(Some("Identity".to_string()), |r, g, b| [r, g, b])
     }
 
-    match preset {
-        LutPreset::None | LutPreset::Natural => {}
-        LutPreset::WarmStudio => {
-            // Warm studio: boost reds and warm tones, gently raise contrast
-            for chunk in bgra.chunks_exact_mut(4) {
-                let b = chunk[0] as f32;
-                let g = chunk[1] as f32;
-                let r = chunk[2] as f32;
+    /// Returns the edge size of this 3D LUT (`17`).
+    pub fn size(&self) -> usize {
+        LUT_3D_SIZE
+    }
 
-                // Contrast enhancement centered at 128
-                let r_c = (r - 128.0) * 1.10 + 128.0 + 10.0;
-                let g_c = (g - 128.0) * 1.05 + 128.0 + 3.0;
-                let b_c = (b - 128.0) * 1.02 + 128.0 - 6.0;
+    /// Optional title parsed from a `.cube` `TITLE` header or preset name.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
 
-                chunk[0] = b_c.clamp(0.0, 255.0) as u8;
-                chunk[1] = g_c.clamp(0.0, 255.0) as u8;
-                chunk[2] = r_c.clamp(0.0, 255.0) as u8;
+    /// Bakes a `17×17×17` 3D LUT from an analytical color transform `f(r, g, b) -> [r, g, b]`
+    /// operating in normalized `[0.0, 1.0]` RGB space.
+    fn bake(title: Option<String>, f: impl Fn(f32, f32, f32) -> [f32; 3]) -> Self {
+        let mut table = Vec::with_capacity(LUT_3D_ENTRIES);
+        let inv = 1.0 / (LUT_3D_SIZE - 1) as f32;
+        for bi in 0..LUT_3D_SIZE {
+            let b = bi as f32 * inv;
+            for gi in 0..LUT_3D_SIZE {
+                let g = gi as f32 * inv;
+                for ri in 0..LUT_3D_SIZE {
+                    let r = ri as f32 * inv;
+                    let [or, og, ob] = f(r, g, b);
+                    table.push([
+                        or.clamp(0.0, 1.0) * 255.0,
+                        og.clamp(0.0, 1.0) * 255.0,
+                        ob.clamp(0.0, 1.0) * 255.0,
+                    ]);
+                }
             }
         }
-        LutPreset::CoolCorporate => {
-            // Cool corporate: crisp blue tone, slight lift to shadows, clean whites
-            for chunk in bgra.chunks_exact_mut(4) {
-                let b = chunk[0] as f32;
-                let g = chunk[1] as f32;
-                let r = chunk[2] as f32;
+        Self { title, table }
+    }
 
-                let r_c = (r - 128.0) * 1.03 + 128.0 - 5.0;
-                let g_c = (g - 128.0) * 1.04 + 128.0 + 2.0;
-                let b_c = (b - 128.0) * 1.08 + 128.0 + 12.0;
+    /// Parses an Adobe / DaVinci Resolve / OBS `.cube` 3D LUT file from text.
+    ///
+    /// Supports arbitrary cube dimensions (`LUT_3D_SIZE 2..=65`, including standard
+    /// `17³` and `33³` cubes). Cubes with `size != 17` are cleanly resampled onto
+    /// `17×17×17` via tetrahedral interpolation so runtime application stays fast and
+    /// cache-resident.
+    pub fn from_cube_str(src: &str) -> Result<Self, String> {
+        let mut title: Option<String> = None;
+        let mut cube_size: Option<usize> = None;
+        let mut domain_min = [0.0f32; 3];
+        let mut domain_max = [1.0f32; 3];
+        let mut raw_entries: Vec<[f32; 3]> = Vec::new();
 
-                chunk[0] = b_c.clamp(0.0, 255.0) as u8;
-                chunk[1] = g_c.clamp(0.0, 255.0) as u8;
-                chunk[2] = r_c.clamp(0.0, 255.0) as u8;
+        for (line_idx, raw_line) in src.lines().enumerate() {
+            let line_no = line_idx + 1;
+            // Strip comments (taking care not to break quoted TITLE strings).
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+
+            let upper = trimmed.to_ascii_uppercase();
+            if upper.starts_with("TITLE") {
+                let rest = trimmed[5..].trim();
+                let unquoted = rest.trim_matches('"').trim();
+                if !unquoted.is_empty() {
+                    title = Some(unquoted.to_string());
+                }
+                continue;
+            }
+
+            let no_comment = trimmed.split('#').next().unwrap_or("").trim();
+            if no_comment.is_empty() {
+                continue;
+            }
+
+            let mut parts = no_comment.split_whitespace();
+            let Some(first) = parts.next() else {
+                continue;
+            };
+            let first_upper = first.to_ascii_uppercase();
+
+            match first_upper.as_str() {
+                "LUT_1D_SIZE" => {
+                    return Err(
+                        "1D .cube LUTs (LUT_1D_SIZE) are not supported; expected LUT_3D_SIZE"
+                            .to_string(),
+                    );
+                }
+                "LUT_3D_SIZE" => {
+                    let size_str = parts
+                        .next()
+                        .ok_or_else(|| format!("line {line_no}: missing LUT_3D_SIZE value"))?;
+                    let parsed: usize = size_str
+                        .parse()
+                        .map_err(|_| format!("line {line_no}: invalid LUT_3D_SIZE '{size_str}'"))?;
+                    if !(2..=65).contains(&parsed) {
+                        return Err(format!(
+                            "line {line_no}: LUT_3D_SIZE {parsed} out of supported range 2..=65"
+                        ));
+                    }
+                    cube_size = Some(parsed);
+                    raw_entries.reserve(parsed * parsed * parsed);
+                }
+                "DOMAIN_MIN" => {
+                    domain_min = parse_rgb_triple(parts, line_no, "DOMAIN_MIN")?;
+                }
+                "DOMAIN_MAX" => {
+                    domain_max = parse_rgb_triple(parts, line_no, "DOMAIN_MAX")?;
+                }
+                "LUT_3D_INPUT_RANGE" => {
+                    let lo: f32 = parts
+                        .next()
+                        .ok_or_else(|| format!("line {line_no}: missing LUT_3D_INPUT_RANGE min"))?
+                        .parse()
+                        .map_err(|_| format!("line {line_no}: invalid LUT_3D_INPUT_RANGE min"))?;
+                    let hi: f32 = parts
+                        .next()
+                        .ok_or_else(|| format!("line {line_no}: missing LUT_3D_INPUT_RANGE max"))?
+                        .parse()
+                        .map_err(|_| format!("line {line_no}: invalid LUT_3D_INPUT_RANGE max"))?;
+                    domain_min = [lo; 3];
+                    domain_max = [hi; 3];
+                }
+                _ => {
+                    // Numeric RGB triplet line: `r g b`
+                    let r: f32 = first
+                        .parse()
+                        .map_err(|_| format!("line {line_no}: unexpected token '{first}'"))?;
+                    let g: f32 = parts
+                        .next()
+                        .ok_or_else(|| format!("line {line_no}: expected 3 floats, found 1"))?
+                        .parse()
+                        .map_err(|_| format!("line {line_no}: invalid green value"))?;
+                    let b: f32 = parts
+                        .next()
+                        .ok_or_else(|| format!("line {line_no}: expected 3 floats, found 2"))?
+                        .parse()
+                        .map_err(|_| format!("line {line_no}: invalid blue value"))?;
+                    if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+                        return Err(format!("line {line_no}: non-finite LUT entry"));
+                    }
+                    raw_entries.push([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]);
+                }
             }
         }
-        LutPreset::VibrantStreamer => {
-            // Vibrant streamer: punchy colors with saturation boost
-            for chunk in bgra.chunks_exact_mut(4) {
-                let b = chunk[0] as f32;
-                let g = chunk[1] as f32;
-                let r = chunk[2] as f32;
 
-                // ITU-R BT.601 luma calculation
-                let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-                let sat = 1.35; // 35% saturation boost
+        let size =
+            cube_size.ok_or_else(|| "missing LUT_3D_SIZE header in .cube file".to_string())?;
+        let expected = size * size * size;
+        if raw_entries.len() != expected {
+            return Err(format!(
+                "expected {expected} RGB entries for LUT_3D_SIZE {size}, found {}",
+                raw_entries.len()
+            ));
+        }
 
-                let r_sat = luma + (r - luma) * sat;
-                let g_sat = luma + (g - luma) * sat;
-                let b_sat = luma + (b - luma) * sat;
+        let span = [
+            (domain_max[0] - domain_min[0]).max(1e-6),
+            (domain_max[1] - domain_min[1]).max(1e-6),
+            (domain_max[2] - domain_min[2]).max(1e-6),
+        ];
+        let identity_domain = domain_min == [0.0, 0.0, 0.0] && domain_max == [1.0, 1.0, 1.0];
 
-                chunk[0] = b_sat.clamp(0.0, 255.0) as u8;
-                chunk[1] = g_sat.clamp(0.0, 255.0) as u8;
-                chunk[2] = r_sat.clamp(0.0, 255.0) as u8;
+        if size == LUT_3D_SIZE && identity_domain {
+            let table = raw_entries
+                .into_iter()
+                .map(|[r, g, b]| [r * 255.0, g * 255.0, b * 255.0])
+                .collect();
+            return Ok(Self { title, table });
+        }
+
+        // Resample arbitrary cube size (e.g., 33³) and/or custom DOMAIN_MIN..DOMAIN_MAX onto 17³.
+        let mut table = Vec::with_capacity(LUT_3D_ENTRIES);
+        let inv = 1.0 / (LUT_3D_SIZE - 1) as f32;
+        for bi in 0..LUT_3D_SIZE {
+            let b_norm = ((bi as f32 * inv) - domain_min[2]) / span[2];
+            for gi in 0..LUT_3D_SIZE {
+                let g_norm = ((gi as f32 * inv) - domain_min[1]) / span[1];
+                for ri in 0..LUT_3D_SIZE {
+                    let r_norm = ((ri as f32 * inv) - domain_min[0]) / span[0];
+                    let [or, og, ob] =
+                        tetrahedral_eval_generic(&raw_entries, size, r_norm, g_norm, b_norm);
+                    table.push([
+                        or.clamp(0.0, 1.0) * 255.0,
+                        og.clamp(0.0, 1.0) * 255.0,
+                        ob.clamp(0.0, 1.0) * 255.0,
+                    ]);
+                }
             }
         }
-        LutPreset::Monochrome => {
-            // Pure black & white luminance
-            for chunk in bgra.chunks_exact_mut(4) {
-                let b = chunk[0] as u32;
-                let g = chunk[1] as u32;
-                let r = chunk[2] as u32;
+        Ok(Self { title, table })
+    }
 
-                // Fixed point ITU-R BT.601: (77*R + 150*G + 29*B) >> 8
-                let y = ((77 * r + 150 * g + 29 * b) >> 8).min(255) as u8;
-                chunk[0] = y;
-                chunk[1] = y;
-                chunk[2] = y;
+    /// Loads a `.cube` 3D LUT file from disk.
+    pub fn from_cube_file(path: &Path) -> Result<Self, String> {
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read .cube LUT '{}': {e}", path.display()))?;
+        Self::from_cube_str(&content)
+    }
+
+    /// Returns a cached `'static` reference to the crafted `17×17×17` 3D LUT for `preset`.
+    /// Zero allocations on all calls after first initialization.
+    pub fn from_preset(preset: LutPreset) -> &'static Self {
+        match preset {
+            LutPreset::None => {
+                static LUT: OnceLock<Lut3D> = OnceLock::new();
+                LUT.get_or_init(Self::identity)
             }
+            LutPreset::Natural => {
+                // Subtle filmic S-curve + soft highlight roll-off (NOT a no-op).
+                static LUT: OnceLock<Lut3D> = OnceLock::new();
+                LUT.get_or_init(|| {
+                    Self::bake(Some("Natural Filmic".to_string()), |r, g, b| {
+                        apply_luma_curve(r, g, b, 0.24, 0.22)
+                    })
+                })
+            }
+            LutPreset::WarmStudio => {
+                // Warm golden midtones with protected neutral whites and clean blacks.
+                static LUT: OnceLock<Lut3D> = OnceLock::new();
+                LUT.get_or_init(|| {
+                    Self::bake(Some("Warm Studio".to_string()), |r, g, b| {
+                        let [cr, cg, cb] = apply_luma_curve(r, g, b, 0.20, 0.18);
+                        let y = bt709_luma(cr, cg, cb);
+                        // Bell envelope peaks at mid-gray (0.5) and vanishes at pure black (0) & white (1).
+                        let w_mid = 4.0 * y * (1.0 - y);
+                        [
+                            (cr + 0.060 * w_mid).clamp(0.0, 1.0),
+                            (cg + 0.020 * w_mid).clamp(0.0, 1.0),
+                            (cb - 0.052 * w_mid).clamp(0.0, 1.0),
+                        ]
+                    })
+                })
+            }
+            LutPreset::CoolCorporate => {
+                // Clean cool shadows & lower midtones with skin-hue protection and neutral whites.
+                static LUT: OnceLock<Lut3D> = OnceLock::new();
+                LUT.get_or_init(|| {
+                    Self::bake(Some("Cool Corporate".to_string()), |r, g, b| {
+                        let [cr, cg, cb] = apply_luma_curve(r, g, b, 0.16, 0.14);
+                        let y = bt709_luma(cr, cg, cb);
+                        let (hue, sat, _) = rgb_to_hsv(cr, cg, cb);
+                        let skin_protect = skin_hue_protection(hue, sat);
+                        // Concentrated in shadows & midtones, vanishing cleanly at pure black and white.
+                        let env = smoothstep(0.0, 0.12, y) * (1.0 - y).powf(1.15);
+                        let cool_w = env * (1.0 - 0.80 * skin_protect);
+                        [
+                            (cr - 0.042 * cool_w).clamp(0.0, 1.0),
+                            (cg + 0.008 * cool_w).clamp(0.0, 1.0),
+                            (cb + 0.072 * cool_w).clamp(0.0, 1.0),
+                        ]
+                    })
+                })
+            }
+            LutPreset::VibrantStreamer => {
+                // Perceptual vibrance: boosts low/mid-sat hues while protecting skin hue wedge 15°..45°.
+                static LUT: OnceLock<Lut3D> = OnceLock::new();
+                LUT.get_or_init(|| {
+                    Self::bake(Some("Vibrant Streamer".to_string()), |r, g, b| {
+                        let [cr, cg, cb] = apply_luma_curve(r, g, b, 0.22, 0.15);
+                        let y = bt709_luma(cr, cg, cb);
+                        let (hue, sat, _) = rgb_to_hsv(cr, cg, cb);
+                        let skin_protect = skin_hue_protection(hue, sat);
+                        // Boost less-saturated colors more than already-saturated colors; shield skin tones.
+                        let boost = 0.55 * (1.0 - 0.65 * sat) * (1.0 - 0.85 * skin_protect);
+                        let gain = 1.0 + boost;
+                        [
+                            (y + (cr - y) * gain).clamp(0.0, 1.0),
+                            (y + (cg - y) * gain).clamp(0.0, 1.0),
+                            (y + (cb - y) * gain).clamp(0.0, 1.0),
+                        ]
+                    })
+                })
+            }
+            LutPreset::Monochrome => {
+                // BT.709 primaries + filmic contrast S-curve.
+                static LUT: OnceLock<Lut3D> = OnceLock::new();
+                LUT.get_or_init(|| {
+                    Self::bake(Some("Monochrome".to_string()), |r, g, b| {
+                        let y = bt709_luma(r, g, b);
+                        let curved = filmic_tone_curve(y, 0.32, 0.16);
+                        [curved, curved, curved]
+                    })
+                })
+            }
+        }
+    }
+
+    /// Evaluates the 3D LUT on a single `(r, g, b)` pixel using tetrahedral interpolation.
+    #[inline(always)]
+    pub fn sample_rgb(&self, r: u8, g: u8, b: u8) -> [u8; 3] {
+        let tables = axis_tables_17();
+        let [or, og, ob] = tetrahedral_eval_indexed(
+            &self.table,
+            LUT_3D_SIZE,
+            tables.idx0[r as usize] as usize,
+            tables.idx0[g as usize] as usize,
+            tables.idx0[b as usize] as usize,
+            tables.frac[r as usize],
+            tables.frac[g as usize],
+            tables.frac[b as usize],
+        );
+        [
+            (or + 0.5).clamp(0.0, 255.0) as u8,
+            (og + 0.5).clamp(0.0, 255.0) as u8,
+            (ob + 0.5).clamp(0.0, 255.0) as u8,
+        ]
+    }
+}
+
+fn parse_rgb_triple<'a>(
+    mut parts: impl Iterator<Item = &'a str>,
+    line_no: usize,
+    keyword: &str,
+) -> Result<[f32; 3], String> {
+    let mut out = [0.0f32; 3];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let tok = parts.next().ok_or_else(|| {
+            format!("line {line_no}: {keyword} requires 3 floats (missing #{idx})")
+        })?;
+        let val: f32 = tok
+            .parse()
+            .map_err(|_| format!("line {line_no}: invalid float '{tok}' in {keyword}"))?;
+        if !val.is_finite() {
+            return Err(format!("line {line_no}: non-finite value in {keyword}"));
+        }
+        *slot = val;
+    }
+    Ok(out)
+}
+
+/// Applies a [`Lut3D`] in-place to a premultiplied BGRA buffer with continuous `strength`
+/// in `0.0..=1.0` and zero heap allocations on the hot path.
+///
+/// Channel order: `[B, G, R, A]`. Alpha is preserved untouched.
+pub fn apply_lut_with_strength(bgra: &mut [u8], lut: &Lut3D, strength: f32) {
+    let s = strength.clamp(0.0, 1.0);
+    if s <= 0.001 || lut.table.len() != LUT_3D_ENTRIES {
+        return;
+    }
+    let tables = axis_tables_17();
+    let idx0 = &tables.idx0;
+    let frac = &tables.frac;
+    let table = &lut.table;
+
+    if s >= 0.999 {
+        for chunk in bgra.chunks_exact_mut(4) {
+            let b = chunk[0] as usize;
+            let g = chunk[1] as usize;
+            let r = chunk[2] as usize;
+            let [or, og, ob] = tetrahedral_eval_indexed(
+                table,
+                LUT_3D_SIZE,
+                idx0[r] as usize,
+                idx0[g] as usize,
+                idx0[b] as usize,
+                frac[r],
+                frac[g],
+                frac[b],
+            );
+            chunk[0] = (ob + 0.5).clamp(0.0, 255.0) as u8;
+            chunk[1] = (og + 0.5).clamp(0.0, 255.0) as u8;
+            chunk[2] = (or + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    } else {
+        for chunk in bgra.chunks_exact_mut(4) {
+            let b = chunk[0] as usize;
+            let g = chunk[1] as usize;
+            let r = chunk[2] as usize;
+            let [or, og, ob] = tetrahedral_eval_indexed(
+                table,
+                LUT_3D_SIZE,
+                idx0[r] as usize,
+                idx0[g] as usize,
+                idx0[b] as usize,
+                frac[r],
+                frac[g],
+                frac[b],
+            );
+            let bf = b as f32;
+            let gf = g as f32;
+            let rf = r as f32;
+            chunk[0] = (bf + (ob - bf) * s + 0.5).clamp(0.0, 255.0) as u8;
+            chunk[1] = (gf + (og - gf) * s + 0.5).clamp(0.0, 255.0) as u8;
+            chunk[2] = (rf + (or - rf) * s + 0.5).clamp(0.0, 255.0) as u8;
         }
     }
 }
 
+/// Applies a built-in [`LutPreset`] in-place to a BGRA buffer with continuous `strength`
+/// in `0.0..=1.0` and zero heap allocations on the hot path.
+pub fn apply_lut_preset_with_strength(bgra: &mut [u8], preset: LutPreset, strength: f32) {
+    if preset == LutPreset::None || strength <= 0.001 {
+        return;
+    }
+    apply_lut_with_strength(bgra, Lut3D::from_preset(preset), strength);
+}
+
+/// Applies a color grading filter preset at full strength (`1.0`) in-place to a premultiplied
+/// BGRA pixel buffer. Channel order: `[B, G, R, A]`. Alpha channel is preserved.
+pub fn apply_lut(bgra: &mut [u8], preset: LutPreset) {
+    apply_lut_preset_with_strength(bgra, preset, 1.0);
+}
+
 /* ------------------------------------------------------------------ */
-/* Portrait Bokeh / Background Blur Filter                            */
+/* Portrait Bokeh / 1/4-Res Dual-Kawase Background Blur               */
 /* ------------------------------------------------------------------ */
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -148,8 +707,8 @@ impl BlurIntensity {
 
     pub fn default_amount(&self) -> f32 {
         match self {
-            Self::Soft => 0.65,
-            Self::Studio => 0.85,
+            Self::Soft => 0.40,
+            Self::Studio => 0.70,
             Self::Dreamy => 1.0,
         }
     }
@@ -166,9 +725,19 @@ impl BlurIntensity {
 /// Reusable scratch buffers for zero-allocation post-processing effects on the 60 FPS hot path.
 #[derive(Debug, Clone, Default)]
 pub struct EffectsScratch {
-    blur_src: Vec<u8>,
-    blur_tmp: Vec<u8>,
-    col_sums: Vec<u32>,
+    /// 1/4-resolution RGB ping-pong buffer A (`ds4_w * ds4_h * 3`).
+    blur_ds4_a: Vec<u8>,
+    /// 1/4-resolution RGB ping-pong buffer B (`ds4_w * ds4_h * 3`).
+    blur_ds4_b: Vec<u8>,
+    /// 1/8-resolution RGB ping-pong buffer A (`ds8_w * ds8_h * 3`).
+    blur_ds8_a: Vec<u8>,
+    /// 1/8-resolution RGB ping-pong buffer B (`ds8_w * ds8_h * 3`).
+    blur_ds8_b: Vec<u8>,
+    /// Precomputed horizontal bilinear gather indices for 1/4-res -> full-res blend.
+    blur_x0: Vec<usize>,
+    blur_x1: Vec<usize>,
+    blur_wx: Vec<u16>,
+    /// Precomputed horizontal bilinear gather indices for sub-pixel crop/rescale.
     scale_x0: Vec<usize>,
     scale_x1: Vec<usize>,
     scale_wx: Vec<u16>,
@@ -181,14 +750,52 @@ impl EffectsScratch {
     }
 }
 
-/// Applies a portrait bokeh effect to a BGRA buffer with zero per-frame allocations once
-/// `scratch` is warmed up. Uses a separable O(W*H) sliding-window box blur and centers the
-/// sharp foreground region around `face` when provided (falling back to `(0.50, 0.45)` when `None`).
+/// Applies a 5-tap Kawase blur pass (`(4*center + TL + TR + BL + BR + 4) >> 3`) on a packed
+/// RGB buffer of size `w * h * 3` with zero divisions and zero heap allocations.
+fn kawase_pass_rgb(src: &[u8], dst: &mut [u8], w: usize, h: usize, offset: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let row_bytes = w * 3;
+    let last_x = w - 1;
+    let last_y = h - 1;
+
+    for y in 0..h {
+        let ym = y.saturating_sub(offset);
+        let yp = (y + offset).min(last_y);
+        let row_c = &src[y * row_bytes..(y + 1) * row_bytes];
+        let row_m = &src[ym * row_bytes..(ym + 1) * row_bytes];
+        let row_p = &src[yp * row_bytes..(yp + 1) * row_bytes];
+        let out_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+
+        for x in 0..w {
+            let xm = x.saturating_sub(offset) * 3;
+            let xp = (x + offset).min(last_x) * 3;
+            let xc = x * 3;
+
+            for c in 0..3 {
+                let sum = (row_c[xc + c] as u32) * 4
+                    + row_m[xm + c] as u32
+                    + row_m[xp + c] as u32
+                    + row_p[xm + c] as u32
+                    + row_p[xp + c] as u32;
+                out_row[xc + c] = ((sum + 4) >> 3) as u8;
+            }
+        }
+    }
+}
+
+/// Applies a continuous portrait bokeh effect to a BGRA buffer with zero per-frame allocations
+/// once `scratch` is warmed up.
+///
+/// Uses a `1/4×` + `1/8×` Dual-Kawase pyramid that honors continuous `blur_amount` (`0.0..=1.0`)
+/// without 3-bucket quantization, completing 1080p frames in `< 1.5 ms` while keeping the sharp
+/// foreground region centered around `face` (falling back to `(0.50, 0.45)` when `None`).
 pub fn apply_portrait_blur_with_scratch(
     bgra: &mut [u8],
     width: u32,
     height: u32,
-    intensity: BlurIntensity,
+    blur_amount: f32,
     face: Option<crate::face_detect::FaceRect>,
     scratch: &mut EffectsScratch,
 ) {
@@ -196,15 +803,13 @@ pub fn apply_portrait_blur_with_scratch(
         bgra,
         width as usize,
         height as usize,
-        intensity,
-        intensity.default_amount(),
+        blur_amount,
         face,
         scratch,
     );
 }
 
-/// Applies a portrait bokeh effect to a BGRA buffer. Keeps an elliptical central region
-/// (person subject) in sharp focus and smoothly blurs the background.
+/// Applies a portrait bokeh effect to a BGRA buffer using `BlurIntensity` scaled by `amount`.
 pub fn apply_portrait_blur(
     bgra: &mut [u8],
     width: usize,
@@ -212,13 +817,14 @@ pub fn apply_portrait_blur(
     intensity: BlurIntensity,
     amount: f32,
 ) {
+    let eff = (amount.clamp(0.0, 1.0) * intensity.default_amount()).clamp(0.0, 1.0);
     thread_local! {
         static LEGACY_SCRATCH: std::cell::RefCell<EffectsScratch> =
             std::cell::RefCell::new(EffectsScratch::new());
     }
     let handled = LEGACY_SCRATCH.with(|cell| {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
-            apply_portrait_blur_impl(bgra, width, height, intensity, amount, None, &mut scratch);
+            apply_portrait_blur_impl(bgra, width, height, eff, None, &mut scratch);
             true
         } else {
             false
@@ -226,7 +832,7 @@ pub fn apply_portrait_blur(
     });
     if !handled {
         let mut fallback = EffectsScratch::new();
-        apply_portrait_blur_impl(bgra, width, height, intensity, amount, None, &mut fallback);
+        apply_portrait_blur_impl(bgra, width, height, eff, None, &mut fallback);
     }
 }
 
@@ -234,16 +840,12 @@ fn apply_portrait_blur_impl(
     bgra: &mut [u8],
     width: usize,
     height: usize,
-    intensity: BlurIntensity,
-    amount: f32,
+    blur_amount: f32,
     face: Option<crate::face_detect::FaceRect>,
     scratch: &mut EffectsScratch,
 ) {
-    if amount <= 0.001 || width == 0 || height == 0 {
-        return;
-    }
-    let radius = intensity.radius();
-    if radius == 0 {
+    let eff_amount = blur_amount.clamp(0.0, 1.0);
+    if eff_amount <= 0.001 || width < 2 || height < 2 {
         return;
     }
 
@@ -257,128 +859,166 @@ fn apply_portrait_blur_impl(
         return;
     }
 
-    // Reuse scratch buffers without reallocating on steady-state frames.
-    scratch.blur_src.resize(byte_len, 0);
-    scratch.blur_src.copy_from_slice(&bgra[..byte_len]);
-    scratch.blur_tmp.resize(byte_len, 0);
-    scratch.col_sums.resize(width * 3, 0);
+    // 1. 1/4-res downsample (BGRA -> packed BGR RGB buffer, 16x fewer pixels).
+    let ds4_w = (width / 4).max(1);
+    let ds4_h = (height / 4).max(1);
+    let ds4_bytes = ds4_w * ds4_h * 3;
+    scratch.blur_ds4_a.resize(ds4_bytes, 0);
+    scratch.blur_ds4_b.resize(ds4_bytes, 0);
 
     let row_bytes = width * 4;
-    let r = radius.min(width.max(height));
+    let ds4_row_bytes = ds4_w * 3;
 
-    // 1. Horizontal O(W*H) sliding-window box blur: blur_src -> blur_tmp
-    for y in 0..height {
-        let row_off = y * row_bytes;
-        let src_row = &scratch.blur_src[row_off..row_off + row_bytes];
-        let dst_row = &mut scratch.blur_tmp[row_off..row_off + row_bytes];
+    // Anti-aliased 4-tap staggered downsample across each 4x4 tile (handles even 1px checkerboards
+    // without aliasing while touching only 25% of source pixels for sub-millisecond 1080p speed).
+    for dy in 0..ds4_h {
+        let sy0 = (dy * 4).min(height - 1);
+        let sy1 = (dy * 4 + 3).min(height - 1);
+        let r0 = &bgra[sy0 * row_bytes..(sy0 + 1) * row_bytes];
+        let r1 = &bgra[sy1 * row_bytes..(sy1 + 1) * row_bytes];
+        let dst_row = &mut scratch.blur_ds4_a[dy * ds4_row_bytes..(dy + 1) * ds4_row_bytes];
 
-        let init_end = r.min(width - 1);
-        let mut sum_b = 0u32;
-        let mut sum_g = 0u32;
-        let mut sum_r = 0u32;
-        let mut count = (init_end + 1) as u32;
+        for dx in 0..ds4_w {
+            let sx0 = (dx * 4).min(width - 1) * 4;
+            let sx1 = (dx * 4 + 3).min(width - 1) * 4;
+            let di = dx * 3;
 
-        for ix in 0..=init_end {
-            let i = ix * 4;
-            sum_b += src_row[i] as u32;
-            sum_g += src_row[i + 1] as u32;
-            sum_r += src_row[i + 2] as u32;
-        }
+            let b = r0[sx0] as u32 + r0[sx1] as u32 + r1[sx0] as u32 + r1[sx1] as u32;
+            let g =
+                r0[sx0 + 1] as u32 + r0[sx1 + 1] as u32 + r1[sx0 + 1] as u32 + r1[sx1 + 1] as u32;
+            let r =
+                r0[sx0 + 2] as u32 + r0[sx1 + 2] as u32 + r1[sx0 + 2] as u32 + r1[sx1 + 2] as u32;
 
-        dst_row[0] = (sum_b / count) as u8;
-        dst_row[1] = (sum_g / count) as u8;
-        dst_row[2] = (sum_r / count) as u8;
-        dst_row[3] = src_row[3];
-
-        for x in 1..width {
-            if let Some(x_add) = x.checked_add(r).filter(|&v| v < width) {
-                let i = x_add * 4;
-                sum_b += src_row[i] as u32;
-                sum_g += src_row[i + 1] as u32;
-                sum_r += src_row[i + 2] as u32;
-                count += 1;
-            }
-            if x > r {
-                let x_rem = x - r - 1;
-                let i = x_rem * 4;
-                sum_b -= src_row[i] as u32;
-                sum_g -= src_row[i + 1] as u32;
-                sum_r -= src_row[i + 2] as u32;
-                count -= 1;
-            }
-
-            let out = x * 4;
-            dst_row[out] = (sum_b / count) as u8;
-            dst_row[out + 1] = (sum_g / count) as u8;
-            dst_row[out + 2] = (sum_r / count) as u8;
-            dst_row[out + 3] = src_row[out + 3];
+            dst_row[di] = ((b + 2) >> 2) as u8;
+            dst_row[di + 1] = ((g + 2) >> 2) as u8;
+            dst_row[di + 2] = ((r + 2) >> 2) as u8;
         }
     }
 
-    // 2. Vertical O(W*H) sliding-window box blur (row-major for L1 cache locality): blur_tmp -> blur_src
-    let col_sums = &mut scratch.col_sums[..width * 3];
-    col_sums.fill(0);
-    let init_y_end = r.min(height - 1);
-    let mut v_count = (init_y_end + 1) as u32;
+    // 2. Dual-Kawase pyramid:
+    //    - Level 1 (1/4-res): 2 Kawase passes -> clean soft bokeh in `blur_ds4_a`
+    //    - Level 2 (1/8-res): downsample + 2 Kawase passes -> creamy deep bokeh blended
+    //      continuously into `blur_ds4_a` proportional to `eff_amount`.
+    kawase_pass_rgb(
+        &scratch.blur_ds4_a,
+        &mut scratch.blur_ds4_b,
+        ds4_w,
+        ds4_h,
+        1,
+    );
+    kawase_pass_rgb(
+        &scratch.blur_ds4_b,
+        &mut scratch.blur_ds4_a,
+        ds4_w,
+        ds4_h,
+        2,
+    );
 
-    for iy in 0..=init_y_end {
-        let src_row = &scratch.blur_tmp[iy * row_bytes..(iy + 1) * row_bytes];
-        for x in 0..width {
-            let si = x * 4;
-            let ci = x * 3;
-            col_sums[ci] += src_row[si] as u32;
-            col_sums[ci + 1] += src_row[si + 1] as u32;
-            col_sums[ci + 2] += src_row[si + 2] as u32;
-        }
-    }
+    if ds4_w >= 2 && ds4_h >= 2 && eff_amount > 0.25 {
+        let ds8_w = (ds4_w / 2).max(1);
+        let ds8_h = (ds4_h / 2).max(1);
+        let ds8_bytes = ds8_w * ds8_h * 3;
+        scratch.blur_ds8_a.resize(ds8_bytes, 0);
+        scratch.blur_ds8_b.resize(ds8_bytes, 0);
 
-    {
-        let out_row = &mut scratch.blur_src[..row_bytes];
-        for x in 0..width {
-            let ci = x * 3;
-            let oi = x * 4;
-            out_row[oi] = (col_sums[ci] / v_count) as u8;
-            out_row[oi + 1] = (col_sums[ci + 1] / v_count) as u8;
-            out_row[oi + 2] = (col_sums[ci + 2] / v_count) as u8;
-        }
-    }
-
-    for y in 1..height {
-        if let Some(y_add) = y.checked_add(r).filter(|&v| v < height) {
-            let add_row = &scratch.blur_tmp[y_add * row_bytes..(y_add + 1) * row_bytes];
-            for x in 0..width {
-                let si = x * 4;
-                let ci = x * 3;
-                col_sums[ci] += add_row[si] as u32;
-                col_sums[ci + 1] += add_row[si + 1] as u32;
-                col_sums[ci + 2] += add_row[si + 2] as u32;
+        let ds8_row_bytes = ds8_w * 3;
+        for dy in 0..ds8_h {
+            let sy0 = (dy * 2).min(ds4_h - 1);
+            let sy1 = (dy * 2 + 1).min(ds4_h - 1);
+            let r0 = &scratch.blur_ds4_a[sy0 * ds4_row_bytes..(sy0 + 1) * ds4_row_bytes];
+            let r1 = &scratch.blur_ds4_a[sy1 * ds4_row_bytes..(sy1 + 1) * ds4_row_bytes];
+            let out_row = &mut scratch.blur_ds8_a[dy * ds8_row_bytes..(dy + 1) * ds8_row_bytes];
+            for dx in 0..ds8_w {
+                let sx0 = (dx * 2).min(ds4_w - 1) * 3;
+                let sx1 = (dx * 2 + 1).min(ds4_w - 1) * 3;
+                let di = dx * 3;
+                for c in 0..3 {
+                    let s = r0[sx0 + c] as u32
+                        + r0[sx1 + c] as u32
+                        + r1[sx0 + c] as u32
+                        + r1[sx1 + c] as u32;
+                    out_row[di + c] = ((s + 2) >> 2) as u8;
+                }
             }
-            v_count += 1;
-        }
-        if y > r {
-            let y_rem = y - r - 1;
-            let rem_row = &scratch.blur_tmp[y_rem * row_bytes..(y_rem + 1) * row_bytes];
-            for x in 0..width {
-                let si = x * 4;
-                let ci = x * 3;
-                col_sums[ci] -= rem_row[si] as u32;
-                col_sums[ci + 1] -= rem_row[si + 1] as u32;
-                col_sums[ci + 2] -= rem_row[si + 2] as u32;
-            }
-            v_count -= 1;
         }
 
-        let out_row = &mut scratch.blur_src[y * row_bytes..(y + 1) * row_bytes];
-        for x in 0..width {
-            let ci = x * 3;
-            let oi = x * 4;
-            out_row[oi] = (col_sums[ci] / v_count) as u8;
-            out_row[oi + 1] = (col_sums[ci + 1] / v_count) as u8;
-            out_row[oi + 2] = (col_sums[ci + 2] / v_count) as u8;
+        kawase_pass_rgb(
+            &scratch.blur_ds8_a,
+            &mut scratch.blur_ds8_b,
+            ds8_w,
+            ds8_h,
+            1,
+        );
+        kawase_pass_rgb(
+            &scratch.blur_ds8_b,
+            &mut scratch.blur_ds8_a,
+            ds8_w,
+            ds8_h,
+            2,
+        );
+
+        // Continuous pyramid blend weight: ramps smoothly from 0 at amount=0.25 to 1.0 at amount=1.0.
+        let deep_w = (((eff_amount - 0.25) / 0.75).clamp(0.0, 1.0) * 256.0).round() as u32;
+        let inv_deep_w = 256 - deep_w;
+
+        for dy in 0..ds4_h {
+            let fy = (((2 * dy as i64 + 1) * (ds8_h as i64) * 256) / (2 * ds4_h as i64) - 128)
+                .clamp(0, ((ds8_h - 1) as i64) * 256);
+            let y0 = (fy >> 8) as usize;
+            let wy = (fy & 0xFF) as u32;
+            let inv_wy = 256 - wy;
+            let y1 = (y0 + 1).min(ds8_h - 1);
+
+            let r0 = &scratch.blur_ds8_a[y0 * ds8_row_bytes..(y0 + 1) * ds8_row_bytes];
+            let r1 = &scratch.blur_ds8_a[y1 * ds8_row_bytes..(y1 + 1) * ds8_row_bytes];
+            let dst_row = &mut scratch.blur_ds4_a[dy * ds4_row_bytes..(dy + 1) * ds4_row_bytes];
+
+            for dx in 0..ds4_w {
+                let fx = (((2 * dx as i64 + 1) * (ds8_w as i64) * 256) / (2 * ds4_w as i64) - 128)
+                    .clamp(0, ((ds8_w - 1) as i64) * 256);
+                let x0 = ((fx >> 8) as usize) * 3;
+                let wx = (fx & 0xFF) as u32;
+                let inv_wx = 256 - wx;
+                let x1 = (((fx >> 8) as usize) + 1).min(ds8_w - 1) * 3;
+
+                let w00 = inv_wx * inv_wy;
+                let w10 = wx * inv_wy;
+                let w01 = inv_wx * wy;
+                let w11 = wx * wy;
+                let di = dx * 3;
+
+                for c in 0..3 {
+                    let up = (r0[x0 + c] as u32 * w00
+                        + r0[x1 + c] as u32 * w10
+                        + r1[x0 + c] as u32 * w01
+                        + r1[x1 + c] as u32 * w11
+                        + 32_768)
+                        >> 16;
+                    dst_row[di + c] =
+                        ((dst_row[di + c] as u32 * inv_deep_w + up * deep_w + 128) >> 8) as u8;
+                }
+            }
         }
     }
 
-    // 3. Blend: Protected sharp region centered & scaled around `face` (fallback to (0.50, 0.45))
+    // 3. Precompute horizontal bilinear upsample coordinates for full-res -> 1/4-res blend.
+    scratch.blur_x0.resize(width, 0);
+    scratch.blur_x1.resize(width, 0);
+    scratch.blur_wx.resize(width, 0);
+
+    let max_ds_x_fp = ((ds4_w - 1) as i64) * 256;
+    let max_ds_y_fp = ((ds4_h - 1) as i64) * 256;
+    for x in 0..width {
+        let fx = (((2 * x as i64 + 1) * (ds4_w as i64) * 256) / (2 * width as i64) - 128)
+            .clamp(0, max_ds_x_fp);
+        let x0 = (fx >> 8) as usize;
+        let x1 = (x0 + 1).min(ds4_w - 1);
+        scratch.blur_x0[x] = x0 * 3;
+        scratch.blur_x1[x] = x1 * 3;
+        scratch.blur_wx[x] = (fx & 0xFF) as u16;
+    }
+
+    // 4. Composite full-res BGRA with bilinearly-upsampled bokeh using smooth elliptical mask.
     let (center_x, center_y, semi_x, semi_y) = if let Some(f) = face {
         let cx = f.center_x.clamp(0.05, 0.95) * width as f32;
         let cy = (f.center_y + f.height * 0.20).clamp(0.05, 0.95) * height as f32;
@@ -396,53 +1036,177 @@ fn apply_portrait_blur_impl(
 
     let inv_semi_x = 1.0 / semi_x.max(1.0);
     let inv_semi_y = 1.0 / semi_y.max(1.0);
-    let eff_amount = amount.clamp(0.0, 1.0);
-    let blurred = &scratch.blur_src[..byte_len];
+    let eff_u32 = (eff_amount * 256.0).round() as u32;
+    let blurred = &scratch.blur_ds4_a;
+    let blur_x0 = &scratch.blur_x0;
+    let blur_x1 = &scratch.blur_x1;
+    let blur_wx = &scratch.blur_wx;
 
-    const INNER_D: f32 = 0.85;
-    const OUTER_D: f32 = 1.40;
-    const INNER_D2: f32 = INNER_D * INNER_D;
-    const OUTER_D2: f32 = OUTER_D * OUTER_D;
-    const INV_SPAN: f32 = 1.0 / (OUTER_D - INNER_D);
+    const INNER_D2: f32 = 0.85 * 0.85;
+    const OUTER_D2: f32 = 1.40 * 1.40;
+    const INV_SPAN_D2: f32 = 1.0 / (OUTER_D2 - INNER_D2);
 
     for y in 0..height {
         let dy = (y as f32 - center_y) * inv_semi_y;
         let dy2 = dy * dy;
         let row_offset = y * row_bytes;
 
+        let fy = (((2 * y as i64 + 1) * (ds4_h as i64) * 256) / (2 * height as i64) - 128)
+            .clamp(0, max_ds_y_fp);
+        let y0 = (fy >> 8) as usize;
+        let wy = (fy & 0xFF) as u32;
+        let inv_wy = 256 - wy;
+        let y1 = (y0 + 1).min(ds4_h - 1);
+
+        let b_row0 = &blurred[y0 * ds4_row_bytes..(y0 + 1) * ds4_row_bytes];
+        let b_row1 = &blurred[y1 * ds4_row_bytes..(y1 + 1) * ds4_row_bytes];
+
         for x in 0..width {
             let dx = (x as f32 - center_x) * inv_semi_x;
             let d2 = dx * dx + dy2;
-
             if d2 <= INNER_D2 {
                 continue;
             }
 
-            let blend = if d2 >= OUTER_D2 {
-                eff_amount
+            let blend_u32 = if d2 >= OUTER_D2 {
+                eff_u32
             } else {
-                let d = d2.sqrt();
-                let t = (d - INNER_D) * INV_SPAN;
-                // Hermite smoothstep: 3*t^2 - 2*t^3
-                (t * t * (3.0 - 2.0 * t)) * eff_amount
+                // Smoothstep directly on d2: eliminates per-pixel sqrt() on the hot path.
+                let t = (d2 - INNER_D2) * INV_SPAN_D2;
+                let s = t * t * (3.0 - 2.0 * t);
+                (s * eff_amount * 256.0) as u32
             };
 
-            if blend > 0.005 {
-                let idx = row_offset + x * 4;
-                let inv = 1.0 - blend;
-                bgra[idx] = (bgra[idx] as f32 * inv + blurred[idx] as f32 * blend) as u8;
-                bgra[idx + 1] =
-                    (bgra[idx + 1] as f32 * inv + blurred[idx + 1] as f32 * blend) as u8;
-                bgra[idx + 2] =
-                    (bgra[idx + 2] as f32 * inv + blurred[idx + 2] as f32 * blend) as u8;
+            if blend_u32 == 0 {
+                continue;
             }
+
+            let x0 = blur_x0[x];
+            let x1 = blur_x1[x];
+            let wx = blur_wx[x] as u32;
+            let inv_wx = 256 - wx;
+
+            let w00 = inv_wx * inv_wy;
+            let w10 = wx * inv_wy;
+            let w01 = inv_wx * wy;
+            let w11 = wx * wy;
+
+            let bb = (b_row0[x0] as u32 * w00
+                + b_row0[x1] as u32 * w10
+                + b_row1[x0] as u32 * w01
+                + b_row1[x1] as u32 * w11
+                + 32_768)
+                >> 16;
+            let bg = (b_row0[x0 + 1] as u32 * w00
+                + b_row0[x1 + 1] as u32 * w10
+                + b_row1[x0 + 1] as u32 * w01
+                + b_row1[x1 + 1] as u32 * w11
+                + 32_768)
+                >> 16;
+            let br = (b_row0[x0 + 2] as u32 * w00
+                + b_row0[x1 + 2] as u32 * w10
+                + b_row1[x0 + 2] as u32 * w01
+                + b_row1[x1 + 2] as u32 * w11
+                + 32_768)
+                >> 16;
+
+            let idx = row_offset + x * 4;
+            let inv = 256 - blend_u32;
+            bgra[idx] = ((bgra[idx] as u32 * inv + bb * blend_u32 + 128) >> 8) as u8;
+            bgra[idx + 1] = ((bgra[idx + 1] as u32 * inv + bg * blend_u32 + 128) >> 8) as u8;
+            bgra[idx + 2] = ((bgra[idx + 2] as u32 * inv + br * blend_u32 + 128) >> 8) as u8;
         }
     }
 }
 
 /* ------------------------------------------------------------------ */
-/* Auto-Framing Digital Pan/Crop Math                                 */
+/* One-Euro Filter & Auto-Framing Digital Pan/Crop                    */
 /* ------------------------------------------------------------------ */
+
+/// Adaptive low-pass filter (Casiez et al., CHI 2012) that stays rock-steady when
+/// stationary (`min_cutoff`) and responds quickly without lag during rapid motion (`beta`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OneEuroFilter {
+    pub min_cutoff: f32,
+    pub beta: f32,
+    pub d_cutoff: f32,
+    prev_x: Option<f32>,
+    #[serde(default)]
+    prev_raw_x: Option<f32>,
+    prev_dx: f32,
+}
+
+impl Default for OneEuroFilter {
+    fn default() -> Self {
+        Self::new(0.6, 0.04, 1.0)
+    }
+}
+
+impl OneEuroFilter {
+    pub fn new(min_cutoff: f32, beta: f32, d_cutoff: f32) -> Self {
+        Self {
+            min_cutoff: min_cutoff.max(1e-3),
+            beta: beta.max(0.0),
+            d_cutoff: d_cutoff.max(1e-3),
+            prev_x: None,
+            prev_raw_x: None,
+            prev_dx: 0.0,
+        }
+    }
+
+    pub fn with_initial(min_cutoff: f32, beta: f32, d_cutoff: f32, initial: f32) -> Self {
+        let mut f = Self::new(min_cutoff, beta, d_cutoff);
+        f.prev_x = Some(initial);
+        f.prev_raw_x = Some(initial);
+        f
+    }
+
+    /// Resets the internal filter state completely (next `filter()` seeds directly).
+    pub fn reset(&mut self) {
+        self.prev_x = None;
+        self.prev_raw_x = None;
+        self.prev_dx = 0.0;
+    }
+
+    /// Resets the filter to a known resting position with zero velocity.
+    pub fn reset_to(&mut self, value: f32) {
+        self.prev_x = Some(value);
+        self.prev_raw_x = Some(value);
+        self.prev_dx = 0.0;
+    }
+
+    #[inline]
+    fn smoothing_alpha(cutoff_hz: f32, dt_secs: f32) -> f32 {
+        // Exact continuous-time 1-pole exponential low-pass alpha for frame-rate invariance.
+        let exponent = -2.0 * std::f32::consts::PI * cutoff_hz.max(1e-4) * dt_secs.max(1e-4);
+        (1.0 - exponent.exp()).clamp(0.0, 1.0)
+    }
+
+    /// Filters a new raw sample `x` over elapsed interval `dt_secs`.
+    pub fn filter(&mut self, x: f32, dt_secs: f32) -> f32 {
+        let dt = dt_secs.clamp(1e-4, 1.0);
+        let Some(prev) = self.prev_x else {
+            self.prev_x = Some(x);
+            self.prev_raw_x = Some(x);
+            self.prev_dx = 0.0;
+            return x;
+        };
+
+        let prev_raw = self.prev_raw_x.unwrap_or(prev);
+        let dx = (x - prev_raw) / dt;
+        let a_d = Self::smoothing_alpha(self.d_cutoff, dt);
+        let dx_hat = a_d * dx + (1.0 - a_d) * self.prev_dx;
+
+        let cutoff = self.min_cutoff + self.beta * dx_hat.abs();
+        let a = Self::smoothing_alpha(cutoff, dt);
+        let x_hat = a * x + (1.0 - a) * prev;
+
+        self.prev_x = Some(x_hat);
+        self.prev_raw_x = Some(x);
+        self.prev_dx = dx_hat;
+        x_hat
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CropRect {
@@ -450,6 +1214,38 @@ pub struct CropRect {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+}
+
+/// Sub-pixel floating-point crop window for jitter-free BGRA digital pan/zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CropRectF {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl From<CropRect> for CropRectF {
+    fn from(r: CropRect) -> Self {
+        Self {
+            x: r.x as f32,
+            y: r.y as f32,
+            width: r.width as f32,
+            height: r.height as f32,
+        }
+    }
+}
+
+impl From<&CropRect> for CropRectF {
+    fn from(r: &CropRect) -> Self {
+        (*r).into()
+    }
+}
+
+impl From<&CropRectF> for CropRectF {
+    fn from(r: &CropRectF) -> Self {
+        *r
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -468,6 +1264,12 @@ pub struct AutoFramingTracker {
     pub face_detected: bool,
     #[serde(default)]
     pub last_face: Option<crate::face_detect::FaceRect>,
+    #[serde(default)]
+    filter_x: OneEuroFilter,
+    #[serde(default)]
+    filter_y: OneEuroFilter,
+    #[serde(default)]
+    filter_zoom: OneEuroFilter,
 }
 
 impl Default for AutoFramingTracker {
@@ -490,7 +1292,26 @@ impl AutoFramingTracker {
             tracking_locked: false,
             face_detected: false,
             last_face: None,
+            filter_x: OneEuroFilter::with_initial(0.6, 0.04, 1.0, 0.50),
+            filter_y: OneEuroFilter::with_initial(0.6, 0.04, 1.0, 0.50),
+            filter_zoom: OneEuroFilter::with_initial(0.6, 0.04, 1.0, z),
         }
+    }
+
+    /// Completely resets tracker position, zoom, lock state, One-Euro filters, and cached face.
+    pub fn reset(&mut self) {
+        self.target_center_x = 0.50;
+        self.target_center_y = 0.50;
+        self.current_center_x = 0.50;
+        self.current_center_y = 0.50;
+        self.zoom = 1.0;
+        self.target_zoom = 1.0;
+        self.tracking_locked = false;
+        self.face_detected = false;
+        self.last_face = None;
+        self.filter_x.reset_to(0.50);
+        self.filter_y.reset_to(0.50);
+        self.filter_zoom.reset_to(1.0);
     }
 
     /// Sets the target center normalized coordinates (0.0 to 1.0).
@@ -505,8 +1326,8 @@ impl AutoFramingTracker {
     /// Connects a detected face to the auto-framing target.
     ///
     /// When tracking is unlocked and a face is detected, updates `target_center_x`
-    /// and `target_center_y` with deadband hysteresis to provide smooth, professional
-    /// PTZ tracking without jitter.
+    /// and `target_center_y` with deadband hysteresis. When `face` is `None`, clears
+    /// stale `last_face` so downstream effects do not freeze on outdated coordinates.
     pub fn update_face(&mut self, face: Option<crate::face_detect::FaceRect>) {
         if let Some(f) = face {
             self.face_detected = true;
@@ -521,6 +1342,7 @@ impl AutoFramingTracker {
             }
         } else {
             self.face_detected = false;
+            self.last_face = None;
         }
     }
 
@@ -566,15 +1388,7 @@ impl AutoFramingTracker {
         self.tracking_locked = false;
     }
 
-    /// Handles a detected hand gesture event:
-    /// - OpenPalm: toggles tracking lock/pause.
-    /// - PeaceV: toggles zoom level between 1.0x and 2.0x.
-    /// - IndexPoint: sets zoom to 1.5x medium zoom.
-    /// - ShakaCall: resets framing and zoom to 1.0x uncropped center.
-    /// - PinchOk: sets zoom to 2.2x macro close-up.
-    /// - ThumbsUp: confirms or toggles zoom between 1.0x and 2.0x.
-    ///
-    /// Returns an optional action description string for UI feedback.
+    /// Handles a detected hand gesture event.
     pub fn handle_gesture(&mut self, event: &crate::gesture::GestureEvent) -> Option<&'static str> {
         if !event.triggered {
             return None;
@@ -625,15 +1439,14 @@ impl AutoFramingTracker {
         face
     }
 
-    /// Advances the smoothing interpolation toward the target center and target zoom
+    /// Advances the One-Euro filter toward the target center and target zoom
     /// assuming a nominal 30 FPS step (`dt_secs = 1.0 / 30.0`).
     pub fn step(&mut self) {
         self.step_with_dt(None, 1.0 / 30.0);
     }
 
-    /// Frame-rate independent smoothing step with optional fresh face target and delta time in seconds.
-    ///
-    /// Normalizes `self.smoothing` (tuned at 30 FPS) via `alpha = 1 - (1 - s)^(dt * 30)`.
+    /// Frame-rate independent One-Euro filter step with optional fresh face target
+    /// and elapsed delta time in seconds.
     pub fn step_with_dt(&mut self, face: Option<crate::face_detect::FaceRect>, dt_secs: f32) {
         if let Some(f) = face {
             self.update_face(Some(f));
@@ -643,20 +1456,54 @@ impl AutoFramingTracker {
         if dt <= 0.0 {
             return;
         }
-        let alpha = if self.smoothing >= 1.0 {
-            1.0
-        } else {
-            1.0 - (1.0 - self.smoothing).powf(dt * 30.0)
-        };
 
         if !self.tracking_locked {
-            self.current_center_x += (self.target_center_x - self.current_center_x) * alpha;
-            self.current_center_y += (self.target_center_y - self.current_center_y) * alpha;
+            self.current_center_x = self
+                .filter_x
+                .filter(self.target_center_x, dt)
+                .clamp(0.0, 1.0);
+            self.current_center_y = self
+                .filter_y
+                .filter(self.target_center_y, dt)
+                .clamp(0.0, 1.0);
         }
-        self.zoom += (self.target_zoom - self.zoom) * alpha;
+        self.zoom = self
+            .filter_zoom
+            .filter(self.target_zoom, dt)
+            .clamp(1.0, 2.5);
     }
 
-    /// Computes the cropped sub-rectangle matching the original aspect ratio.
+    /// Computes the sub-pixel floating-point crop rectangle matching the original aspect ratio
+    /// without `& !1` integer micro-judder.
+    pub fn compute_crop_f32(&self, src_width: u32, src_height: u32) -> CropRectF {
+        if self.zoom <= 1.001 || src_width == 0 || src_height == 0 {
+            return CropRectF {
+                x: 0.0,
+                y: 0.0,
+                width: src_width as f32,
+                height: src_height as f32,
+            };
+        }
+
+        let sw = src_width as f32;
+        let sh = src_height as f32;
+        let crop_w = (sw / self.zoom).clamp(16.0_f32.min(sw), sw);
+        let crop_h = (sh / self.zoom).clamp(16.0_f32.min(sh), sh);
+
+        let max_x = (sw - crop_w).max(0.0);
+        let max_y = (sh - crop_h).max(0.0);
+        let x = (self.current_center_x * sw - crop_w * 0.5).clamp(0.0, max_x);
+        let y = (self.current_center_y * sh - crop_h * 0.5).clamp(0.0, max_y);
+
+        CropRectF {
+            x,
+            y,
+            width: crop_w,
+            height: crop_h,
+        }
+    }
+
+    /// Computes the even-pixel-aligned integer cropped sub-rectangle matching the original aspect ratio.
     pub fn compute_crop(&self, src_width: u32, src_height: u32) -> CropRect {
         if self.zoom <= 1.001 || src_width == 0 || src_height == 0 {
             return CropRect {
@@ -676,7 +1523,6 @@ impl AutoFramingTracker {
         let mut x = center_px_x - (crop_w as i32 / 2);
         let mut y = center_px_y - (crop_h as i32 / 2);
 
-        // Clamp crop rectangle within image boundaries
         if x < 0 {
             x = 0;
         } else if x + crop_w as i32 > src_width as i32 {
@@ -697,25 +1543,27 @@ impl AutoFramingTracker {
         }
     }
 
-    /// Crops and bilinear-rescales a BGRA source image into a destination buffer with zero
-    /// per-frame allocations once `scratch` is warmed up.
+    /// Crops and bilinear-rescales a BGRA source image into a destination buffer with sub-pixel
+    /// floating-point crop origin (`CropRectF` or `CropRect`), constant opaque alpha `0xFF`, and
+    /// zero per-frame allocations once `scratch` is warmed up.
     #[allow(clippy::too_many_arguments)]
     pub fn crop_bgra_with_scratch(
         src: &[u8],
         src_w: usize,
         src_h: usize,
-        crop: &CropRect,
+        crop: impl Into<CropRectF>,
         dst: &mut [u8],
         dst_w: usize,
         dst_h: usize,
         scratch: &mut EffectsScratch,
     ) {
+        let crop = crop.into();
         if src_w == 0
             || src_h == 0
             || dst_w == 0
             || dst_h == 0
-            || crop.width == 0
-            || crop.height == 0
+            || crop.width <= 0.0
+            || crop.height <= 0.0
         {
             return;
         }
@@ -729,44 +1577,51 @@ impl AutoFramingTracker {
             return;
         }
 
-        let crop_x = (crop.x as usize).min(src_w - 1);
-        let crop_y = (crop.y as usize).min(src_h - 1);
-        let crop_w = (crop.width as usize).min(src_w - crop_x);
-        let crop_h = (crop.height as usize).min(src_h - crop_y);
-        if crop_w == 0 || crop_h == 0 {
+        let max_src_x = (src_w - 1) as f32;
+        let max_src_y = (src_h - 1) as f32;
+        let crop_x = crop.x.clamp(0.0, max_src_x);
+        let crop_y = crop.y.clamp(0.0, max_src_y);
+        let crop_w = crop.width.min(src_w as f32 - crop_x);
+        let crop_h = crop.height.min(src_h as f32 - crop_y);
+        if crop_w <= 0.0 || crop_h <= 0.0 {
             return;
         }
 
-        // Fast 1:1 crop copy when crop matches destination dimensions
-        if crop_w == dst_w && crop_h == dst_h {
-            let row_bytes = dst_w * 4;
-            for dy in 0..dst_h {
-                let s_off = ((crop_y + dy) * src_w + crop_x) * 4;
-                let d_off = dy * row_bytes;
-                dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+        // Fast 1:1 copy only when origin is integer-aligned and dimensions match exactly.
+        let int_aligned =
+            (crop_x - crop_x.round()).abs() < 1e-4 && (crop_y - crop_y.round()).abs() < 1e-4;
+        if int_aligned
+            && (crop_w - dst_w as f32).abs() < 1e-4
+            && (crop_h - dst_h as f32).abs() < 1e-4
+        {
+            let ix = crop_x.round() as usize;
+            let iy = crop_y.round() as usize;
+            if ix + dst_w <= src_w && iy + dst_h <= src_h {
+                let row_bytes = dst_w * 4;
+                for dy in 0..dst_h {
+                    let s_off = ((iy + dy) * src_w + ix) * 4;
+                    let d_off = dy * row_bytes;
+                    dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+                }
+                return;
             }
-            return;
         }
 
         scratch.scale_x0.resize(dst_w, 0);
         scratch.scale_x1.resize(dst_w, 0);
         scratch.scale_wx.resize(dst_w, 0);
 
-        let max_x = crop_x + crop_w - 1;
-        let max_y = crop_y + crop_h - 1;
-        let min_x_fp = (crop_x as i64) * 256;
-        let max_x_fp = (max_x as i64) * 256;
-        let min_y_fp = (crop_y as i64) * 256;
-        let max_y_fp = (max_y as i64) * 256;
+        let inv_dst_w = crop_w / dst_w as f32;
+        let inv_dst_h = crop_h / dst_h as f32;
+        let max_x_fp = ((src_w - 1) as i64) * 256;
+        let max_y_fp = ((src_h - 1) as i64) * 256;
 
         for dx in 0..dst_w {
-            let fx = (crop_x as i64) * 256
-                + (((2 * dx as i64 + 1) * (crop_w as i64) * 256) / (2 * dst_w as i64))
-                - 128;
-            let clamped = fx.clamp(min_x_fp, max_x_fp);
-            let x0 = (clamped >> 8) as usize;
-            let wx = (clamped & 0xFF) as u16;
-            let x1 = (x0 + 1).min(max_x);
+            let fx = crop_x + (dx as f32 + 0.5) * inv_dst_w - 0.5;
+            let fx_fp = ((fx * 256.0).round() as i64).clamp(0, max_x_fp);
+            let x0 = (fx_fp >> 8) as usize;
+            let wx = (fx_fp & 0xFF) as u16;
+            let x1 = (x0 + 1).min(src_w - 1);
             scratch.scale_x0[dx] = x0 * 4;
             scratch.scale_x1[dx] = x1 * 4;
             scratch.scale_wx[dx] = wx;
@@ -776,14 +1631,12 @@ impl AutoFramingTracker {
         let dst_row_bytes = dst_w * 4;
 
         for dy in 0..dst_h {
-            let fy = (crop_y as i64) * 256
-                + (((2 * dy as i64 + 1) * (crop_h as i64) * 256) / (2 * dst_h as i64))
-                - 128;
-            let clamped_y = fy.clamp(min_y_fp, max_y_fp);
-            let y0 = (clamped_y >> 8) as usize;
-            let wy = (clamped_y & 0xFF) as u32;
+            let fy = crop_y + (dy as f32 + 0.5) * inv_dst_h - 0.5;
+            let fy_fp = ((fy * 256.0).round() as i64).clamp(0, max_y_fp);
+            let y0 = (fy_fp >> 8) as usize;
+            let wy = (fy_fp & 0xFF) as u32;
             let inv_wy = 256 - wy;
-            let y1 = (y0 + 1).min(max_y);
+            let y1 = (y0 + 1).min(src_h - 1);
 
             let row0 = &src[y0 * src_row_bytes..(y0 + 1) * src_row_bytes];
             let row1 = &src[y1 * src_row_bytes..(y1 + 1) * src_row_bytes];
@@ -801,13 +1654,15 @@ impl AutoFramingTracker {
                 let w11 = wx * wy;
 
                 let d_off = dx * 4;
-                for c in 0..4 {
+                // Interpolate B, G, R and write constant opaque alpha 0xFF cleanly.
+                for c in 0..3 {
                     let v = row0[x0_off + c] as u32 * w00
                         + row0[x1_off + c] as u32 * w10
                         + row1[x0_off + c] as u32 * w01
                         + row1[x1_off + c] as u32 * w11;
                     dst_row[d_off + c] = ((v + 32_768) >> 16) as u8;
                 }
+                dst_row[d_off + 3] = 0xFF;
             }
         }
     }
@@ -817,11 +1672,12 @@ impl AutoFramingTracker {
         src: &[u8],
         src_w: usize,
         src_h: usize,
-        crop: &CropRect,
+        crop: impl Into<CropRectF>,
         dst: &mut [u8],
         dst_w: usize,
         dst_h: usize,
     ) {
+        let crop_f = crop.into();
         thread_local! {
             static CROP_SCRATCH: std::cell::RefCell<EffectsScratch> =
                 std::cell::RefCell::new(EffectsScratch::new());
@@ -832,7 +1688,7 @@ impl AutoFramingTracker {
                     src,
                     src_w,
                     src_h,
-                    crop,
+                    crop_f,
                     dst,
                     dst_w,
                     dst_h,
@@ -845,20 +1701,409 @@ impl AutoFramingTracker {
         });
         if !handled {
             let mut fallback = EffectsScratch::new();
-            Self::crop_bgra_with_scratch(src, src_w, src_h, crop, dst, dst_w, dst_h, &mut fallback);
+            Self::crop_bgra_with_scratch(
+                src,
+                src_w,
+                src_h,
+                crop_f,
+                dst,
+                dst_w,
+                dst_h,
+                &mut fallback,
+            );
         }
     }
 }
 
 /* ------------------------------------------------------------------ */
-/* BGRA -> NV12 Color Conversion (Virtual Camera Parity)              */
+/* AVX2 / SSE2 SIMD BGRA -> NV12 Color Conversion (VCam Parity)       */
 /* ------------------------------------------------------------------ */
+
+#[derive(Debug, Clone, Copy)]
+struct RgbToYuvCoeffs {
+    yr: i16,
+    yg: i16,
+    yb: i16,
+    ur: i16,
+    ug: i16,
+    ub: i16,
+    vr: i16,
+    vg: i16,
+    vb: i16,
+}
+
+const BT709_TO_YUV: RgbToYuvCoeffs = RgbToYuvCoeffs {
+    yr: 187,
+    yg: 629,
+    yb: 63,
+    ur: -103,
+    ug: -347,
+    ub: 450,
+    vr: 450,
+    vg: -409,
+    vb: -41,
+};
+
+const BT601_TO_YUV: RgbToYuvCoeffs = RgbToYuvCoeffs {
+    yr: 263,
+    yg: 516,
+    yb: 100,
+    ur: -152,
+    ug: -298,
+    ub: 450,
+    vr: 450,
+    vg: -377,
+    vb: -73,
+};
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn bgra_to_nv12_pair_scalar(
+    row0: &[u8],
+    row1: &[u8],
+    y0_row: &mut [u8],
+    y1_row: &mut [u8],
+    uv_row: &mut [u8],
+    start_col: usize,
+    width: usize,
+    c: RgbToYuvCoeffs,
+) {
+    let yr = c.yr as i32;
+    let yg = c.yg as i32;
+    let yb = c.yb as i32;
+    let ur = c.ur as i32;
+    let ug = c.ug as i32;
+    let ub = c.ub as i32;
+    let vr = c.vr as i32;
+    let vg = c.vg as i32;
+    let vb = c.vb as i32;
+
+    let mut px = start_col;
+    while px + 1 < width {
+        let i0 = px * 4;
+        let i1 = i0 + 4;
+
+        let b00 = row0[i0] as i32;
+        let g00 = row0[i0 + 1] as i32;
+        let r00 = row0[i0 + 2] as i32;
+        let b01 = row0[i1] as i32;
+        let g01 = row0[i1 + 1] as i32;
+        let r01 = row0[i1 + 2] as i32;
+
+        let b10 = row1[i0] as i32;
+        let g10 = row1[i0 + 1] as i32;
+        let r10 = row1[i0 + 2] as i32;
+        let b11 = row1[i1] as i32;
+        let g11 = row1[i1 + 1] as i32;
+        let r11 = row1[i1 + 2] as i32;
+
+        y0_row[px] = (((yr * r00 + yg * g00 + yb * b00 + 512) >> 10) + 16).clamp(16, 235) as u8;
+        y0_row[px + 1] = (((yr * r01 + yg * g01 + yb * b01 + 512) >> 10) + 16).clamp(16, 235) as u8;
+        y1_row[px] = (((yr * r10 + yg * g10 + yb * b10 + 512) >> 10) + 16).clamp(16, 235) as u8;
+        y1_row[px + 1] = (((yr * r11 + yg * g11 + yb * b11 + 512) >> 10) + 16).clamp(16, 235) as u8;
+
+        let b = (b00 + b01 + b10 + b11 + 2) >> 2;
+        let g = (g00 + g01 + g10 + g11 + 2) >> 2;
+        let r = (r00 + r01 + r10 + r11 + 2) >> 2;
+
+        let u = ((ur * r + ug * g + ub * b + 512) >> 10) + 128;
+        let v = ((vr * r + vg * g + vb * b + 512) >> 10) + 128;
+
+        uv_row[px] = u.clamp(16, 240) as u8;
+        uv_row[px + 1] = v.clamp(16, 240) as u8;
+
+        px += 2;
+    }
+}
+
+/// Fused 2-row scalar BGRA -> NV12 conversion.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+fn bgra_to_nv12_scalar(bgra: &[u8], w: usize, h: usize, out_nv12: &mut [u8], c: RgbToYuvCoeffs) {
+    let luma_len = w * h;
+    let nv12_len = luma_len + luma_len / 2;
+    let (y_plane, uv_plane) = out_nv12[..nv12_len].split_at_mut(luma_len);
+    let row_bgra = w * 4;
+
+    for cy in 0..(h / 2) {
+        let r0 = cy * 2;
+        let row0 = &bgra[r0 * row_bgra..(r0 + 1) * row_bgra];
+        let row1 = &bgra[(r0 + 1) * row_bgra..(r0 + 2) * row_bgra];
+        let (y0_row, y1_rest) = y_plane[r0 * w..(r0 + 2) * w].split_at_mut(w);
+        let uv_row = &mut uv_plane[cy * w..(cy + 1) * w];
+        bgra_to_nv12_pair_scalar(row0, row1, y0_row, y1_rest, uv_row, 0, w, c);
+    }
+}
+
+/// Fused 2-row AVX2 BGRA -> NV12 conversion processing 8 columns (16 pixels, 4 UV pairs) per
+/// iteration with bit-exact parity to [`bgra_to_nv12_scalar`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bgra_to_nv12_avx2(
+    bgra: &[u8],
+    w: usize,
+    h: usize,
+    out_nv12: &mut [u8],
+    c: RgbToYuvCoeffs,
+) {
+    use std::arch::x86_64::*;
+
+    let luma_len = w * h;
+    let nv12_len = luma_len + luma_len / 2;
+    let (y_plane, uv_plane) = out_nv12[..nv12_len].split_at_mut(luma_len);
+    let row_bgra = w * 4;
+
+    let coeff_y = _mm256_setr_epi16(
+        c.yb, c.yg, c.yr, 0, c.yb, c.yg, c.yr, 0, c.yb, c.yg, c.yr, 0, c.yb, c.yg, c.yr, 0,
+    );
+    let coeff_u = _mm256_setr_epi16(
+        c.ub, c.ug, c.ur, 0, c.ub, c.ug, c.ur, 0, c.ub, c.ug, c.ur, 0, c.ub, c.ug, c.ur, 0,
+    );
+    let coeff_v = _mm256_setr_epi16(
+        c.vb, c.vg, c.vr, 0, c.vb, c.vg, c.vr, 0, c.vb, c.vg, c.vr, 0, c.vb, c.vg, c.vr, 0,
+    );
+
+    let v_512 = _mm256_set1_epi32(512);
+    let v_16 = _mm256_set1_epi32(16);
+    let v_128 = _mm256_set1_epi32(128);
+    let v_235 = _mm256_set1_epi32(235);
+    let v_240 = _mm256_set1_epi32(240);
+    let v_2_i16 = _mm256_set1_epi16(2);
+    let perm_y = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
+    let perm_uv = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+
+    let simd_w = w & !7usize;
+
+    for cy in 0..(h / 2) {
+        let r0 = cy * 2;
+        let row0 = &bgra[r0 * row_bgra..(r0 + 1) * row_bgra];
+        let row1 = &bgra[(r0 + 1) * row_bgra..(r0 + 2) * row_bgra];
+        let (y0_row, y1_row) = y_plane[r0 * w..(r0 + 2) * w].split_at_mut(w);
+        let uv_row = &mut uv_plane[cy * w..(cy + 1) * w];
+
+        let r0_ptr = row0.as_ptr();
+        let r1_ptr = row1.as_ptr();
+        let y0_ptr = y0_row.as_mut_ptr();
+        let y1_ptr = y1_row.as_mut_ptr();
+        let uv_ptr = uv_row.as_mut_ptr();
+
+        let mut px = 0usize;
+        while px < simd_w {
+            let off = px * 4;
+            // Load 8 BGRA pixels from row 0 and 8 BGRA pixels from row 1 as i16.
+            let v0a = _mm256_cvtepu8_epi16(_mm_loadu_si128(r0_ptr.add(off) as *const __m128i));
+            let v0b = _mm256_cvtepu8_epi16(_mm_loadu_si128(r0_ptr.add(off + 16) as *const __m128i));
+            let v1a = _mm256_cvtepu8_epi16(_mm_loadu_si128(r1_ptr.add(off) as *const __m128i));
+            let v1b = _mm256_cvtepu8_epi16(_mm_loadu_si128(r1_ptr.add(off + 16) as *const __m128i));
+
+            // Row 0 luma: 8 pixels -> 8 bytes.
+            let y0a = _mm256_madd_epi16(v0a, coeff_y);
+            let y0b = _mm256_madd_epi16(v0b, coeff_y);
+            let y0_ord = _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(y0a, y0b), perm_y);
+            let y0_val = _mm256_min_epi32(
+                v_235,
+                _mm256_max_epi32(
+                    v_16,
+                    _mm256_add_epi32(
+                        _mm256_srai_epi32::<10>(_mm256_add_epi32(y0_ord, v_512)),
+                        v_16,
+                    ),
+                ),
+            );
+            let y0_p16 = _mm_packs_epi32(
+                _mm256_castsi256_si128(y0_val),
+                _mm256_extracti128_si256::<1>(y0_val),
+            );
+            let y0_p8 = _mm_packus_epi16(y0_p16, y0_p16);
+            _mm_storel_epi64(y0_ptr.add(px) as *mut __m128i, y0_p8);
+
+            // Row 1 luma: 8 pixels -> 8 bytes.
+            let y1a = _mm256_madd_epi16(v1a, coeff_y);
+            let y1b = _mm256_madd_epi16(v1b, coeff_y);
+            let y1_ord = _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(y1a, y1b), perm_y);
+            let y1_val = _mm256_min_epi32(
+                v_235,
+                _mm256_max_epi32(
+                    v_16,
+                    _mm256_add_epi32(
+                        _mm256_srai_epi32::<10>(_mm256_add_epi32(y1_ord, v_512)),
+                        v_16,
+                    ),
+                ),
+            );
+            let y1_p16 = _mm_packs_epi32(
+                _mm256_castsi256_si128(y1_val),
+                _mm256_extracti128_si256::<1>(y1_val),
+            );
+            let y1_p8 = _mm_packus_epi16(y1_p16, y1_p16);
+            _mm_storel_epi64(y1_ptr.add(px) as *mut __m128i, y1_p8);
+
+            // Fused 2x2 chroma average on the same loaded registers (zero second memory pass).
+            let sum_a = _mm256_add_epi16(v0a, v1a);
+            let sum_b = _mm256_add_epi16(v0b, v1b);
+            let quad_a = _mm256_add_epi16(sum_a, _mm256_srli_si256::<8>(sum_a));
+            let quad_b = _mm256_add_epi16(sum_b, _mm256_srli_si256::<8>(sum_b));
+            let quads = _mm256_unpacklo_epi64(quad_a, quad_b);
+            let avg = _mm256_srli_epi16::<2>(_mm256_add_epi16(quads, v_2_i16));
+
+            let u_pairs = _mm256_madd_epi16(avg, coeff_u);
+            let v_pairs = _mm256_madd_epi16(avg, coeff_v);
+            let uv_ord = _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(u_pairs, v_pairs), perm_uv);
+            let uv_val = _mm256_min_epi32(
+                v_240,
+                _mm256_max_epi32(
+                    v_16,
+                    _mm256_add_epi32(
+                        _mm256_srai_epi32::<10>(_mm256_add_epi32(uv_ord, v_512)),
+                        v_128,
+                    ),
+                ),
+            );
+            let uv_p16 = _mm_packs_epi32(
+                _mm256_castsi256_si128(uv_val),
+                _mm256_extracti128_si256::<1>(uv_val),
+            );
+            let uv_p8 = _mm_packus_epi16(uv_p16, uv_p16);
+            _mm_storel_epi64(uv_ptr.add(px) as *mut __m128i, uv_p8);
+
+            px += 8;
+        }
+
+        if px < w {
+            bgra_to_nv12_pair_scalar(row0, row1, y0_row, y1_row, uv_row, px, w, c);
+        }
+    }
+}
+
+/// Fused 2-row SSE2 BGRA -> NV12 conversion processing 4 columns (8 pixels, 2 UV pairs) per
+/// iteration for x86_64 CPUs without AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn bgra_to_nv12_sse2(
+    bgra: &[u8],
+    w: usize,
+    h: usize,
+    out_nv12: &mut [u8],
+    c: RgbToYuvCoeffs,
+) {
+    use std::arch::x86_64::*;
+
+    let luma_len = w * h;
+    let nv12_len = luma_len + luma_len / 2;
+    let (y_plane, uv_plane) = out_nv12[..nv12_len].split_at_mut(luma_len);
+    let row_bgra = w * 4;
+
+    let zero = _mm_setzero_si128();
+    let coeff_y = _mm_setr_epi16(c.yb, c.yg, c.yr, 0, c.yb, c.yg, c.yr, 0);
+    let coeff_u = _mm_setr_epi16(c.ub, c.ug, c.ur, 0, c.ub, c.ug, c.ur, 0);
+    let coeff_v = _mm_setr_epi16(c.vb, c.vg, c.vr, 0, c.vb, c.vg, c.vr, 0);
+    let v_512 = _mm_set1_epi32(512);
+    let v_16 = _mm_set1_epi32(16);
+    let v_128 = _mm_set1_epi32(128);
+    let v_2_i16 = _mm_set1_epi16(2);
+    let v_16_i16 = _mm_set1_epi16(16);
+    let v_235_i16 = _mm_set1_epi16(235);
+    let v_240_i16 = _mm_set1_epi16(240);
+
+    let simd_w = w & !3usize;
+
+    #[inline(always)]
+    unsafe fn hadd_pairs_sse2(a: __m128i, b: __m128i) -> __m128i {
+        // a = [BG0, R0, BG1, R1], b = [BG2, R2, BG3, R3]
+        // evens = [BG0, BG1, BG2, BG3], odds = [R0, R1, R2, R3]
+        let evens = _mm_castps_si128(_mm_shuffle_ps::<0x88>(
+            _mm_castsi128_ps(a),
+            _mm_castsi128_ps(b),
+        ));
+        let odds = _mm_castps_si128(_mm_shuffle_ps::<0xDD>(
+            _mm_castsi128_ps(a),
+            _mm_castsi128_ps(b),
+        ));
+        _mm_add_epi32(evens, odds)
+    }
+
+    for cy in 0..(h / 2) {
+        let r0 = cy * 2;
+        let row0 = &bgra[r0 * row_bgra..(r0 + 1) * row_bgra];
+        let row1 = &bgra[(r0 + 1) * row_bgra..(r0 + 2) * row_bgra];
+        let (y0_row, y1_row) = y_plane[r0 * w..(r0 + 2) * w].split_at_mut(w);
+        let uv_row = &mut uv_plane[cy * w..(cy + 1) * w];
+
+        let r0_ptr = row0.as_ptr();
+        let r1_ptr = row1.as_ptr();
+        let y0_ptr = y0_row.as_mut_ptr();
+        let y1_ptr = y1_row.as_mut_ptr();
+        let uv_ptr = uv_row.as_mut_ptr();
+
+        let mut px = 0usize;
+        while px < simd_w {
+            let off = px * 4;
+            let raw0 = _mm_loadu_si128(r0_ptr.add(off) as *const __m128i);
+            let raw1 = _mm_loadu_si128(r1_ptr.add(off) as *const __m128i);
+            let v0a = _mm_unpacklo_epi8(raw0, zero);
+            let v0b = _mm_unpackhi_epi8(raw0, zero);
+            let v1a = _mm_unpacklo_epi8(raw1, zero);
+            let v1b = _mm_unpackhi_epi8(raw1, zero);
+
+            // Row 0 luma: 4 pixels -> 4 bytes.
+            let y0_sum =
+                hadd_pairs_sse2(_mm_madd_epi16(v0a, coeff_y), _mm_madd_epi16(v0b, coeff_y));
+            let y0_32 = _mm_add_epi32(_mm_srai_epi32::<10>(_mm_add_epi32(y0_sum, v_512)), v_16);
+            let y0_16 = _mm_min_epi16(
+                v_235_i16,
+                _mm_max_epi16(v_16_i16, _mm_packs_epi32(y0_32, y0_32)),
+            );
+            let y0_u32 = _mm_cvtsi128_si32(_mm_packus_epi16(y0_16, y0_16)) as u32;
+            std::ptr::write_unaligned(y0_ptr.add(px) as *mut u32, y0_u32);
+
+            // Row 1 luma: 4 pixels -> 4 bytes.
+            let y1_sum =
+                hadd_pairs_sse2(_mm_madd_epi16(v1a, coeff_y), _mm_madd_epi16(v1b, coeff_y));
+            let y1_32 = _mm_add_epi32(_mm_srai_epi32::<10>(_mm_add_epi32(y1_sum, v_512)), v_16);
+            let y1_16 = _mm_min_epi16(
+                v_235_i16,
+                _mm_max_epi16(v_16_i16, _mm_packs_epi32(y1_32, y1_32)),
+            );
+            let y1_u32 = _mm_cvtsi128_si32(_mm_packus_epi16(y1_16, y1_16)) as u32;
+            std::ptr::write_unaligned(y1_ptr.add(px) as *mut u32, y1_u32);
+
+            // Fused 2x2 chroma average: 2 UV pairs -> 4 bytes [U0, V0, U1, V1].
+            let sum_a = _mm_add_epi16(v0a, v1a);
+            let sum_b = _mm_add_epi16(v0b, v1b);
+            let quad_a = _mm_add_epi16(sum_a, _mm_srli_si128::<8>(sum_a));
+            let quad_b = _mm_add_epi16(sum_b, _mm_srli_si128::<8>(sum_b));
+            let quads = _mm_unpacklo_epi64(quad_a, quad_b);
+            let avg = _mm_srli_epi16::<2>(_mm_add_epi16(quads, v_2_i16));
+
+            let uv_sum =
+                hadd_pairs_sse2(_mm_madd_epi16(avg, coeff_u), _mm_madd_epi16(avg, coeff_v));
+            // uv_sum = [U0, U1, V0, V1] -> interleave to [U0, V0, U1, V1] via shuffle 0xD8 (3,1,2,0).
+            let uv_interleaved = _mm_shuffle_epi32::<0xD8>(uv_sum);
+            let uv_32 = _mm_add_epi32(
+                _mm_srai_epi32::<10>(_mm_add_epi32(uv_interleaved, v_512)),
+                v_128,
+            );
+            let uv_16 = _mm_min_epi16(
+                v_240_i16,
+                _mm_max_epi16(v_16_i16, _mm_packs_epi32(uv_32, uv_32)),
+            );
+            let uv_u32 = _mm_cvtsi128_si32(_mm_packus_epi16(uv_16, uv_16)) as u32;
+            std::ptr::write_unaligned(uv_ptr.add(px) as *mut u32, uv_u32);
+
+            px += 4;
+        }
+
+        if px < w {
+            bgra_to_nv12_pair_scalar(row0, row1, y0_row, y1_row, uv_row, px, w, c);
+        }
+    }
+}
 
 /// Converts a premultiplied BGRA buffer (`width * height * 4` bytes) into packed NV12
 /// (`width * height * 3 / 2` bytes) so post-processed BGRA frames can be written directly
 /// to the virtual camera framebus without preview/vcam drift.
 ///
-/// Uses ITU-R BT.709 limited-range coefficients for HD (`width >= 1280 || height >= 720`)
+/// Uses fused 2-row AVX2 / SSE2 SIMD on `x86_64` with safe scalar fallback, and selects
+/// ITU-R BT.709 limited-range coefficients for HD (`width >= 1280 || height >= 720`)
 /// and BT.601 limited-range coefficients for SD.
 pub fn bgra_to_nv12(bgra: &[u8], width: u32, height: u32, out_nv12: &mut [u8]) {
     let w = width as usize;
@@ -877,66 +2122,32 @@ pub fn bgra_to_nv12(bgra: &[u8], width: u32, height: u32, out_nv12: &mut [u8]) {
         return;
     }
 
-    // 10-bit fixed-point limited-range coefficients (Y in [16, 235], UV in [16, 240]).
-    let (yr, yg, yb, ur, ug, ub, vr, vg, vb) = if width >= 1280 || height >= 720 {
-        // ITU-R BT.709
-        (
-            187i32, 629i32, 63i32, -103i32, -347i32, 450i32, 450i32, -409i32, -41i32,
-        )
+    let coeffs = if width >= 1280 || height >= 720 {
+        BT709_TO_YUV
     } else {
-        // ITU-R BT.601
-        (
-            263i32, 516i32, 100i32, -152i32, -298i32, 450i32, 450i32, -377i32, -73i32,
-        )
+        BT601_TO_YUV
     };
 
-    let (y_plane, uv_plane) = out_nv12[..nv12_len].split_at_mut(luma_len);
-    let row_bgra = w * 4;
-
-    for py in 0..h {
-        let src_row = &bgra[py * row_bgra..(py + 1) * row_bgra];
-        let y_row = &mut y_plane[py * w..(py + 1) * w];
-        for px in 0..w {
-            let si = px * 4;
-            let b = src_row[si] as i32;
-            let g = src_row[si + 1] as i32;
-            let r = src_row[si + 2] as i32;
-            let y = ((yr * r + yg * g + yb * b + 512) >> 10) + 16;
-            y_row[px] = y.clamp(16, 235) as u8;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified at runtime via `is_x86_feature_detected!`;
+            // `bgra` has at least `w * h * 4` bytes, `out_nv12` has at least `w * h * 3 / 2`
+            // bytes, and `w` & `h` are even and `>= 2`.
+            unsafe {
+                bgra_to_nv12_avx2(bgra, w, h, out_nv12, coeffs);
+            }
+            return;
+        }
+        // SAFETY: SSE2 is guaranteed on all x86_64 targets; buffer bounds and even dimensions
+        // are verified above.
+        unsafe {
+            bgra_to_nv12_sse2(bgra, w, h, out_nv12, coeffs);
         }
     }
 
-    let pair_rows = h / 2;
-    let pair_cols = w / 2;
-    for cy in 0..pair_rows {
-        let row0 = &bgra[(cy * 2) * row_bgra..(cy * 2 + 1) * row_bgra];
-        let row1 = &bgra[(cy * 2 + 1) * row_bgra..(cy * 2 + 2) * row_bgra];
-        let uv_row = &mut uv_plane[cy * w..(cy + 1) * w];
-
-        for cx in 0..pair_cols {
-            let i0 = cx * 8;
-            let i1 = i0 + 4;
-            let b_sum = row0[i0] as i32 + row0[i1] as i32 + row1[i0] as i32 + row1[i1] as i32;
-            let g_sum = row0[i0 + 1] as i32
-                + row0[i1 + 1] as i32
-                + row1[i0 + 1] as i32
-                + row1[i1 + 1] as i32;
-            let r_sum = row0[i0 + 2] as i32
-                + row0[i1 + 2] as i32
-                + row1[i0 + 2] as i32
-                + row1[i1 + 2] as i32;
-
-            let b = (b_sum + 2) >> 2;
-            let g = (g_sum + 2) >> 2;
-            let r = (r_sum + 2) >> 2;
-
-            let u = ((ur * r + ug * g + ub * b + 512) >> 10) + 128;
-            let v = ((vr * r + vg * g + vb * b + 512) >> 10) + 128;
-
-            uv_row[cx * 2] = u.clamp(16, 240) as u8;
-            uv_row[cx * 2 + 1] = v.clamp(16, 240) as u8;
-        }
-    }
+    #[cfg(not(target_arch = "x86_64"))]
+    bgra_to_nv12_scalar(bgra, w, h, out_nv12, coeffs);
 }
 
 /* ------------------------------------------------------------------ */
@@ -956,32 +2167,61 @@ mod tests {
     }
 
     #[test]
-    fn lut_natural_leaves_pixels_unchanged() {
-        let mut pixels = vec![100, 150, 200, 255];
-        let original = pixels.clone();
-        apply_lut(&mut pixels, LutPreset::Natural);
-        assert_eq!(pixels, original);
+    fn lut_natural_applies_filmic_curve_and_is_not_noop() {
+        let mut mid = vec![180, 140, 210, 255];
+        let original = mid.clone();
+        apply_lut(&mut mid, LutPreset::Natural);
+        assert_ne!(
+            mid, original,
+            "Natural preset must apply filmic curve, not be a no-op"
+        );
+        assert_eq!(mid[3], 255, "Alpha channel must be preserved");
+
+        // Pure black and pure white anchors stay neutral.
+        let mut anchors = vec![0, 0, 0, 255, 255, 255, 255, 255];
+        apply_lut(&mut anchors, LutPreset::Natural);
+        assert_eq!(&anchors[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&anchors[4..8], &[255, 255, 255, 255]);
     }
 
     #[test]
-    fn lut_monochrome_converts_to_luma() {
-        let mut pixels = vec![0, 0, 255, 255]; // Pure red in BGRA: B=0, G=0, R=255
-        apply_lut(&mut pixels, LutPreset::Monochrome);
-        // BT.601 red weight is ~77/256 = 76 or 77
-        assert_eq!(pixels[0], pixels[1]);
-        assert_eq!(pixels[1], pixels[2]);
-        assert_eq!(pixels[3], 255);
-        assert!(pixels[0] > 70 && pixels[0] < 80);
+    fn lut_monochrome_uses_bt709_primaries_and_filmic_curve() {
+        // Pure red (B=0, G=0, R=255) and pure green (B=0, G=255, R=0)
+        let mut red = vec![0, 0, 255, 255];
+        let mut green = vec![0, 255, 0, 255];
+        let mut blue = vec![255, 0, 0, 255];
+        apply_lut(&mut red, LutPreset::Monochrome);
+        apply_lut(&mut green, LutPreset::Monochrome);
+        apply_lut(&mut blue, LutPreset::Monochrome);
+
+        for px in [&red, &green, &blue] {
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+            assert_eq!(px[3], 255);
+        }
+        // BT.709 weights: green (0.7152) > red (0.2126) > blue (0.0722)
+        assert!(green[0] > red[0] && red[0] > blue[0]);
+        // BT.709 red with filmic S-curve is around ~42..60 (distinctly lower than BT.601 ~77)
+        assert!(
+            red[0] >= 35 && red[0] <= 65,
+            "unexpected BT.709 red luma {}",
+            red[0]
+        );
     }
 
     #[test]
-    fn lut_warm_and_cool_shift_channels() {
+    fn lut_warm_and_cool_shift_midtones_while_protecting_anchors_and_skin() {
         let mut warm_px = vec![128, 128, 128, 255];
         apply_lut(&mut warm_px, LutPreset::WarmStudio);
         assert!(
             warm_px[2] > warm_px[0],
             "Red channel should exceed Blue in WarmStudio"
         );
+        // Pure white & black must stay neutral in WarmStudio (no yellow white clip!).
+        let mut warm_anchors = vec![0, 0, 0, 255, 255, 255, 255, 255];
+        apply_lut(&mut warm_anchors, LutPreset::WarmStudio);
+        assert_eq!(&warm_anchors[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&warm_anchors[4..8], &[255, 255, 255, 255]);
 
         let mut cool_px = vec![128, 128, 128, 255];
         apply_lut(&mut cool_px, LutPreset::CoolCorporate);
@@ -989,25 +2229,87 @@ mod tests {
             cool_px[0] > cool_px[2],
             "Blue channel should exceed Red in CoolCorporate"
         );
+
+        // VibrantStreamer protects skin tone (hue ~25°) vs blue background (hue ~220°).
+        let mut skin = vec![120, 150, 210, 255]; // BGR
+        let skin_orig_sat = (skin[2] as i32 - skin[0] as i32).abs();
+        apply_lut(&mut skin, LutPreset::VibrantStreamer);
+        let skin_new_sat = (skin[2] as i32 - skin[0] as i32).abs();
+
+        let mut blue_bg = vec![180, 130, 100, 255]; // desaturated blue
+        let blue_orig_sat = (blue_bg[0] as i32 - blue_bg[2] as i32).abs();
+        apply_lut(&mut blue_bg, LutPreset::VibrantStreamer);
+        let blue_new_sat = (blue_bg[0] as i32 - blue_bg[2] as i32).abs();
+
+        let skin_boost = skin_new_sat - skin_orig_sat;
+        let blue_boost = blue_new_sat - blue_orig_sat;
+        assert!(
+            blue_boost > skin_boost,
+            "VibrantStreamer should boost blue background ({blue_boost}) more than skin ({skin_boost})"
+        );
+    }
+
+    #[test]
+    fn lut_cube_parser_supports_17_and_33_and_continuous_strength() {
+        // Construct a valid 33^3 .cube file that inverts R/B channels (swap R and B).
+        let mut cube =
+            String::from("# Test DaVinci Resolve 33^3 LUT\nTITLE \"SwapRB\"\nLUT_3D_SIZE 33\n");
+        let n = 33usize;
+        for b in 0..n {
+            let bf = b as f32 / (n - 1) as f32;
+            for g in 0..n {
+                let gf = g as f32 / (n - 1) as f32;
+                for r in 0..n {
+                    let rf = r as f32 / (n - 1) as f32;
+                    cube.push_str(&format!("{bf:.6} {gf:.6} {rf:.6}\n"));
+                }
+            }
+        }
+
+        let lut = Lut3D::from_cube_str(&cube).expect("33^3 .cube should parse cleanly");
+        assert_eq!(lut.title(), Some("SwapRB"));
+        assert_eq!(lut.size(), LUT_3D_SIZE);
+
+        // Full strength swaps R=200, G=100, B=40 -> R=40, G=100, B=200.
+        let mut px_full = vec![40, 100, 200, 255];
+        apply_lut_with_strength(&mut px_full, &lut, 1.0);
+        assert!((px_full[0] as i32 - 200).abs() <= 1);
+        assert!((px_full[1] as i32 - 100).abs() <= 1);
+        assert!((px_full[2] as i32 - 40).abs() <= 1);
+        assert_eq!(px_full[3], 255);
+
+        // Half strength (0.5) blends halfway: R=120, G=100, B=120.
+        let mut px_half = vec![40, 100, 200, 255];
+        apply_lut_with_strength(&mut px_half, &lut, 0.5);
+        assert!((px_half[0] as i32 - 120).abs() <= 1);
+        assert!((px_half[1] as i32 - 100).abs() <= 1);
+        assert!((px_half[2] as i32 - 120).abs() <= 1);
+
+        // Zero strength leaves pixel untouched.
+        let mut px_zero = vec![40, 100, 200, 255];
+        apply_lut_with_strength(&mut px_zero, &lut, 0.0);
+        assert_eq!(px_zero, vec![40, 100, 200, 255]);
+
+        // Reject 1D LUTs and truncated cubes cleanly.
+        assert!(Lut3D::from_cube_str("LUT_1D_SIZE 32\n").is_err());
+        assert!(Lut3D::from_cube_str("LUT_3D_SIZE 17\n0 0 0\n").is_err());
     }
 
     #[test]
     fn portrait_blur_preserves_center_focus() {
         let (w, h) = (32, 32);
         let mut bgra = vec![120u8; w * h * 4];
-        // Set center pixel
         let center_idx = (16 * w + 16) * 4;
         bgra[center_idx] = 200;
         bgra[center_idx + 1] = 200;
         bgra[center_idx + 2] = 200;
 
         apply_portrait_blur(&mut bgra, w, h, BlurIntensity::Soft, 1.0);
-        // Center pixel should remain unchanged or nearly unchanged (feathered focus)
         assert_eq!(bgra[center_idx], 200);
     }
 
     #[test]
-    fn auto_framing_crop_computation() {
+    fn auto_framing_crop_computation_and_subpixel_f32() {
         let mut tracker = AutoFramingTracker::new(1.50, 0.50);
         let crop = tracker.compute_crop(1920, 1080);
         assert_eq!(crop.width, 1280);
@@ -1015,20 +2317,60 @@ mod tests {
         assert_eq!(crop.x, 320);
         assert_eq!(crop.y, 180);
 
-        // Pan to right
+        let crop_f = tracker.compute_crop_f32(1920, 1080);
+        assert!((crop_f.x - 320.0).abs() < 0.01);
+        assert!((crop_f.y - 180.0).abs() < 0.01);
+
+        // Pan to right with One-Euro filter
         tracker.set_target(0.80, 0.50);
         tracker.step();
         let panned = tracker.compute_crop(1920, 1080);
         assert!(panned.x > crop.x);
+
+        // Full reset restores center, 1.0x zoom, unlocked, no face
+        tracker.set_tracking_locked(true);
+        tracker.reset();
+        assert_eq!(tracker.current_center_x, 0.50);
+        assert_eq!(tracker.current_center_y, 0.50);
+        assert_eq!(tracker.zoom, 1.0);
+        assert_eq!(tracker.target_zoom, 1.0);
+        assert!(!tracker.is_tracking_locked());
+        assert_eq!(tracker.last_face, None);
     }
 
     #[test]
-    fn auto_framing_crop_rescale() {
+    fn one_euro_filter_suppresses_jitter_and_tracks_fast_motion() {
+        let mut f = OneEuroFilter::with_initial(0.6, 0.04, 1.0, 0.5);
+        // Small high-frequency jitter around 0.50 should be heavily damped.
+        let mut max_dev = 0.0f32;
+        for i in 0..30 {
+            let noisy = if i % 2 == 0 { 0.51 } else { 0.49 };
+            let out = f.filter(noisy, 1.0 / 60.0);
+            max_dev = max_dev.max((out - 0.50).abs());
+        }
+        assert!(
+            max_dev < 0.005,
+            "One-Euro filter should damp stationary jitter, got max_dev={max_dev}"
+        );
+
+        // Large step to 0.85 should move quickly toward target.
+        let mut pos = 0.50;
+        for _ in 0..60 {
+            pos = f.filter(0.85, 1.0 / 60.0);
+        }
+        assert!(
+            (pos - 0.85).abs() < 0.02,
+            "One-Euro filter should converge rapidly to 0.85, got {pos}"
+        );
+    }
+
+    #[test]
+    fn auto_framing_crop_rescale_and_subpixel_shift() {
         let src_w = 4;
         let src_h = 4;
         let mut src = vec![0u8; src_w * src_h * 4];
         for (i, p) in src.chunks_exact_mut(4).enumerate() {
-            p[0] = i as u8;
+            p[0] = (i * 10) as u8;
             p[3] = 255;
         }
 
@@ -1039,8 +2381,37 @@ mod tests {
             height: 2,
         };
         let mut dst = vec![0u8; 2 * 2 * 4];
-        AutoFramingTracker::crop_bgra(&src, src_w, src_h, &crop, &mut dst, 2, 2);
+        AutoFramingTracker::crop_bgra(&src, src_w, src_h, crop, &mut dst, 2, 2);
         assert_eq!(dst.len(), 16);
+
+        // Sub-pixel origin (x = 0.5) must interpolate instead of snapping to integer pixel.
+        let grad = vec![
+            0, 0, 0, 255, 200, 200, 200, 255, // row 0
+            0, 0, 0, 255, 200, 200, 200, 255, // row 1
+        ];
+        let sub_crop = CropRectF {
+            x: 0.5,
+            y: 0.0,
+            width: 1.0,
+            height: 2.0,
+        };
+        let mut sub_dst = vec![0u8; 2 * 4];
+        let mut scratch = EffectsScratch::new();
+        AutoFramingTracker::crop_bgra_with_scratch(
+            &grad,
+            2,
+            2,
+            sub_crop,
+            &mut sub_dst,
+            1,
+            2,
+            &mut scratch,
+        );
+        assert_eq!(
+            sub_dst[0], 100,
+            "0.5px sub-pixel origin should interpolate midpoint 100"
+        );
+        assert_eq!(sub_dst[3], 0xFF, "alpha must be written cleanly as 0xFF");
     }
 
     #[test]
@@ -1048,7 +2419,6 @@ mod tests {
         let mut tracker = AutoFramingTracker::new(1.50, 0.50);
         let face = crate::face_detect::FaceRect::new(0.65, 0.40, 0.15, 0.20, 0.85);
 
-        // Update with detected face
         tracker.update_face(Some(face));
         assert!(tracker.face_detected);
         assert_eq!(tracker.last_face, Some(face));
@@ -1057,16 +2427,13 @@ mod tests {
         tracker.step();
         assert!(tracker.current_center_x > 0.50);
 
-        // Lock tracking
         tracker.toggle_tracking_lock();
         assert!(tracker.is_tracking_locked());
 
         let new_face = crate::face_detect::FaceRect::new(0.20, 0.20, 0.15, 0.20, 0.85);
         tracker.update_face(Some(new_face));
-        // Center should not change because tracking is locked
         assert_eq!(tracker.target_center_x, face.center_x);
 
-        // Unlock tracking
         tracker.toggle_tracking_lock();
         tracker.update_face(Some(new_face));
         assert_eq!(tracker.target_center_x, new_face.center_x);
@@ -1076,7 +2443,6 @@ mod tests {
     fn auto_framing_handles_gestures() {
         let mut tracker = AutoFramingTracker::new(1.0, 0.50);
 
-        // Trigger Open Palm gesture -> toggles tracking lock
         let palm_event = crate::gesture::GestureEvent {
             gesture: crate::gesture::HandGesture::OpenPalm,
             confidence: 0.9,
@@ -1084,16 +2450,14 @@ mod tests {
             center_y: 0.5,
             triggered: true,
         };
-        let res = tracker.handle_gesture(&palm_event);
-        assert_eq!(res, Some("Tracking Locked"));
+        assert_eq!(tracker.handle_gesture(&palm_event), Some("Tracking Locked"));
         assert!(tracker.is_tracking_locked());
-
-        // Trigger again -> unlocks
-        let res2 = tracker.handle_gesture(&palm_event);
-        assert_eq!(res2, Some("Tracking Unlocked"));
+        assert_eq!(
+            tracker.handle_gesture(&palm_event),
+            Some("Tracking Unlocked")
+        );
         assert!(!tracker.is_tracking_locked());
 
-        // Trigger Peace V gesture -> toggles zoom
         let peace_event = crate::gesture::GestureEvent {
             gesture: crate::gesture::HandGesture::PeaceV,
             confidence: 0.9,
@@ -1101,11 +2465,12 @@ mod tests {
             center_y: 0.5,
             triggered: true,
         };
-        let zoom_res = tracker.handle_gesture(&peace_event);
-        assert_eq!(zoom_res, Some("Zoom Toggled (1.0x / 2.0x)"));
+        assert_eq!(
+            tracker.handle_gesture(&peace_event),
+            Some("Zoom Toggled (1.0x / 2.0x)")
+        );
         assert_eq!(tracker.target_zoom, 2.0);
 
-        // Trigger Index Point gesture -> sets zoom to 1.5x
         let index_event = crate::gesture::GestureEvent {
             gesture: crate::gesture::HandGesture::IndexPoint,
             confidence: 0.9,
@@ -1113,11 +2478,12 @@ mod tests {
             center_y: 0.5,
             triggered: true,
         };
-        let idx_res = tracker.handle_gesture(&index_event);
-        assert_eq!(idx_res, Some("☝ Index: 1.5x Zoom"));
+        assert_eq!(
+            tracker.handle_gesture(&index_event),
+            Some("☝ Index: 1.5x Zoom")
+        );
         assert_eq!(tracker.target_zoom, 1.5);
 
-        // Trigger Pinch / OK gesture -> sets zoom to 2.2x macro
         let pinch_event = crate::gesture::GestureEvent {
             gesture: crate::gesture::HandGesture::PinchOk,
             confidence: 0.9,
@@ -1125,11 +2491,12 @@ mod tests {
             center_y: 0.5,
             triggered: true,
         };
-        let pinch_res = tracker.handle_gesture(&pinch_event);
-        assert_eq!(pinch_res, Some("🤏 Pinch: 2.2x Macro"));
+        assert_eq!(
+            tracker.handle_gesture(&pinch_event),
+            Some("🤏 Pinch: 2.2x Macro")
+        );
         assert_eq!(tracker.target_zoom, 2.2);
 
-        // Offset target and lock tracking, then trigger Shaka -> resets to center 1.0x and unlocks
         tracker.set_target(0.80, 0.70);
         tracker.set_tracking_locked(true);
         let shaka_event = crate::gesture::GestureEvent {
@@ -1139,14 +2506,15 @@ mod tests {
             center_y: 0.5,
             triggered: true,
         };
-        let shaka_res = tracker.handle_gesture(&shaka_event);
-        assert_eq!(shaka_res, Some("🤙 Shaka: Framing & Zoom Reset"));
+        assert_eq!(
+            tracker.handle_gesture(&shaka_event),
+            Some("🤙 Shaka: Framing & Zoom Reset")
+        );
         assert_eq!(tracker.target_center_x, 0.50);
         assert_eq!(tracker.target_center_y, 0.50);
         assert_eq!(tracker.target_zoom, 1.0);
         assert!(!tracker.is_tracking_locked());
 
-        // Trigger Thumbs Up -> confirms / toggles zoom
         let thumbs_event = crate::gesture::GestureEvent {
             gesture: crate::gesture::HandGesture::ThumbsUp,
             confidence: 0.9,
@@ -1154,21 +2522,21 @@ mod tests {
             center_y: 0.5,
             triggered: true,
         };
-        let thumb_res = tracker.handle_gesture(&thumbs_event);
-        assert_eq!(thumb_res, Some("👍 Thumbs Up: Confirmed"));
+        assert_eq!(
+            tracker.handle_gesture(&thumbs_event),
+            Some("👍 Thumbs Up: Confirmed")
+        );
         assert_eq!(tracker.target_zoom, 2.0);
 
-        // Untriggered event should do nothing
         let mut inactive = peace_event;
         inactive.triggered = false;
         assert_eq!(tracker.handle_gesture(&inactive), None);
     }
 
     #[test]
-    fn portrait_blur_with_scratch_tracks_face_and_differentiates_intensities() {
+    fn portrait_blur_with_scratch_tracks_face_and_is_continuous() {
         let (w, h) = (64u32, 48u32);
         let mut base = vec![0u8; (w * h * 4) as usize];
-        // Checkerboard pattern across the whole frame so blur visibly lowers contrast.
         for y in 0..h as usize {
             for x in 0..w as usize {
                 let val = if (x + y) % 2 == 0 { 220 } else { 40 };
@@ -1180,73 +2548,74 @@ mod tests {
             }
         }
 
-        // Face placed in top-left quadrant (0.25, 0.25)
         let face = crate::face_detect::FaceRect::new(0.15, 0.15, 0.20, 0.20, 0.9);
         let mut scratch = EffectsScratch::new();
 
-        let mut soft_buf = base.clone();
-        apply_portrait_blur_with_scratch(
-            &mut soft_buf,
-            w,
-            h,
-            BlurIntensity::Soft,
-            Some(face),
-            &mut scratch,
-        );
-        // Warmed scratch pointer/capacity stability on subsequent call
-        let cap_before = scratch.blur_src.capacity();
-        let ptr_before = scratch.blur_src.as_ptr();
+        // Warm up at high amount so ds4 & ds8 buffers are allocated once.
+        let mut warm_buf = base.clone();
+        apply_portrait_blur_with_scratch(&mut warm_buf, w, h, 1.0, Some(face), &mut scratch);
+        let cap_before = scratch.blur_ds4_a.capacity();
+        let ptr_before = scratch.blur_ds4_a.as_ptr();
 
-        let mut dreamy_buf = base.clone();
-        apply_portrait_blur_with_scratch(
-            &mut dreamy_buf,
-            w,
-            h,
-            BlurIntensity::Dreamy,
-            Some(face),
-            &mut scratch,
-        );
-        assert_eq!(scratch.blur_src.capacity(), cap_before);
-        assert_eq!(scratch.blur_src.as_ptr(), ptr_before);
-
-        // Pixel inside face center (16, 12) must remain sharp (220 or 40 unchanged)
-        let face_px = (12 * w as usize + 16) * 4;
-        assert_eq!(dreamy_buf[face_px], base[face_px]);
-
-        // Pixel far in bottom-right background (56, 40) must be blurred toward ~130
+        // Verify continuous monotonic response across 5 distinct slider steps (NO 3-bucket quantization!).
+        let amounts = [0.15f32, 0.35, 0.55, 0.75, 1.0];
         let bg_px = (40 * w as usize + 56) * 4;
         let orig_diff = (base[bg_px] as i32 - 130).abs();
-        let soft_diff = (soft_buf[bg_px] as i32 - 130).abs();
-        let dreamy_diff = (dreamy_buf[bg_px] as i32 - 130).abs();
-        assert!(soft_diff < orig_diff, "Soft blur should soften background");
-        assert!(
-            dreamy_diff < soft_diff,
-            "Dreamy blur ({dreamy_diff}) should blur more strongly than Soft ({soft_diff})"
-        );
+        let mut prev_diff = orig_diff;
+        for &amt in &amounts {
+            let mut buf = base.clone();
+            apply_portrait_blur_with_scratch(&mut buf, w, h, amt, Some(face), &mut scratch);
+            assert_eq!(scratch.blur_ds4_a.capacity(), cap_before);
+            assert_eq!(scratch.blur_ds4_a.as_ptr(), ptr_before);
+
+            let face_px = (12 * w as usize + 16) * 4;
+            assert_eq!(buf[face_px], base[face_px], "face center must remain sharp");
+
+            let diff = (buf[bg_px] as i32 - 130).abs();
+            assert!(
+                diff < prev_diff,
+                "blur_amount={amt} diff ({diff}) should strictly improve over previous ({prev_diff})"
+            );
+            prev_diff = diff;
+        }
     }
 
     #[test]
-    fn auto_framing_step_with_dt_is_framerate_independent() {
+    fn auto_framing_step_with_dt_is_framerate_consistent() {
         let mut t30 = AutoFramingTracker::new(1.0, 0.20);
         let mut t60 = AutoFramingTracker::new(1.0, 0.20);
         let face = crate::face_detect::FaceRect::new(0.70, 0.30, 0.10, 0.15, 0.9);
 
         t30.set_zoom(2.0);
         t60.set_zoom(2.0);
-        t30.step_with_dt(Some(face), 1.0 / 30.0);
+        for i in 0..10 {
+            t30.step_with_dt(if i == 0 { Some(face) } else { None }, 1.0 / 30.0);
+            t60.step_with_dt(if i == 0 { Some(face) } else { None }, 1.0 / 60.0);
+            t60.step_with_dt(None, 1.0 / 60.0);
+        }
 
-        // Two 60 FPS steps equal one 30 FPS step
-        t60.step_with_dt(Some(face), 1.0 / 60.0);
-        t60.step_with_dt(None, 1.0 / 60.0);
-
-        assert!((t30.current_center_x - t60.current_center_x).abs() < 1e-5);
-        assert!((t30.current_center_y - t60.current_center_y).abs() < 1e-5);
-        assert!((t30.zoom - t60.zoom).abs() < 1e-5);
+        assert!(
+            (t30.current_center_x - t60.current_center_x).abs() < 0.02,
+            "30 vs 60 fps center_x drift too high: {} vs {}",
+            t30.current_center_x,
+            t60.current_center_x
+        );
+        assert!(
+            (t30.current_center_y - t60.current_center_y).abs() < 0.02,
+            "30 vs 60 fps center_y drift too high: {} vs {}",
+            t30.current_center_y,
+            t60.current_center_y
+        );
+        assert!(
+            (t30.zoom - t60.zoom).abs() < 0.05,
+            "30 vs 60 fps zoom drift too high: {} vs {}",
+            t30.zoom,
+            t60.zoom
+        );
     }
 
     #[test]
     fn crop_bgra_bilinear_interpolates_smoothly() {
-        // 2x2 horizontal gradient: [0, 200] on both rows
         let src = vec![
             0, 0, 0, 255, 200, 200, 200, 255, // row 0
             0, 0, 0, 255, 200, 200, 200, 255, // row 1
@@ -1259,9 +2628,8 @@ mod tests {
         };
         let mut dst = vec![0u8; 4 * 4 * 4];
         let mut scratch = EffectsScratch::new();
-        AutoFramingTracker::crop_bgra_with_scratch(&src, 2, 2, &crop, &mut dst, 4, 4, &mut scratch);
+        AutoFramingTracker::crop_bgra_with_scratch(&src, 2, 2, crop, &mut dst, 4, 4, &mut scratch);
 
-        // Inner columns (dx=1, dx=2) must be smoothly interpolated between 0 and 200 (50 and 150)
         assert_eq!(dst[0], 0);
         assert_eq!(dst[4], 50);
         assert_eq!(dst[8], 150);
@@ -1269,23 +2637,54 @@ mod tests {
     }
 
     #[test]
+    fn bgra_to_nv12_simd_matches_scalar_bit_for_bit() {
+        for (w, h, coeffs) in [
+            (14u32, 8u32, BT601_TO_YUV),
+            (64, 48, BT601_TO_YUV),
+            (1280, 720, BT709_TO_YUV),
+            (1920, 1080, BT709_TO_YUV),
+        ] {
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+                px[0] = ((i * 37 + 13) & 0xFF) as u8;
+                px[1] = ((i * 73 + 91) & 0xFF) as u8;
+                px[2] = ((i * 19 + 211) & 0xFF) as u8;
+                px[3] = 255;
+            }
+            let nv12_len = (w * h * 3 / 2) as usize;
+            let mut simd_out = vec![0u8; nv12_len];
+            let mut scalar_out = vec![0u8; nv12_len];
+
+            bgra_to_nv12(&bgra, w, h, &mut simd_out);
+            bgra_to_nv12_scalar(&bgra, w as usize, h as usize, &mut scalar_out, coeffs);
+            assert_eq!(simd_out, scalar_out, "SIMD mismatch for {w}x{h}");
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut sse2_out = vec![0u8; nv12_len];
+                // SAFETY: SSE2 is guaranteed on x86_64 and slice lengths match `w x h`.
+                unsafe {
+                    bgra_to_nv12_sse2(&bgra, w as usize, h as usize, &mut sse2_out, coeffs);
+                }
+                assert_eq!(sse2_out, scalar_out, "SSE2 mismatch for {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
     fn bgra_to_nv12_parity_bt601_and_bt709() {
-        // 1. SD (BT.601): 4x4 pure red and pure green blocks
         let (sw, sh) = (4u32, 4u32);
         let mut sd_bgra = vec![0u8; (sw * sh * 4) as usize];
         for (i, px) in sd_bgra.chunks_exact_mut(4).enumerate() {
             if i < 8 {
-                // Pure Red (BGRA)
                 px.copy_from_slice(&[0, 0, 255, 255]);
             } else {
-                // Neutral gray
                 px.copy_from_slice(&[128, 128, 128, 255]);
             }
         }
         let mut sd_nv12 = vec![0u8; (sw * sh * 3 / 2) as usize];
         bgra_to_nv12(&sd_bgra, sw, sh, &mut sd_nv12);
 
-        // Round-trip back via write_planes_bgra (SD -> BT.601)
         let luma_len = (sw * sh) as usize;
         let cw = (sw / 2) as usize;
         let ch = (sh / 2) as usize;
@@ -1312,7 +2711,6 @@ mod tests {
             assert!(diff <= 3, "SD round-trip drift at byte {i}: {diff}");
         }
 
-        // 2. HD (BT.709): 1280x720 pure red -> Y ~63, U ~102, V ~240 (distinct from BT.601 Y ~81, U ~90, V ~240)
         let (hw, hh) = (1280u32, 720u32);
         let mut hd_bgra = vec![0u8; (hw * hh * 4) as usize];
         for px in hd_bgra.chunks_exact_mut(4) {
@@ -1320,13 +2718,11 @@ mod tests {
         }
         let mut hd_nv12 = vec![0u8; (hw * hh * 3 / 2) as usize];
         bgra_to_nv12(&hd_bgra, hw, hh, &mut hd_nv12);
-        // BT.709 pure red luma is ~63 (BT.601 is ~81)
         assert!(
             (hd_nv12[0] as i32 - 63).abs() <= 2,
             "Expected BT.709 red luma ~63, got {}",
             hd_nv12[0]
         );
-        // Round-trip HD via write_planes_bgra (HD -> BT.709)
         let h_luma = (hw * hh) as usize;
         let h_cw = (hw / 2) as usize;
         let h_ch = (hh / 2) as usize;

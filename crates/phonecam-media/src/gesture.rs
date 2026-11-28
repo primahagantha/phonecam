@@ -81,6 +81,15 @@ struct HandCandidate {
     pixel_count: usize,
 }
 
+/// Default hold duration in milliseconds before a gesture triggers (frame-rate independent).
+pub const DEFAULT_DEBOUNCE_MS: u32 = 500;
+/// Default refractory cooldown in milliseconds after a trigger.
+pub const DEFAULT_COOLDOWN_MS: u32 = 1500;
+/// Nominal step duration used by legacy [`GestureDetector::detect`] without explicit `dt_ms`.
+const DEFAULT_DETECT_DT_MS: u32 = 84;
+/// Fixed upper bound on hand candidates (zero heap growth on noisy frames).
+const MAX_HAND_CANDIDATES: usize = 32;
+
 /// Fast, zero-allocation Hand Gesture Detector.
 #[derive(Debug, Clone)]
 pub struct GestureDetector {
@@ -90,17 +99,13 @@ pub struct GestureDetector {
     queue: Vec<usize>,
     candidates: Vec<HandCandidate>,
     proj_x: [u16; MAX_GRID_W],
-    first_skin_x: [usize; MAX_GRID_H],
-    last_skin_x: [usize; MAX_GRID_H],
-    first_skin_y: [usize; MAX_GRID_W],
-    last_skin_y: [usize; MAX_GRID_W],
 
-    pub debounce_frames: usize,
-    pub cooldown_frames: usize,
+    pub debounce_ms: u32,
+    pub cooldown_ms: u32,
 
     current_candidate: HandGesture,
-    consecutive_count: usize,
-    cooldown_remaining: usize,
+    held_ms: u32,
+    cooldown_remaining_ms: u32,
 }
 
 impl Default for GestureDetector {
@@ -117,32 +122,29 @@ impl GestureDetector {
             filtered_mask: vec![0u8; MAX_GRID_CELLS],
             visited: vec![false; MAX_GRID_CELLS],
             queue: Vec::with_capacity(MAX_GRID_CELLS),
-            candidates: Vec::with_capacity(32),
+            candidates: Vec::with_capacity(MAX_HAND_CANDIDATES),
             proj_x: [0u16; MAX_GRID_W],
-            first_skin_x: [0usize; MAX_GRID_H],
-            last_skin_x: [0usize; MAX_GRID_H],
-            first_skin_y: [0usize; MAX_GRID_W],
-            last_skin_y: [0usize; MAX_GRID_W],
 
-            debounce_frames: 7,
-            cooldown_frames: 45, // ~0.75 - 1.5 seconds at 30-60 FPS
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
+            cooldown_ms: DEFAULT_COOLDOWN_MS,
 
             current_candidate: HandGesture::None,
-            consecutive_count: 0,
-            cooldown_remaining: 0,
+            held_ms: 0,
+            cooldown_remaining_ms: 0,
         }
     }
 
-    /// Resets gesture detection state and debouncers.
+    /// Resets gesture detection state and wall-clock debouncers.
     pub fn reset(&mut self) {
         self.current_candidate = HandGesture::None;
-        self.consecutive_count = 0;
-        self.cooldown_remaining = 0;
+        self.held_ms = 0;
+        self.cooldown_remaining_ms = 0;
     }
 
-    /// Detects hand gestures in a premultiplied BGRA frame, masking out the detected face.
+    /// Detects hand gestures in a premultiplied BGRA frame using nominal step timing.
     ///
-    /// Guarantees zero heap allocations when called repeatedly at 60 FPS.
+    /// Prefer [`Self::detect_with_dt`] on live video streams so debounce (`500 ms`) and
+    /// cooldown (`1500 ms`) remain identical across 24/30/60 FPS.
     pub fn detect(
         &mut self,
         bgra: &[u8],
@@ -150,16 +152,28 @@ impl GestureDetector {
         height: usize,
         face: Option<FaceRect>,
     ) -> GestureEvent {
+        self.detect_with_dt(bgra, width, height, face, DEFAULT_DETECT_DT_MS)
+    }
+
+    /// Detects hand gestures in a premultiplied BGRA frame, masking out the detected face
+    /// and advancing debounce/cooldown timers by `dt_ms` wall-clock milliseconds.
+    ///
+    /// Guarantees zero heap allocations when called repeatedly at 60 FPS.
+    pub fn detect_with_dt(
+        &mut self,
+        bgra: &[u8],
+        width: usize,
+        height: usize,
+        face: Option<FaceRect>,
+        dt_ms: u32,
+    ) -> GestureEvent {
+        let dt_ms = dt_ms.min(1000);
         if width == 0 || height == 0 || bgra.len() < width * height * 4 {
-            if self.cooldown_remaining > 0 {
-                self.cooldown_remaining -= 1;
-            }
+            self.cooldown_remaining_ms = self.cooldown_remaining_ms.saturating_sub(dt_ms);
             return GestureEvent::default();
         }
 
-        if self.cooldown_remaining > 0 {
-            self.cooldown_remaining -= 1;
-        }
+        self.cooldown_remaining_ms = self.cooldown_remaining_ms.saturating_sub(dt_ms);
 
         // Determine downscaled grid dimensions clamped strictly within [MAX_GRID_W, MAX_GRID_H]
         let (grid_w, grid_h) = if width >= height {
@@ -320,13 +334,25 @@ impl GestureDetector {
                     let fill = pixel_count as f32 / (bw * bh) as f32;
 
                     if (0.50..=4.00).contains(&aspect) && (0.12..=0.95).contains(&fill) {
-                        self.candidates.push(HandCandidate {
+                        let cand = HandCandidate {
                             min_gx,
                             max_gx,
                             min_gy,
                             max_gy,
                             pixel_count,
-                        });
+                        };
+                        if self.candidates.len() < MAX_HAND_CANDIDATES {
+                            self.candidates.push(cand);
+                        } else if let Some((min_idx, min_cand)) = self
+                            .candidates
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, c)| c.pixel_count)
+                        {
+                            if cand.pixel_count > min_cand.pixel_count {
+                                self.candidates[min_idx] = cand;
+                            }
+                        }
                     }
                 }
             }
@@ -338,7 +364,8 @@ impl GestureDetector {
         let mut best_cx = 0.5f32;
         let mut best_cy = 0.5f32;
 
-        for cand in &self.candidates {
+        for cand_idx in 0..self.candidates.len() {
+            let cand = self.candidates[cand_idx];
             let bw = cand.max_gx - cand.min_gx + 1;
             let bh = cand.max_gy - cand.min_gy + 1;
             let aspect = bh as f32 / bw as f32;
@@ -379,70 +406,85 @@ impl GestureDetector {
                 0.0
             };
 
-            // Detect topological hole (loop enclosed by skin pixels) for Pinch / OK
-            let bh_clamped = bh.min(MAX_GRID_H);
-            let bw_clamped = bw.min(MAX_GRID_W);
-            self.first_skin_x[..bh_clamped].fill(usize::MAX);
-            self.last_skin_x[..bh_clamped].fill(0);
-            self.first_skin_y[..bw_clamped].fill(usize::MAX);
-            self.last_skin_y[..bw_clamped].fill(0);
-
-            for gy in cand.min_gy..=cand.max_gy {
-                let y_off = gy - cand.min_gy;
-                if y_off >= MAX_GRID_H {
-                    continue;
-                }
-                let row = gy * grid_w;
-                for gx in cand.min_gx..=cand.max_gx {
-                    let x_off = gx - cand.min_gx;
-                    if x_off >= MAX_GRID_W {
-                        continue;
-                    }
-                    if self.filtered_mask[row + gx] == 1 {
-                        if self.first_skin_x[y_off] == usize::MAX {
-                            self.first_skin_x[y_off] = x_off;
-                        }
-                        self.last_skin_x[y_off] = x_off;
-
-                        if self.first_skin_y[x_off] == usize::MAX {
-                            self.first_skin_y[x_off] = y_off;
-                        }
-                        self.last_skin_y[x_off] = y_off;
-                    }
-                }
-            }
-
+            // Detect true topological enclosed hole via interior border flood-fill (zero allocs,
+            // reusing `self.visited` & `self.queue`): exterior concavities, finger gaps, and
+            // edge shadows reach the bounding-box border and are excluded from hole counts.
             let mut enclosed_hole_cells = 0usize;
             if bw >= 4 && bh >= 4 {
-                for gy in (cand.min_gy + 1)..cand.max_gy {
-                    let y_off = gy - cand.min_gy;
-                    if y_off >= MAX_GRID_H {
-                        continue;
-                    }
-                    let first_x = self.first_skin_x[y_off];
-                    let last_x = self.last_skin_x[y_off];
-                    if first_x == usize::MAX || first_x >= last_x {
-                        continue;
-                    }
+                for gy in cand.min_gy..=cand.max_gy {
+                    let row = gy * grid_w;
+                    self.visited[row + cand.min_gx..=row + cand.max_gx].fill(false);
+                }
+                self.queue.clear();
 
+                // Seed BFS with all non-skin cells on the 4 borders of the candidate bounding box.
+                for gx in cand.min_gx..=cand.max_gx {
+                    let top_idx = cand.min_gy * grid_w + gx;
+                    if self.filtered_mask[top_idx] == 0 && !self.visited[top_idx] {
+                        self.visited[top_idx] = true;
+                        self.queue.push(top_idx);
+                    }
+                    let bot_idx = cand.max_gy * grid_w + gx;
+                    if self.filtered_mask[bot_idx] == 0 && !self.visited[bot_idx] {
+                        self.visited[bot_idx] = true;
+                        self.queue.push(bot_idx);
+                    }
+                }
+                for gy in (cand.min_gy + 1)..cand.max_gy {
+                    let left_idx = gy * grid_w + cand.min_gx;
+                    if self.filtered_mask[left_idx] == 0 && !self.visited[left_idx] {
+                        self.visited[left_idx] = true;
+                        self.queue.push(left_idx);
+                    }
+                    let right_idx = gy * grid_w + cand.max_gx;
+                    if self.filtered_mask[right_idx] == 0 && !self.visited[right_idx] {
+                        self.visited[right_idx] = true;
+                        self.queue.push(right_idx);
+                    }
+                }
+
+                let mut head = 0usize;
+                while head < self.queue.len() {
+                    let curr = self.queue[head];
+                    head += 1;
+                    let cy = curr / grid_w;
+                    let cx = curr % grid_w;
+
+                    if cx > cand.min_gx {
+                        let n = curr - 1;
+                        if self.filtered_mask[n] == 0 && !self.visited[n] {
+                            self.visited[n] = true;
+                            self.queue.push(n);
+                        }
+                    }
+                    if cx < cand.max_gx {
+                        let n = curr + 1;
+                        if self.filtered_mask[n] == 0 && !self.visited[n] {
+                            self.visited[n] = true;
+                            self.queue.push(n);
+                        }
+                    }
+                    if cy > cand.min_gy {
+                        let n = curr - grid_w;
+                        if self.filtered_mask[n] == 0 && !self.visited[n] {
+                            self.visited[n] = true;
+                            self.queue.push(n);
+                        }
+                    }
+                    if cy < cand.max_gy {
+                        let n = curr + grid_w;
+                        if self.filtered_mask[n] == 0 && !self.visited[n] {
+                            self.visited[n] = true;
+                            self.queue.push(n);
+                        }
+                    }
+                }
+
+                for gy in (cand.min_gy + 1)..cand.max_gy {
                     let row = gy * grid_w;
                     for gx in (cand.min_gx + 1)..cand.max_gx {
-                        let x_off = gx - cand.min_gx;
-                        if x_off >= MAX_GRID_W {
-                            continue;
-                        }
-                        let first_y = self.first_skin_y[x_off];
-                        let last_y = self.last_skin_y[x_off];
-                        if first_y == usize::MAX || first_y >= last_y {
-                            continue;
-                        }
-
-                        if self.filtered_mask[row + gx] == 0
-                            && x_off > first_x
-                            && x_off < last_x
-                            && y_off > first_y
-                            && y_off < last_y
-                        {
+                        let idx = row + gx;
+                        if self.filtered_mask[idx] == 0 && !self.visited[idx] {
                             enclosed_hole_cells += 1;
                         }
                     }
@@ -577,33 +619,9 @@ impl GestureDetector {
                     .clamp(0.0, 1.0);
                 gesture = HandGesture::OpenPalm;
             }
-            // 3. Shaka / Hang Loose (🤙)
-            // Thumb and Pinky extended on opposite lateral edges, middle fingers folded
-            // Wide/square aspect 0.55..1.60, 2 peaks with one at left edge and one at right edge
-            else if (0.55..=1.65).contains(&aspect)
-                && lower_fill >= 0.28
-                && peaks == 2
-                && peak_pos[0] <= (bw * 35) / 100
-                && peak_pos[1] >= (bw * 65) / 100
-                && (peak_pos[1] - peak_pos[0]) >= (bw * 40) / 100
-            {
-                let min_peak = peak_val[0].min(peak_val[1]);
-                let mut min_valley = u16::MAX;
-                for vx in peak_pos[0]..=peak_pos[1] {
-                    min_valley = min_valley.min(self.proj_x[vx]);
-                }
-                // Middle fingers folded -> valley in center
-                if min_valley <= (min_peak * 3 / 4).max(1) {
-                    let span_score =
-                        ((peak_pos[1] - peak_pos[0]) as f32 / bw as f32).clamp(0.0, 1.0);
-                    let valley_score = 1.0 - (min_valley as f32 / min_peak.max(1) as f32);
-                    confidence = (span_score * 0.5 + valley_score * 0.5).clamp(0.0, 1.0);
-                    gesture = HandGesture::ShakaCall;
-                }
-            }
-            // 4. Peace / V-Sign (✌)
-            // Tall aspect ratio 1.05..3.50, exactly 2 peaks in upper section with gap and deep valley
-            else if (1.05..=3.50).contains(&aspect)
+            // 3. Peace / V-Sign (✌) — checked BEFORE ShakaCall so natural upright V-signs
+            //    (aspect >= 1.15) are never stolen by ShakaCall.
+            else if (1.15..=3.50).contains(&aspect)
                 && (0.15..=0.88).contains(&fill)
                 && lower_fill >= 0.25
                 && peaks == 2
@@ -620,6 +638,28 @@ impl GestureDetector {
                     let aspect_score = (1.0 - ((aspect - 2.0).abs() / 2.0)).clamp(0.2, 1.0);
                     confidence = (valley_score * 0.6 + aspect_score * 0.4).clamp(0.0, 1.0);
                     gesture = HandGesture::PeaceV;
+                }
+            }
+            // 4. Shaka / Hang Loose (🤙)
+            // Wide/lateral spread (aspect 0.50..=1.15), thumb & pinky on opposite outer edges
+            else if (0.50..=1.15).contains(&aspect)
+                && lower_fill >= 0.28
+                && peaks == 2
+                && peak_pos[0] <= (bw * 30) / 100
+                && peak_pos[1] >= (bw * 70) / 100
+                && (peak_pos[1] - peak_pos[0]) >= (bw * 50) / 100
+            {
+                let min_peak = peak_val[0].min(peak_val[1]);
+                let mut min_valley = u16::MAX;
+                for vx in peak_pos[0]..=peak_pos[1] {
+                    min_valley = min_valley.min(self.proj_x[vx]);
+                }
+                if min_valley <= (min_peak * 3 / 4).max(1) {
+                    let span_score =
+                        ((peak_pos[1] - peak_pos[0]) as f32 / bw as f32).clamp(0.0, 1.0);
+                    let valley_score = 1.0 - (min_valley as f32 / min_peak.max(1) as f32);
+                    confidence = (span_score * 0.5 + valley_score * 0.5).clamp(0.0, 1.0);
+                    gesture = HandGesture::ShakaCall;
                 }
             }
             // 5. Thumbs Up (👍)
@@ -659,22 +699,27 @@ impl GestureDetector {
             }
         }
 
-        // 5. Debouncing and rising-edge trigger logic with refractory cooldown
+        // 5. Wall-clock millisecond debouncing and rising-edge trigger with refractory cooldown
         let mut triggered = false;
-        if best_gesture != HandGesture::None && best_conf >= 0.30 {
+        if self.cooldown_remaining_ms > 0 {
+            // Do not accumulate hold time while in refractory cooldown so a continuously held
+            // hand requires a fresh `debounce_ms` hold after cooldown expires.
+            self.held_ms = 0;
+        } else if best_gesture != HandGesture::None && best_conf >= 0.30 {
             if best_gesture == self.current_candidate {
-                self.consecutive_count += 1;
+                self.held_ms = self.held_ms.saturating_add(dt_ms);
             } else {
                 self.current_candidate = best_gesture;
-                self.consecutive_count = 1;
+                self.held_ms = dt_ms;
             }
 
-            if self.consecutive_count >= self.debounce_frames && self.cooldown_remaining == 0 {
+            if self.held_ms >= self.debounce_ms {
                 triggered = true;
-                self.cooldown_remaining = self.cooldown_frames;
+                self.cooldown_remaining_ms = self.cooldown_ms;
+                self.held_ms = 0;
             }
         } else {
-            self.consecutive_count = 0;
+            self.held_ms = 0;
             self.current_candidate = HandGesture::None;
         }
 
@@ -698,6 +743,19 @@ pub fn detect_gesture(
     face: Option<FaceRect>,
 ) -> GestureEvent {
     detector.detect(bgra, width, height, face)
+}
+
+/// Standalone wall-clock millisecond hand gesture detection function with zero hot-path allocations.
+#[inline]
+pub fn detect_gesture_with_dt(
+    detector: &mut GestureDetector,
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+    face: Option<FaceRect>,
+    dt_ms: u32,
+) -> GestureEvent {
+    detector.detect_with_dt(bgra, width, height, face, dt_ms)
 }
 
 #[cfg(test)]
@@ -920,27 +978,32 @@ mod tests {
     #[test]
     fn gesture_detector_cooldown_prevents_rapid_fire() {
         let mut detector = GestureDetector::new();
-        detector.debounce_frames = 2;
-        detector.cooldown_frames = 10;
+        detector.debounce_ms = 200;
+        detector.cooldown_ms = 1000;
 
         let (w, h) = (320, 240);
         let mut bgra = make_background(w, h);
         draw_skin_rect(&mut bgra, w, 140, 180, 130, 180);
         draw_skin_rect(&mut bgra, w, 154, 166, 60, 130);
 
-        // Frame 1: debounce count 1
-        let ev1 = detector.detect(&bgra, w, h, None);
+        // 100 ms: not yet at 200 ms debounce
+        let ev1 = detector.detect_with_dt(&bgra, w, h, None, 100);
         assert!(!ev1.triggered);
 
-        // Frame 2: debounce count 2 -> triggers!
-        let ev2 = detector.detect(&bgra, w, h, None);
+        // 200 ms: triggers!
+        let ev2 = detector.detect_with_dt(&bgra, w, h, None, 100);
         assert!(ev2.triggered);
 
-        // Frame 3..10: cooldown active -> must not trigger
-        for _ in 0..8 {
-            let ev = detector.detect(&bgra, w, h, None);
+        // Next 900 ms: cooldown active -> must not trigger
+        for _ in 0..9 {
+            let ev = detector.detect_with_dt(&bgra, w, h, None, 100);
             assert!(!ev.triggered);
         }
+
+        // After cooldown expires + full debounce, it may trigger again.
+        let _ = detector.detect_with_dt(&bgra, w, h, None, 100);
+        let ev_again = detector.detect_with_dt(&bgra, w, h, None, 100);
+        assert!(ev_again.triggered);
     }
 
     #[test]
@@ -953,7 +1016,7 @@ mod tests {
             let _ = detector.detect(&bgra, w, h, None);
         }
         assert!(detector.queue.capacity() <= MAX_GRID_CELLS);
-        assert!(detector.candidates.capacity() <= 32);
+        assert!(detector.candidates.capacity() <= MAX_HAND_CANDIDATES);
     }
 
     #[test]
@@ -1006,27 +1069,83 @@ mod tests {
     }
 
     #[test]
-    fn gesture_detector_default_debounce_prevents_short_burst_trigger() {
+    fn gesture_detector_open_concavity_does_not_false_trigger_pinch_ok() {
         let mut detector = GestureDetector::new();
-        assert!(detector.debounce_frames >= 6);
+        let (w, h) = (320, 240);
+        let mut bgra = make_background(w, h);
+
+        // Deep C-shaped concavity (open on the right edge) that previously fooled
+        // bounding-box min/max hole checks into firing PinchOk.
+        draw_skin_rect(&mut bgra, w, 130, 190, 100, 114); // top bar
+        draw_skin_rect(&mut bgra, w, 130, 144, 100, 175); // left spine
+        draw_skin_rect(&mut bgra, w, 130, 190, 160, 175); // bottom bar
+
+        let ev = detector.detect(&bgra, w, h, None);
+        assert_ne!(
+            ev.gesture,
+            HandGesture::PinchOk,
+            "open concavity connected to border must never trigger PinchOk"
+        );
+    }
+
+    #[test]
+    fn gesture_detector_natural_spread_peace_v_is_not_stolen_by_shaka() {
+        let mut detector = GestureDetector::new();
+        let (w, h) = (320, 240);
+        let mut bgra = make_background(w, h);
+
+        // Natural spread V-sign: aspect ~1.40, fingers spread near outer edges.
+        draw_skin_rect(&mut bgra, w, 130, 190, 130, 175); // palm (w=61)
+        draw_skin_rect(&mut bgra, w, 130, 144, 90, 130); // left spread finger
+        draw_skin_rect(&mut bgra, w, 176, 190, 90, 130); // right spread finger
+
+        let ev = detector.detect(&bgra, w, h, None);
+        assert_eq!(
+            ev.gesture,
+            HandGesture::PeaceV,
+            "natural spread V-sign (aspect ~1.4) must classify as PeaceV, not ShakaCall"
+        );
+    }
+
+    #[test]
+    fn gesture_detector_wall_clock_debounce_is_framerate_independent() {
         let (w, h) = (320, 240);
         let mut bgra = make_background(w, h);
         draw_skin_rect(&mut bgra, w, 140, 180, 130, 180);
         draw_skin_rect(&mut bgra, w, 154, 166, 60, 130);
 
-        for _ in 0..5 {
-            let ev = detector.detect(&bgra, w, h, None);
-            assert!(!ev.triggered, "must not trigger before debounce_frames");
+        // At 60 FPS (16 ms/frame), 500 ms requires 32 frames, never hair-triggering at 7 frames (112 ms).
+        let mut det60 = GestureDetector::new();
+        assert_eq!(det60.debounce_ms, 500);
+        assert_eq!(det60.cooldown_ms, 1500);
+        for _ in 0..30 {
+            assert!(
+                !det60.detect_with_dt(&bgra, w, h, None, 16).triggered,
+                "60 FPS must not trigger before 500 ms"
+            );
         }
-        let mut triggered = false;
+        let mut triggered_60 = false;
         for _ in 0..4 {
-            if detector.detect(&bgra, w, h, None).triggered {
-                triggered = true;
+            if det60.detect_with_dt(&bgra, w, h, None, 16).triggered {
+                triggered_60 = true;
             }
         }
-        assert!(
-            triggered,
-            "should trigger once debounce threshold is reached"
-        );
+        assert!(triggered_60, "60 FPS must trigger once >= 500 ms elapses");
+
+        // At 30 FPS (33 ms/frame), 500 ms requires 16 frames.
+        let mut det30 = GestureDetector::new();
+        for _ in 0..14 {
+            assert!(
+                !det30.detect_with_dt(&bgra, w, h, None, 33).triggered,
+                "30 FPS must not trigger before 500 ms"
+            );
+        }
+        let mut triggered_30 = false;
+        for _ in 0..3 {
+            if det30.detect_with_dt(&bgra, w, h, None, 33).triggered {
+                triggered_30 = true;
+            }
+        }
+        assert!(triggered_30, "30 FPS must trigger once >= 500 ms elapses");
     }
 }
