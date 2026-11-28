@@ -328,15 +328,29 @@ pub fn pairing_stage_with_context(
                     .justify_center()
                     .gap(px(Space::MD))
                     .children(networks.iter().enumerate().map(|(index, host)| {
-                        div()
-                            .id(gpui::ElementId::Name(gpui::SharedString::from(format!(
-                                "pairing-net-{index}"
-                            ))))
+                        let key = format!("pairing-net-{index}");
+                        let mut net_el = div()
+                            .id(gpui::ElementId::Name(gpui::SharedString::from(key.clone())))
+                            .key_context("Control")
+                            .rounded(px(Radius::SM))
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus(|s| s.border_color(crate::theme::Accent::HOVER))
                             .cursor_pointer()
                             .on_click(move |_event, _window, _cx| {
                                 crate::views::effects::push_effect(
                                     crate::views::effects::SideEffect::SelectPairingNetwork(index),
                                 );
+                            })
+                            .on_key_down(move |ev, _window, cx| {
+                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                    crate::views::effects::push_effect(
+                                        crate::views::effects::SideEffect::SelectPairingNetwork(
+                                            index,
+                                        ),
+                                    );
+                                    cx.stop_propagation();
+                                }
                             })
                             .child(chip(
                                 host.clone(),
@@ -345,8 +359,12 @@ pub fn pairing_stage_with_context(
                                 } else {
                                     Tone::Neutral
                                 },
-                            ))
-                            .into_any_element()
+                            ));
+                        if let Some(ctx) = focus.as_deref_mut() {
+                            let (handle, idx) = ctx.acquire(&key);
+                            net_el = net_el.track_focus(&handle).tab_index(idx);
+                        }
+                        net_el.into_any_element()
                     })),
             )
             .child(
@@ -578,6 +596,29 @@ pub(crate) fn clean_gesture_text(raw: &str) -> String {
         .to_string()
 }
 
+/// Resolves the live gesture feedback label shown on the stage, preventing
+/// stale `gesture_action` strings from shadowing newer live gestures once their
+/// transient toast has expired.
+pub(crate) fn resolved_gesture_chip_label(state: &AppState) -> Option<String> {
+    if let Some(action) = &state.gesture_action {
+        if state.toast.as_ref() == Some(action) {
+            let cleaned = clean_gesture_text(action);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    state.active_gesture.and_then(|gesture| match gesture {
+        phonecam_media::HandGesture::OpenPalm => Some("Palm: Lock tracking".to_string()),
+        phonecam_media::HandGesture::PeaceV => Some("V-Sign: Zoom 2.0x".to_string()),
+        phonecam_media::HandGesture::IndexPoint => Some("Index: 1.5x zoom".to_string()),
+        phonecam_media::HandGesture::ShakaCall => Some("Shaka: Reset framing".to_string()),
+        phonecam_media::HandGesture::PinchOk => Some("Pinch: 2.2x macro".to_string()),
+        phonecam_media::HandGesture::ThumbsUp => Some("Thumbs up: Confirmed".to_string()),
+        phonecam_media::HandGesture::None => None,
+    })
+}
+
 /// Renders visual feedback toast/chip on the stage when gestures are detected
 /// or face tracking is locked.
 pub fn stage_gesture_feedback(state: &AppState) -> AnyElement {
@@ -587,35 +628,8 @@ pub fn stage_gesture_feedback(state: &AppState) -> AnyElement {
         chips.push(chip("Tracking locked", Tone::Warn));
     }
 
-    if let Some(action) = &state.gesture_action {
-        if state.toast.as_ref() == Some(action) || state.active_gesture.is_some() {
-            let cleaned = clean_gesture_text(action);
-            if !cleaned.is_empty() {
-                chips.push(chip(cleaned, Tone::Ok));
-            }
-        }
-    } else if let Some(gesture) = state.active_gesture {
-        match gesture {
-            phonecam_media::HandGesture::OpenPalm => {
-                chips.push(chip("Palm: Lock tracking", Tone::Ok));
-            }
-            phonecam_media::HandGesture::PeaceV => {
-                chips.push(chip("V-Sign: Zoom 2.0x", Tone::Ok));
-            }
-            phonecam_media::HandGesture::IndexPoint => {
-                chips.push(chip("Index: 1.5x zoom", Tone::Ok));
-            }
-            phonecam_media::HandGesture::ShakaCall => {
-                chips.push(chip("Shaka: Reset framing", Tone::Ok));
-            }
-            phonecam_media::HandGesture::PinchOk => {
-                chips.push(chip("Pinch: 2.2x macro", Tone::Ok));
-            }
-            phonecam_media::HandGesture::ThumbsUp => {
-                chips.push(chip("Thumbs up: Confirmed", Tone::Ok));
-            }
-            phonecam_media::HandGesture::None => {}
-        }
+    if let Some(label) = resolved_gesture_chip_label(state) {
+        chips.push(chip(label, Tone::Ok));
     }
 
     if chips.is_empty() {
@@ -633,6 +647,17 @@ pub fn stage_gesture_feedback(state: &AppState) -> AnyElement {
         .gap(px(Space::SM))
         .children(chips)
         .into_any_element()
+}
+
+/// Color-codes live HUD latency: >250ms Danger red, >100ms Amber warn, else neutral body.
+pub(crate) fn hud_latency_color(ms: f64) -> gpui::Hsla {
+    if ms > 250.0 {
+        Status::DANGER_TEXT
+    } else if ms > 100.0 {
+        Status::WARN
+    } else {
+        Text::BODY
+    }
 }
 
 /// Sleek floating translucent bottom studio HUD pill bar rendered over the
@@ -653,30 +678,56 @@ pub fn live_studio_hud(
         .map(|c| c.stats.latency_ms)
         .filter(|ms| *ms > 0.0);
 
-    let mut metrics_parts: Vec<String> = Vec::new();
+    let mut metric_els: Vec<AnyElement> = Vec::new();
+    let push_sep = |els: &mut Vec<AnyElement>| {
+        if !els.is_empty() {
+            els.push(div().text_color(Text::MUTED).child("·").into_any_element());
+        }
+    };
     if fps > 0.0 {
-        metrics_parts.push(format!("{fps:.1} fps"));
+        metric_els.push(
+            div()
+                .text_color(Text::BODY)
+                .child(format!("{fps:.1} fps"))
+                .into_any_element(),
+        );
     }
     if let Some((w, h)) = state.frame_size {
-        metrics_parts.push(format!("{w}x{h}"));
+        push_sep(&mut metric_els);
+        metric_els.push(
+            div()
+                .text_color(Text::BODY)
+                .child(format!("{w}x{h}"))
+                .into_any_element(),
+        );
     }
     if let Some(ms) = rtt {
-        metrics_parts.push(format!("{ms:.0} ms"));
+        push_sep(&mut metric_els);
+        metric_els.push(
+            div()
+                .text_color(hud_latency_color(ms))
+                .font_weight(if ms > 100.0 {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .child(format!("{ms:.0} ms"))
+                .into_any_element(),
+        );
     }
     if state.settings.output_rotation != 0 {
-        metrics_parts.push(format!("{}°", state.settings.output_rotation));
+        push_sep(&mut metric_els);
+        metric_els.push(
+            div()
+                .text_color(Text::BODY)
+                .child(format!("{}°", state.settings.output_rotation))
+                .into_any_element(),
+        );
     }
-    let metrics_text = if metrics_parts.is_empty() {
-        "Live".to_string()
-    } else {
-        metrics_parts.join(" · ")
-    };
-
-    let status_tone = if preview_failed { Tone::Warn } else { Tone::Ok };
-    let status_label = if preview_failed { "No preview" } else { "Live" };
 
     let hud_btn = |id: &'static str,
                    label: &'static str,
+                   tip: &'static str,
                    selected: bool,
                    danger: bool,
                    focus: Option<&mut FocusContext<'_>>,
@@ -689,43 +740,38 @@ pub fn live_studio_hud(
         };
         btn = btn
             .id(id)
+            .tooltip(tip)
             .focus_with(focus, id)
             .on_click(move |w, cx| on_click(w, cx));
         btn.into_any_element()
     };
 
-    let bar = div()
+    let mut bar = div()
+        .max_w_full()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
+        .justify_center()
         .gap(px(Space::MD))
-        .rounded(px(Radius::PILL))
+        .rounded(px(Radius::LG))
         .border_1()
-        .border_color(SHELL.control_border.alpha(0.85))
-        .bg(SHELL.stage.alpha(0.86))
-        .px(px(12.0))
-        .py(px(6.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(Space::MD))
-                .pl(px(Space::SM))
-                .pr(px(Space::MD))
-                .child(crate::views::widgets::status_dot(status_tone))
-                .child(
-                    div()
-                        .font(Fonts::sans())
-                        .text_size(px(Type::XS))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(status_tone.fg())
-                        .child(status_label),
-                ),
-        )
+        .border_color(SHELL.control_border.alpha(0.9))
+        .bg(SHELL.stage.alpha(0.88))
+        .px(px(10.0))
+        .py(px(5.0));
+
+    // Only surface a status indicator on the HUD when preview decoding failed;
+    // the top bar owns the single "Live" status headline.
+    if preview_failed {
+        bar = bar.child(chip("No preview", Tone::Warn));
+    }
+
+    bar = bar
         .child(hud_btn(
             "hud-stop-stream",
             "Stop",
+            "Stop (Space)",
             false,
             true,
             focus.as_deref_mut(),
@@ -734,6 +780,7 @@ pub fn live_studio_hud(
         .child(hud_btn(
             "hud-mirror",
             if mirror { "Mirrored" } else { "Mirror" },
+            "Flip horizontally",
             mirror,
             false,
             focus.as_deref_mut(),
@@ -741,7 +788,8 @@ pub fn live_studio_hud(
         ))
         .child(hud_btn(
             "hud-rotate",
-            "Rotate 90°",
+            "90°",
+            "Rotate 90° clockwise",
             state.settings.output_rotation != 0,
             false,
             focus.as_deref_mut(),
@@ -750,119 +798,50 @@ pub fn live_studio_hud(
         .child(hud_btn(
             "hud-focus",
             if focus_preview { "Exit Focus" } else { "Focus" },
+            if focus_preview {
+                "Exit Focus (F11 / Esc)"
+            } else {
+                "Focus (F11)"
+            },
             focus_preview,
             false,
             focus,
             Box::new(|_w, _cx| push_effect(SideEffect::ToggleFocusPreview)),
-        ))
-        .child(
-            div()
-                .flex_shrink_0()
-                .w(px(1.0))
-                .h(px(18.0))
-                .bg(SHELL.control_border),
-        )
-        .child(
-            div()
-                .px(px(Space::MD))
-                .font(numeric_font(Fonts::MONO))
-                .text_size(px(Type::TWO_XS))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(Text::BODY)
-                .child(metrics_text),
-        );
+        ));
+
+    if !metric_els.is_empty() {
+        bar = bar
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(1.0))
+                    .h(px(18.0))
+                    .bg(SHELL.control_border),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(Space::SM))
+                    .px(px(Space::SM))
+                    .font(numeric_font(Fonts::MONO))
+                    .text_size(px(Type::XS))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .children(metric_els),
+            );
+    }
 
     div()
         .absolute()
-        .bottom(px(14.0))
+        .bottom(px(12.0))
         .left(px(0.0))
         .right(px(0.0))
         .flex()
         .flex_row()
         .justify_center()
-        .px(px(16.0))
+        .px(px(12.0))
         .child(bar)
-        .into_any_element()
-}
-
-/// The telemetry strip, inside the frame's bottom edge.
-pub fn telemetry(
-    device_name: Option<String>,
-    preview_failed: bool,
-    frame_size: Option<(u32, u32)>,
-    core_fps: f64,
-    local_latency_ms: Option<f64>,
-    rotation: u32,
-) -> AnyElement {
-    let mut left = div()
-        .flex()
-        .flex_row()
-        .min_w(px(0.0))
-        .items_center()
-        .gap(px(Space::MD))
-        .rounded(px(Radius::PILL))
-        .border_1()
-        .border_color(SHELL.control_border.alpha(0.7))
-        .bg(SHELL.stage.alpha(0.85))
-        .px(px(Space::XL))
-        .py(px(Space::SM));
-
-    left = left.child(if preview_failed {
-        chip("No preview", Tone::Warn)
-    } else {
-        chip("Live", Tone::Ok)
-    });
-    if let Some(name) = device_name {
-        left = left.child(
-            div()
-                .min_w(px(0.0))
-                .truncate()
-                .font(Fonts::sans())
-                .text_size(px(Type::TWO_XS))
-                .text_color(Text::BODY)
-                .child(name),
-        );
-    }
-
-    let mut right = div()
-        .flex()
-        .flex_row()
-        .flex_shrink_0()
-        .items_center()
-        .gap(px(Space::XL))
-        .rounded(px(Radius::PILL))
-        .border_1()
-        .border_color(SHELL.control_border.alpha(0.7))
-        .bg(SHELL.stage.alpha(0.85))
-        .px(px(Space::XL))
-        .py(px(Space::SM))
-        .font(numeric_font(Fonts::MONO))
-        .text_size(px(Type::TWO_XS))
-        .text_color(Text::BODY);
-
-    if let Some((w, h)) = frame_size {
-        right = right.child(format!("{w}x{h}"));
-    }
-    if core_fps > 0.0 {
-        right = right.child(format!("{core_fps:.1} fps"));
-    }
-    if let Some(ms) = local_latency_ms.filter(|ms| *ms > 0.0) {
-        right = right.child(format!("{ms:.0} ms"));
-    }
-    if rotation != 0 {
-        right = right.child(format!("{rotation}°"));
-    }
-
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(Space::LG))
-        .px(px(Space::PAD))
-        .pb(px(Space::PAD))
-        .child(left)
-        .child(right)
         .into_any_element()
 }
 
@@ -1350,5 +1329,34 @@ mod tests {
         });
         let pairing = stage_content(&pairing_state, 0);
         let _compact = pairing_stage_with_context(&pairing, None, 680.0, None);
+    }
+
+    #[test]
+    fn stale_gesture_action_does_not_shadow_new_live_gesture() {
+        let mut state = AppState::default();
+        state.gesture_action = Some("Old: 2.0x Zoom".into());
+        state.toast = None; // Toast has expired
+        state.active_gesture = Some(phonecam_media::HandGesture::OpenPalm);
+
+        assert_eq!(
+            resolved_gesture_chip_label(&state).as_deref(),
+            Some("Palm: Lock tracking")
+        );
+
+        // When toast is still active for that action, it takes priority.
+        state.toast = Some("Old: 2.0x Zoom".into());
+        assert_eq!(
+            resolved_gesture_chip_label(&state).as_deref(),
+            Some("Old: 2.0x Zoom")
+        );
+    }
+
+    #[test]
+    fn hud_latency_color_flags_warn_and_danger_thresholds() {
+        assert_eq!(hud_latency_color(42.0), Text::BODY);
+        assert_eq!(hud_latency_color(100.0), Text::BODY);
+        assert_eq!(hud_latency_color(150.0), Status::WARN);
+        assert_eq!(hud_latency_color(250.0), Status::WARN);
+        assert_eq!(hud_latency_color(260.0), Status::DANGER_TEXT);
     }
 }

@@ -24,6 +24,29 @@ thread_local! {
     static ACTIVE_SLIDER_DRAG: RefCell<Option<SharedString>> = const { RefCell::new(None) };
 }
 
+/// Shared GPUI tooltip view for hover hints and shortcut labels.
+pub(crate) struct TooltipText(pub SharedString);
+
+impl gpui::Render for TooltipText {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .rounded(px(Radius::SM))
+            .border_1()
+            .border_color(SHELL.control_border)
+            .bg(SHELL.raised)
+            .px(px(Space::MD))
+            .py(px(Space::SM))
+            .font(Fonts::sans())
+            .text_size(px(Type::XS))
+            .text_color(Text::PRIMARY)
+            .child(self.0.clone())
+    }
+}
+
 /// Focus handle + sequential tab-index helper passed during view rendering.
 pub struct FocusContext<'a> {
     handles: &'a mut std::collections::HashMap<String, gpui::FocusHandle>,
@@ -198,8 +221,8 @@ pub fn field(
                 .children(hint.map(|hint| {
                     div()
                         .flex_shrink_0()
-                        .font(Fonts::sans())
-                        .text_size(px(Type::TWO_XS))
+                        .font(numeric_font(Fonts::SANS))
+                        .text_size(px(Type::XS))
                         .text_color(Text::MUTED)
                         .child(hint)
                 })),
@@ -277,6 +300,7 @@ pub struct Button {
     disabled: bool,
     selected: bool,
     full_width: bool,
+    tooltip: Option<SharedString>,
     on_click: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
     focus_handle: Option<gpui::FocusHandle>,
     tab_index: Option<isize>,
@@ -291,6 +315,7 @@ impl Button {
             disabled: false,
             selected: false,
             full_width: false,
+            tooltip: None,
             on_click: None,
             focus_handle: None,
             tab_index: None,
@@ -336,6 +361,11 @@ impl Button {
 
     pub fn full_width(mut self) -> Self {
         self.full_width = true;
+        self
+    }
+
+    pub fn tooltip(mut self, tip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tip.into());
         self
     }
 
@@ -441,6 +471,13 @@ impl IntoElement for Button {
             element = element.w_full();
         }
 
+        if let Some(tip) = self.tooltip {
+            element = element.tooltip(move |_window, cx| {
+                let text = tip.clone();
+                cx.new(|_| TooltipText(text)).into()
+            });
+        }
+
         if self.disabled {
             element = element.opacity(0.4).cursor_default();
         } else {
@@ -449,7 +486,7 @@ impl IntoElement for Button {
                 .cursor_pointer()
                 .hover(move |style| style.border_color(hover_border).bg(hover_bg))
                 .active(|style| style.opacity(0.85))
-                .focus(|style| style.border_2().border_color(Accent::DEFAULT));
+                .focus(|style| style.border_color(Accent::HOVER));
 
             if let Some(ref handle) = self.focus_handle {
                 element = element.track_focus(handle);
@@ -542,7 +579,7 @@ pub fn key_value(
                 .min_w(px(0.0))
                 .truncate()
                 .font(Fonts::sans())
-                .text_size(px(Type::TWO_XS))
+                .text_size(px(Type::XS))
                 .text_color(Text::MUTED)
                 .child(label.into()),
         )
@@ -715,7 +752,7 @@ impl IntoElement for Toggle {
                         div()
                             .w_full()
                             .font(Fonts::sans())
-                            .text_size(px(Type::TWO_XS))
+                            .text_size(px(Type::XS))
                             .line_height(px(Type::LINE_XS))
                             .text_color(Text::MUTED)
                             .child(detail)
@@ -750,7 +787,7 @@ impl IntoElement for Toggle {
                 .key_context("Control")
                 .cursor_pointer()
                 .hover(|style| style.bg(SHELL.hover).border_color(SHELL.control_border))
-                .focus(|style| style.border_2().border_color(Accent::DEFAULT));
+                .focus(|style| style.border_color(Accent::HOVER));
 
             if let Some(ref handle) = self.focus_handle {
                 row = row.track_focus(handle);
@@ -811,7 +848,13 @@ pub fn slider_value_from_x(
     slider_snap(min + ratio * (max - min), min, max, step)
 }
 
-/// Interactive horizontal slider supporting click, drag, scroll-wheel, and arrow keys.
+/// Whether a slider should consume a scroll-wheel gesture rather than letting
+/// the parent scroll container scroll naturally.
+pub fn should_handle_slider_scroll(shift: bool, alt: bool, is_focused: bool) -> bool {
+    shift || alt || is_focused
+}
+
+/// Interactive horizontal slider supporting click, drag, focused/modified scroll-wheel, and arrow keys.
 pub struct Slider {
     id: SharedString,
     value: f32,
@@ -993,7 +1036,7 @@ impl IntoElement for Slider {
                 .key_context("Control")
                 .cursor_pointer()
                 .hover(|s| s.border_color(SHELL.control_border))
-                .focus(|s| s.border_2().border_color(Accent::DEFAULT));
+                .focus(|s| s.border_color(Accent::HOVER));
 
             if let Some(ref handle) = self.focus_handle {
                 container = container.track_focus(handle);
@@ -1008,6 +1051,7 @@ impl IntoElement for Slider {
                 let down_id = slider_id;
                 let down_bounds = Rc::clone(&track_bounds);
                 let scroll_handler = Rc::clone(&handler);
+                let scroll_focus = self.focus_handle.clone();
                 let key_handler = Rc::clone(&handler);
 
                 container = container
@@ -1027,6 +1071,16 @@ impl IntoElement for Slider {
                         down_handler(next, window, cx);
                     })
                     .on_scroll_wheel(move |ev, window, cx| {
+                        let is_focused = scroll_focus
+                            .as_ref()
+                            .is_some_and(|handle| handle.is_focused(window));
+                        if !should_handle_slider_scroll(
+                            ev.modifiers.shift,
+                            ev.modifiers.alt,
+                            is_focused,
+                        ) {
+                            return;
+                        }
                         let dy = match ev.delta {
                             gpui::ScrollDelta::Pixels(p) => f32::from(p.y),
                             gpui::ScrollDelta::Lines(l) => l.y,
@@ -1292,5 +1346,13 @@ mod interaction_tests {
         assert!((left_edge - 1.0).abs() < 1e-4);
         let right_edge = slider_value_from_x(250.0, 100.0, 100.0, 1.0, 5.0, 0.5);
         assert!((right_edge - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn slider_scroll_wheel_requires_modifier_or_focus() {
+        assert!(!should_handle_slider_scroll(false, false, false));
+        assert!(should_handle_slider_scroll(true, false, false));
+        assert!(should_handle_slider_scroll(false, true, false));
+        assert!(should_handle_slider_scroll(false, false, true));
     }
 }

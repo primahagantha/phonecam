@@ -20,7 +20,7 @@ use crate::views::state::{
 };
 use crate::views::widgets::{
     chip, key_value, numeric_font, prose, section, status_dot, tinted_box, well, Button,
-    FocusContext, Panel, Slider, Toggle,
+    FocusContext, Panel, Slider, Toggle, TooltipText,
 };
 
 /// UI-only flags owned by `AppView` and passed into the pure panel builders.
@@ -31,6 +31,7 @@ pub struct RailUiState {
     pub usb_help_expanded: bool,
     pub labs_expanded: bool,
     pub gesture_ref_expanded: bool,
+    pub pending_zoom: Option<f32>,
 }
 
 /// Optional view callbacks wired by `AppView::render` for local UI state transitions.
@@ -42,6 +43,7 @@ pub struct PanelCallbacks {
     pub on_toggle_usb_help: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
     pub on_toggle_labs: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
     pub on_toggle_gesture_ref: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
+    pub on_set_zoom: Option<Rc<dyn Fn(f32, &mut gpui::Window, &mut gpui::App) + 'static>>,
 }
 
 /// Maps a status tone onto a widget tone.
@@ -226,7 +228,7 @@ pub fn status_strip_with_ui(
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .font(Fonts::sans())
+                .font(numeric_font(Fonts::SANS))
                 .text_size(px(Type::XS))
                 .text_color(Text::MUTED)
                 .child(detail),
@@ -279,6 +281,7 @@ pub fn status_strip_with_ui(
 
     // Updates button (small accent dot ONLY when an update is available)
     let toggle_updates_cb = callbacks.on_toggle_updates.clone();
+    let toggle_updates_key_cb = callbacks.on_toggle_updates.clone();
     let mut updates_btn = div()
         .id("top-updates-btn")
         .key_context("Control")
@@ -303,7 +306,7 @@ pub fn status_strip_with_ui(
         .py(px(5.0))
         .cursor_pointer()
         .hover(|s| s.border_color(SHELL.control_border_hover).bg(SHELL.hover))
-        .focus(|s| s.border_2().border_color(Accent::DEFAULT))
+        .focus(|s| s.border_color(Accent::HOVER))
         .font(Fonts::sans())
         .text_size(px(Type::XS))
         .font_weight(gpui::FontWeight::MEDIUM)
@@ -314,6 +317,16 @@ pub fn status_strip_with_ui(
                 cb(window, cx);
             } else {
                 push_effect(SideEffect::CheckForUpdates);
+            }
+        })
+        .on_key_down(move |ev, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                if let Some(ref cb) = toggle_updates_key_cb {
+                    cb(window, cx);
+                } else {
+                    push_effect(SideEffect::CheckForUpdates);
+                }
+                cx.stop_propagation();
             }
         });
     if has_update_available {
@@ -367,9 +380,17 @@ pub fn status_strip_with_ui(
 /* Notice bar                                                          */
 /* ------------------------------------------------------------------ */
 
-/// Compact slim alert bar. Automatically suppresses stale `PairOk` notices so
+/// Compact alert bar. Automatically suppresses stale `PairOk` notices so
 /// they can never contradict "No phone connected" or "Reconnecting".
 pub fn notice_bar(state: &AppState) -> AnyElement {
+    notice_bar_with_focus(state, None)
+}
+
+/// Interactive alert bar with multi-line wrapping and keyboard focus tracking.
+pub fn notice_bar_with_focus(
+    state: &AppState,
+    mut focus: Option<&mut FocusContext<'_>>,
+) -> AnyElement {
     if state.notices.is_empty() {
         return div().into_any_element();
     }
@@ -411,7 +432,7 @@ pub fn notice_bar(state: &AppState) -> AnyElement {
             let mut banner = div()
                 .flex()
                 .flex_row()
-                .items_center()
+                .items_start()
                 .justify_between()
                 .gap(px(Space::PAD))
                 .rounded(px(Radius::MD))
@@ -426,27 +447,35 @@ pub fn notice_bar(state: &AppState) -> AnyElement {
                         .flex_row()
                         .flex_1()
                         .min_w(px(0.0))
-                        .items_center()
+                        .items_start()
                         .gap(px(Space::LG))
-                        .child(status_dot(tone))
+                        .child(div().pt(px(5.0)).child(status_dot(tone)))
                         .child(
                             div()
-                                .flex_shrink_0()
-                                .font(Fonts::sans())
-                                .text_size(px(Type::XS))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(tone.fg())
-                                .child(notice.code.title()),
-                        )
-                        .child(
-                            div()
+                                .flex()
+                                .flex_col()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .truncate()
-                                .font(Fonts::sans())
-                                .text_size(px(Type::XS))
-                                .text_color(Text::BODY)
-                                .child(notice.code.body(&notice.values)),
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .font(Fonts::sans())
+                                        .text_size(px(Type::XS))
+                                        .line_height(px(Type::LINE_XS))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(tone.fg())
+                                        .child(notice.code.title()),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .font(Fonts::sans())
+                                        .text_size(px(Type::XS))
+                                        .line_height(px(Type::LINE_XS))
+                                        .text_color(Text::BODY)
+                                        .child(notice.code.body(&notice.values)),
+                                ),
                         ),
                 );
 
@@ -456,11 +485,13 @@ pub fn notice_bar(state: &AppState) -> AnyElement {
                 .items_center()
                 .gap(px(Space::SM));
             if let Some(action) = action {
-                actions = actions.child(action_button(action, primary, id));
+                actions = actions.child(action_button(action, primary, id, focus.as_deref_mut()));
             }
+            let dismiss_id = format!("notice-dismiss-{id}");
             actions = actions.child(
                 Button::ghost("×")
-                    .id(format!("notice-dismiss-{id}"))
+                    .id(dismiss_id.clone())
+                    .focus_with(focus.as_deref_mut(), &dismiss_id)
                     .on_click(move |_window, _cx| push_effect(SideEffect::DismissNotice(id))),
             );
             banner = banner.child(actions);
@@ -470,7 +501,12 @@ pub fn notice_bar(state: &AppState) -> AnyElement {
         .into_any_element()
 }
 
-fn action_button(action: NoticeAction, primary: bool, notice_id: u64) -> AnyElement {
+fn action_button(
+    action: NoticeAction,
+    primary: bool,
+    notice_id: u64,
+    focus: Option<&mut FocusContext<'_>>,
+) -> AnyElement {
     let label = match action {
         NoticeAction::RefreshState => "Check again",
         NoticeAction::StopStream => "Stop streaming",
@@ -486,8 +522,10 @@ fn action_button(action: NoticeAction, primary: bool, notice_id: u64) -> AnyElem
     } else {
         Button::new(label)
     };
+    let btn_id = format!("notice-action-{notice_id}");
     button
-        .id(format!("notice-action-{notice_id}"))
+        .id(btn_id.clone())
+        .focus_with(focus, &btn_id)
         .on_click(move |_window, _cx| {
             let effect = match action {
                 NoticeAction::RefreshState => SideEffect::RefreshState,
@@ -521,7 +559,7 @@ pub fn toast(message: &str) -> AnyElement {
                 .bg(SHELL.hover)
                 .px(px(Space::PAD))
                 .py(px(Space::LG))
-                .font_family(Fonts::SANS)
+                .font(Fonts::sans())
                 .text_size(px(Type::XS))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(Text::PRIMARY)
@@ -540,6 +578,14 @@ pub fn toast(message: &str) -> AnyElement {
 /// after the request expires, so the user sees the control and learns why it
 /// will not work.
 pub fn pair_request_prompt(state: &AppState) -> AnyElement {
+    pair_request_prompt_with_focus(state, None)
+}
+
+/// Interactive pairing approval prompt with keyboard focus tracking (`Esc` declines).
+pub fn pair_request_prompt_with_focus(
+    state: &AppState,
+    mut focus: Option<&mut FocusContext<'_>>,
+) -> AnyElement {
     let Some(prompt) = &state.pairing_prompt else {
         return div().into_any_element();
     };
@@ -664,6 +710,7 @@ pub fn pair_request_prompt(state: &AppState) -> AnyElement {
                                 .child(
                                     Button::danger("Don't allow")
                                         .id("pair-deny")
+                                        .focus_with(focus.as_deref_mut(), "pair-deny")
                                         .on_click(|_window, _cx| {
                                             push_effect(SideEffect::ResolvePair(false))
                                         }),
@@ -672,6 +719,7 @@ pub fn pair_request_prompt(state: &AppState) -> AnyElement {
                                     Button::primary("Allow")
                                         .id("pair-allow")
                                         .disabled(expired)
+                                        .focus_with(focus, "pair-allow")
                                         .on_click(|_window, _cx| {
                                             push_effect(SideEffect::ResolvePair(true))
                                         }),
@@ -780,10 +828,10 @@ pub fn rail_with_ui(
                                 style.text_color(Text::HEADING).bg(SHELL.hover.alpha(0.55))
                             }
                         })
-                        .focus(|style| style.border_2().border_color(Accent::DEFAULT))
+                        .focus(|style| style.border_color(Accent::HOVER))
                         .tooltip(move |_window, cx| {
                             let tip = hint_text;
-                            cx.new(|_| TooltipText(tip)).into()
+                            cx.new(|_| TooltipText(SharedString::from(tip))).into()
                         })
                         .child(entry.label())
                         .on_click(move |_event, _window, _cx| {
@@ -808,12 +856,39 @@ pub fn rail_with_ui(
     let body: Vec<AnyElement> = match tab {
         Tab::Setup => vec![
             connect_panel_with_ui(state, ui, callbacks, focus.as_deref_mut()),
-            paired_phone_panel(state),
+            paired_phone_panel_with_focus(state, focus),
         ],
         Tab::Capture => vec![capture_panel_with_ui(state, ui, callbacks, focus)],
-        Tab::Publish => vec![publish_panel(state), connection_panel(state)],
+        Tab::Publish => vec![publish_panel_with_focus(state, focus)],
         Tab::Diagnostics => vec![diagnostics_panel_with_ui(state, callbacks, focus)],
     };
+
+    let max_scroll_y = f32::from(scroll_handle.max_offset().height).max(0.0);
+    let scroll_y = (-f32::from(scroll_handle.offset().y)).clamp(0.0, max_scroll_y);
+    let scrollbar_overlay: Option<AnyElement> = (max_scroll_y > 1.0).then(|| {
+        let thumb_ratio = (1.0 / (1.0 + max_scroll_y / 420.0)).clamp(0.14, 0.72);
+        let progress = (scroll_y / max_scroll_y).clamp(0.0, 1.0);
+        let top_ratio = progress * (1.0 - thumb_ratio);
+        div()
+            .absolute()
+            .top(px(8.0))
+            .bottom(px(8.0))
+            .right(px(3.0))
+            .w(px(4.0))
+            .rounded(px(Radius::PILL))
+            .bg(SHELL.border.alpha(0.35))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .top(gpui::relative(top_ratio))
+                    .h(gpui::relative(thumb_ratio))
+                    .rounded(px(Radius::PILL))
+                    .bg(SHELL.control_border.alpha(0.85)),
+            )
+            .into_any_element()
+    });
 
     div()
         .flex()
@@ -830,47 +905,33 @@ pub fn rail_with_ui(
         .child(nav_track)
         .child(
             div()
-                .id(gpui::ElementId::Name(SharedString::from(format!(
-                    "rail-scroll-{}",
-                    tab.index()
-                ))))
+                .relative()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.0))
-                .overflow_y_scroll()
-                .track_scroll(scroll_handle)
-                .gap(px(14.0))
-                .p(px(14.0))
-                // The bottom padding is what stops the last panel being clipped
-                // by the viewport edge.
-                .pb(px(Space::RAIL_BOTTOM))
-                .children(body),
+                .child(
+                    div()
+                        .id(gpui::ElementId::Name(SharedString::from(format!(
+                            "rail-scroll-{}",
+                            tab.index()
+                        ))))
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .track_scroll(scroll_handle)
+                        .gap(px(14.0))
+                        .p(px(14.0))
+                        // The bottom padding is what stops the last panel being clipped
+                        // by the viewport edge.
+                        .pb(px(Space::RAIL_BOTTOM))
+                        .children(body),
+                )
+                .children(scrollbar_overlay),
         )
         .into_any_element()
-}
-
-/// Simple GPUI tooltip view for tab hover hints.
-struct TooltipText(&'static str);
-
-impl gpui::Render for TooltipText {
-    fn render(
-        &mut self,
-        _window: &mut gpui::Window,
-        _cx: &mut gpui::Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .rounded(px(Radius::SM))
-            .border_1()
-            .border_color(SHELL.border)
-            .bg(SHELL.raised)
-            .px(px(Space::MD))
-            .py(px(Space::SM))
-            .font(Fonts::sans())
-            .text_size(px(Type::XS))
-            .text_color(Text::PRIMARY)
-            .child(self.0)
-    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -958,7 +1019,7 @@ pub fn connect_panel_with_ui(
                         .font(Fonts::sans())
                         .text_size(px(Type::XS))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(Accent::DEFAULT)
+                        .text_color(Accent::HOVER)
                         .child("QR code ready on stage"),
                 )
                 .child(
@@ -1069,7 +1130,7 @@ pub fn connect_panel_with_ui(
             .child(
                 Toggle::new("Auto-connect on USB plug", state.settings.auto_connect_usb)
                     .id("setup-auto-connect-usb")
-                    .focus_with(focus, "setup-auto-connect-usb")
+                    .focus_with(focus.as_deref_mut(), "setup-auto-connect-usb")
                     .detail(Some(if state.settings.auto_connect_usb {
                         "Automatically bridges a plugged-in USB phone"
                     } else {
@@ -1078,6 +1139,52 @@ pub fn connect_panel_with_ui(
                     .on_change(|val, _window, _cx| push_effect(SideEffect::SetAutoConnectUsb(val)))
                     .into_element(),
             )
+            .into_any_element(),
+    );
+
+    // Companion Android APK download helper for first-time setup
+    children.push(
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .rounded(px(Radius::MD))
+            .border_1()
+            .border_color(SHELL.border)
+            .bg(SHELL.recessed)
+            .p(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .font(Fonts::sans())
+                            .text_size(px(Type::TWO_SM))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(Text::PRIMARY)
+                            .child("Get Android App"),
+                    )
+                    .child(
+                        Button::new("Download APK")
+                            .id("setup-get-android-app")
+                            .focus_with(focus, "setup-get-android-app")
+                            .on_click(|_window, _cx| {
+                                push_effect(SideEffect::OpenUpdateUrl(
+                                    "https://github.com/primahagantha/phonecam/releases/latest"
+                                        .to_string(),
+                                ))
+                            }),
+                    ),
+            )
+            .child(prose(
+                "Need PhoneCam on your phone? Open GitHub Releases to download the latest Android APK.",
+            ))
             .into_any_element(),
     );
 
@@ -1097,7 +1204,7 @@ fn wifi_step_row(num: &'static str, text: &'static str) -> AnyElement {
                 .font(numeric_font(Fonts::SANS))
                 .text_size(px(Type::XS))
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(Accent::DEFAULT)
+                .text_color(Accent::HOVER)
                 .child(num),
         )
         .child(
@@ -1487,7 +1594,7 @@ pub fn usb_debugging_guide() -> AnyElement {
                         .flex_shrink_0()
                         .w(px(16.0))
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(Accent::DEFAULT)
+                        .text_color(Accent::HOVER)
                         .child(format!("{}.", i + 1)),
                 )
                 .child(div().flex_1().min_w(px(0.0)).child(*step))
@@ -1497,6 +1604,14 @@ pub fn usb_debugging_guide() -> AnyElement {
 
 /// The paired phone, and the way to forget it.
 pub fn paired_phone_panel(state: &AppState) -> AnyElement {
+    paired_phone_panel_with_focus(state, None)
+}
+
+/// Paired phone panel with keyboard focus tracking.
+pub fn paired_phone_panel_with_focus(
+    state: &AppState,
+    focus: Option<&mut FocusContext<'_>>,
+) -> AnyElement {
     let device = state.core.as_ref().and_then(|c| c.device.as_ref());
     let stored_id = state.settings.last_device_id.clone();
 
@@ -1581,11 +1696,14 @@ pub fn paired_phone_panel(state: &AppState) -> AnyElement {
                     )),
             )
             .child(
-                div()
-                    .mt(px(Space::LG))
-                    .child(Button::danger(format!("Forget {name}")).on_click(move |_window, _cx| {
-                        push_effect(SideEffect::ForgetDevice(target_id.clone()))
-                    })),
+                div().mt(px(Space::LG)).child(
+                    Button::danger(format!("Forget {name}"))
+                        .id("setup-forget-device")
+                        .focus_with(focus, "setup-forget-device")
+                        .on_click(move |_window, _cx| {
+                            push_effect(SideEffect::ForgetDevice(target_id.clone()))
+                        }),
+                ),
             )
             .into_any_element(),
     );
@@ -1696,7 +1814,7 @@ fn audio_vu_row(audio_level: f32, audio_enabled: bool, label: &'static str) -> A
         .into_any_element()
 }
 
-/// Hand gesture toggle and collapsible 6-gesture reference inside Labs.
+/// Hand gesture toggle and collapsible 3-gesture reference inside Labs.
 pub fn hand_gesture_guide_card(state: &AppState) -> AnyElement {
     hand_gesture_guide_card_with_ui(state, true, None, None)
 }
@@ -1714,26 +1832,25 @@ fn hand_gesture_guide_card_with_ui(
             match gesture {
                 phonecam_media::HandGesture::OpenPalm => chip("Open Palm detected", Tone::Ok),
                 phonecam_media::HandGesture::PeaceV => chip("V-Sign detected", Tone::Ok),
-                phonecam_media::HandGesture::IndexPoint => chip("Index Up detected", Tone::Ok),
-                phonecam_media::HandGesture::ShakaCall => chip("Shaka detected", Tone::Ok),
-                phonecam_media::HandGesture::PinchOk => chip("Pinch/OK detected", Tone::Ok),
-                phonecam_media::HandGesture::ThumbsUp => chip("Thumbs Up detected", Tone::Ok),
-                phonecam_media::HandGesture::None => chip("Active (6 gestures)", Tone::Ok),
+                phonecam_media::HandGesture::ShakaCall | phonecam_media::HandGesture::ThumbsUp => {
+                    chip("Reset detected", Tone::Ok)
+                }
+                _ => chip("Active (3 gestures)", Tone::Ok),
             }
         } else {
-            chip("Active (6 gestures)", Tone::Ok)
+            chip("Active (3 gestures)", Tone::Ok)
         }
     } else {
-        chip("Disabled", Tone::Neutral)
+        chip("Experimental", Tone::Neutral)
     };
 
-    let master_toggle = Toggle::new("Hand Gestures", gestures_enabled)
+    let master_toggle = Toggle::new("Hand Gestures (Experimental)", gestures_enabled)
         .id("labs-hand-gestures")
         .focus_with(focus.as_deref_mut(), "labs-hand-gestures")
         .detail(Some(if gestures_enabled {
-            "Palm Lock | V-Sign Zoom | Shaka Reset"
+            "0.5s hold · Palm Lock | Peace 2.0x | Shaka/Thumbs Reset"
         } else {
-            "Off"
+            "Off · Hold gesture clearly for 0.5s when enabled"
         }))
         .on_change(|enabled, _window, _cx| push_effect(SideEffect::SetHandGestures(enabled)))
         .into_element();
@@ -1744,7 +1861,7 @@ fn hand_gesture_guide_card_with_ui(
         action: &'static str,
         how_to: &'static str,
         camera_effect: &'static str,
-        gesture: phonecam_media::HandGesture,
+        gestures: &'static [phonecam_media::HandGesture],
     }
 
     let gesture_catalog = [
@@ -1752,49 +1869,28 @@ fn hand_gesture_guide_card_with_ui(
             badge: "5F",
             name: "Open Palm",
             action: "Lock / Unlock Tracking",
-            how_to: "Hold an open palm facing camera with all 5 fingers spread.",
+            how_to: "Hold an open palm facing camera for 0.5s with all 5 fingers spread.",
             camera_effect: "Pauses or resumes face tracking. When locked, framing stays fixed even if you move.",
-            gesture: phonecam_media::HandGesture::OpenPalm,
+            gestures: &[phonecam_media::HandGesture::OpenPalm],
         },
         GestureInfo {
             badge: "V",
             name: "Peace / V-Sign",
-            action: "Toggle Zoom (1.0x to 2.0x)",
-            how_to: "Extend index and middle fingers in a V-sign with other fingers folded in.",
-            camera_effect: "Smoothly switches digital zoom between 1.0x wide-angle and 2.0x zoomed punch-in.",
-            gesture: phonecam_media::HandGesture::PeaceV,
+            action: "Toggle 2.0x Zoom",
+            how_to: "Hold index and middle fingers in a clear V-sign for 0.5s.",
+            camera_effect: "Smoothly switches framing zoom between 1.0x wide-angle and 2.0x zoomed punch-in.",
+            gestures: &[phonecam_media::HandGesture::PeaceV],
         },
         GestureInfo {
-            badge: "1F",
-            name: "Pointing Up",
-            action: "1.5x Medium Zoom",
-            how_to: "Point index finger straight up with thumb and other fingers folded.",
-            camera_effect: "Punches in to 1.5x medium focal framing, centered on the subject.",
-            gesture: phonecam_media::HandGesture::IndexPoint,
-        },
-        GestureInfo {
-            badge: "Y",
-            name: "Shaka / Call",
-            action: "Reset Framing & Zoom (1.0x Center)",
-            how_to: "Extend thumb and pinky outward with middle 3 fingers curled in.",
-            camera_effect: "Resets digital zoom to 1.0x and recenters framing to the default center.",
-            gesture: phonecam_media::HandGesture::ShakaCall,
-        },
-        GestureInfo {
-            badge: "OK",
-            name: "Pinch / OK",
-            action: "2.2x Close-Up Macro Focus",
-            how_to: "Touch thumb and index fingertips together forming a circular ring.",
-            camera_effect: "Enters 2.2x close-up macro framing for showing notes, cards, or fine objects.",
-            gesture: phonecam_media::HandGesture::PinchOk,
-        },
-        GestureInfo {
-            badge: "UP",
-            name: "Thumbs Up",
-            action: "Confirm / Toggle Zoom",
-            how_to: "Point thumb upward with closed fist facing camera.",
-            camera_effect: "Quick affirmative trigger that toggles zoom between 1.0x and 2.0x.",
-            gesture: phonecam_media::HandGesture::ThumbsUp,
+            badge: "RST",
+            name: "Shaka / Thumbs Up",
+            action: "Reset Framing & Zoom (1.0x)",
+            how_to: "Hold a Shaka or Thumbs Up gesture clearly for 0.5s.",
+            camera_effect: "Resets digital zoom to 1.0x and recenters Auto-Framing to the default center.",
+            gestures: &[
+                phonecam_media::HandGesture::ShakaCall,
+                phonecam_media::HandGesture::ThumbsUp,
+            ],
         },
     ];
 
@@ -1827,7 +1923,7 @@ fn hand_gesture_guide_card_with_ui(
                         .text_size(px(Type::XS))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(Text::BODY)
-                        .child("Supported gestures (6)"),
+                        .child("Supported gestures (3)"),
                 )
                 .child(
                     Button::ghost(if ref_expanded {
@@ -1847,7 +1943,10 @@ fn hand_gesture_guide_card_with_ui(
 
     if ref_expanded {
         let gesture_cards = gesture_catalog.iter().map(|item| {
-            let is_detected = gestures_enabled && state.active_gesture == Some(item.gesture);
+            let is_detected = gestures_enabled
+                && state
+                    .active_gesture
+                    .is_some_and(|active| item.gestures.contains(&active));
             let border_color = if is_detected {
                 Tone::Ok.border()
             } else {
@@ -1890,7 +1989,7 @@ fn hand_gesture_guide_card_with_ui(
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .w(px(28.0))
+                                        .w(px(30.0))
                                         .h(px(24.0))
                                         .flex()
                                         .items_center()
@@ -1902,7 +2001,7 @@ fn hand_gesture_guide_card_with_ui(
                                         .font(numeric_font(Fonts::MONO))
                                         .text_size(px(Type::TWO_XS))
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(Accent::DEFAULT)
+                                        .text_color(Accent::HOVER)
                                         .child(item.badge),
                                 )
                                 .child(
@@ -1924,9 +2023,9 @@ fn hand_gesture_guide_card_with_ui(
                                             div()
                                                 .w_full()
                                                 .font(Fonts::sans())
-                                                .text_size(px(Type::TWO_XS))
+                                                .text_size(px(Type::XS))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(Accent::DEFAULT)
+                                                .text_color(Accent::HOVER)
                                                 .child(item.action),
                                         ),
                                 ),
@@ -1960,7 +2059,7 @@ fn hand_gesture_guide_card_with_ui(
 
         container = container
             .child(prose(
-                "Hold a gesture clearly in front of the camera for ~0.3s to trigger.",
+                "Hold a gesture clearly in front of the camera for 0.5s to trigger (1.5s cooldown between triggers).",
             ))
             .child(
                 div()
@@ -1995,12 +2094,20 @@ pub fn capture_panel_with_ui(
 ) -> AnyElement {
     let streaming = state.is_streaming();
     let has_device = state.has_device();
+    let phone_for_hdr = state.core.as_ref().and_then(|c| c.phone.as_ref());
     let action_control = if streaming {
-        Button::danger("Stop Camera")
-            .id("capture-stop-camera")
-            .focus_with(focus.as_deref_mut(), "capture-stop-camera")
-            .on_click(|_window, _cx| push_effect(SideEffect::StopStream))
-            .into_any_element()
+        let active_badge = match phone_for_hdr {
+            Some(p) if !p.actual_resolution.is_empty() && p.actual_fps > 0 => {
+                format!(
+                    "{} · {} fps",
+                    resolution_label_of(&p.actual_resolution),
+                    p.actual_fps
+                )
+            }
+            Some(p) if !p.actual_resolution.is_empty() => resolution_label_of(&p.actual_resolution),
+            _ => "Streaming".to_string(),
+        };
+        chip(active_badge, Tone::Ok)
     } else if has_device {
         Button::primary("Start Camera")
             .id("capture-start-camera")
@@ -2024,7 +2131,7 @@ pub fn capture_panel_with_ui(
                 id: "0".to_string(),
                 facing: phonecam_protocol::CameraFacing::Back,
                 resolutions: vec!["1920x1080".into(), "1280x720".into(), "640x480".into()],
-                fps: vec![24, 25, 30, 60],
+                fps: vec![24, 30, 60],
                 torch: true,
                 focus: true,
                 zoom: true,
@@ -2033,12 +2140,14 @@ pub fn capture_panel_with_ui(
                 min_zoom: 1.0,
                 max_zoom: 10.0,
                 orientation_degrees: 90,
+                resolution_max_fps: Default::default(),
+                high_speed_sizes: Default::default(),
             },
             phonecam_protocol::CameraCapability {
                 id: "1".to_string(),
                 facing: phonecam_protocol::CameraFacing::Front,
                 resolutions: vec!["1920x1080".into(), "1280x720".into(), "640x480".into()],
-                fps: vec![24, 25, 30],
+                fps: vec![24, 30],
                 torch: false,
                 focus: true,
                 zoom: true,
@@ -2047,6 +2156,8 @@ pub fn capture_panel_with_ui(
                 min_zoom: 1.0,
                 max_zoom: 10.0,
                 orientation_degrees: 270,
+                resolution_max_fps: Default::default(),
+                high_speed_sizes: Default::default(),
             },
         ]
     } else {
@@ -2129,6 +2240,7 @@ pub fn capture_panel_with_ui(
                         format!("{deg}°"),
                         active,
                         false,
+                        focus.as_deref_mut(),
                         move |_window, _cx| push_effect(SideEffect::SetRotation(deg)),
                     )
                 }))
@@ -2160,59 +2272,19 @@ pub fn capture_panel_with_ui(
             .unwrap_or(&[]),
         &state.settings.resolution,
     );
-    let res_detail: Option<SharedString> = if let Some(cam) = selected_cam {
-        let max_fps = cam.fps.iter().copied().max().unwrap_or(60);
-        let mut caps_str = Vec::new();
-        for r in &cam.resolutions {
-            let lbl = resolution_label_of(r);
-            let fps_cap = if lbl == "4K" || lbl == "2160p" {
-                30
-            } else {
-                max_fps
-            };
-            let entry = format!("{lbl}@{fps_cap}");
-            if !caps_str.contains(&entry) {
-                caps_str.push(entry);
-            }
-        }
-        if !caps_str.is_empty() {
-            Some(format!("Supported on selected lens: {}", caps_str.join(" · ")).into())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let res_detail: Option<SharedString> = selected_cam
+        .and_then(lens_capability_summary)
+        .map(SharedString::from);
 
     let res_hint: SharedString = phone
         .map(|p| p.actual_resolution.clone())
         .filter(|s| !s.is_empty())
-        .map(|actual| {
-            let actual_fps = phone.map(|p| p.actual_fps).unwrap_or(0);
-            if actual_fps > 0 {
-                SharedString::from(format!(
-                    "{}@{actual_fps} ({actual})",
-                    resolution_label_of(&actual)
-                ))
-            } else {
-                SharedString::from(format!("{} ({actual})", resolution_label_of(&actual)))
-            }
-        })
+        .map(|actual| SharedString::from(format!("Active: {actual}")))
         .unwrap_or_else(|| {
-            if let Some(cam) = selected_cam {
-                let base = resolution_label_of(&state.settings.resolution);
-                if base == "Auto" {
-                    SharedString::from("Auto (Dynamic)")
-                } else {
-                    let max_fps = if base == "4K" || base == "2160p" {
-                        30
-                    } else {
-                        cam.fps.iter().copied().max().unwrap_or(60)
-                    };
-                    SharedString::from(format!("{base}@{max_fps}"))
-                }
+            if state.settings.resolution == "auto" {
+                SharedString::from("Auto")
             } else {
-                SharedString::from(resolution_label_of(&state.settings.resolution))
+                SharedString::from(state.settings.resolution.clone())
             }
         });
 
@@ -2220,12 +2292,46 @@ pub fn capture_panel_with_ui(
         selected_cam.map(|c| c.fps.as_slice()).unwrap_or(&[]),
         current_fps_opt,
     );
-    let fps_hint: Option<SharedString> = if current_fps_opt.is_none() {
-        phone
-            .map(|p| p.actual_fps)
-            .filter(|&f| f > 0)
-            .map(|f| SharedString::from(format!("{f} fps")))
-            .or_else(|| Some("automatic".into()))
+    let selected_res_fps_cap =
+        selected_cam.and_then(|cam| selected_res_max_fps(cam, &state.settings.resolution));
+    let fps_60_unsupported = selected_res_fps_cap.is_some_and(|cap| cap < 60);
+    let fps_mismatch = phone.and_then(|p| {
+        if p.actual_fps > 0 {
+            if let Some(req) = current_fps_opt {
+                if p.actual_fps != req {
+                    return Some((req, p.actual_fps));
+                }
+            }
+        }
+        None
+    });
+
+    let fps_hint: Option<SharedString> = if let Some(p) = phone.filter(|p| p.actual_fps > 0) {
+        let mode_suffix = match p.actual_fps_mode.as_deref() {
+            Some("high_speed") => " (High-speed)",
+            Some("fallback") => " (Fallback)",
+            _ => "",
+        };
+        Some(SharedString::from(format!(
+            "Active: {} fps{mode_suffix}",
+            p.actual_fps
+        )))
+    } else if let Some(req) = current_fps_opt {
+        Some(SharedString::from(format!("Target: {req} fps")))
+    } else {
+        Some(SharedString::from("Auto"))
+    };
+
+    let fps_description: Option<SharedString> = if fps_60_unsupported {
+        let max_at_60 = selected_cam.and_then(highest_60fps_resolution_label);
+        Some(SharedString::from(match max_at_60 {
+            Some(tier) => format!("60 fps requires {tier} or lower on this lens."),
+            None => format!(
+                "This lens supports up to {} fps at {}.",
+                selected_res_fps_cap.unwrap_or(30),
+                resolution_label_of(&state.settings.resolution)
+            ),
+        }))
     } else {
         None
     };
@@ -2246,13 +2352,13 @@ pub fn capture_panel_with_ui(
                         .font(numeric_font(Fonts::MONO))
                         .text_size(px(Type::TITLE))
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(Accent::DEFAULT)
+                        .text_color(Accent::HOVER)
                         .child(format!("{bitrate_mbps:.1} Mbps")),
                 )
                 .child(
                     div()
                         .font(numeric_font(Fonts::SANS))
-                        .text_size(px(Type::TWO_XS))
+                        .text_size(px(Type::XS))
                         .text_color(Text::MUTED)
                         .child("1.0 to 20.0 Mbps"),
                 ),
@@ -2285,21 +2391,73 @@ pub fn capture_panel_with_ui(
                     .into_iter()
                     .map(|(bps, label, id)| {
                         let active = current_bitrate == bps;
-                        pill_button_compact(id, label, active, false, move |_window, _cx| {
-                            push_effect(SideEffect::SetVideo {
-                                fps: current_fps_opt,
-                                bitrate: bps,
-                            })
-                        })
+                        pill_button_compact(
+                            id,
+                            label,
+                            active,
+                            false,
+                            focus.as_deref_mut(),
+                            move |_window, _cx| {
+                                push_effect(SideEffect::SetVideo {
+                                    fps: current_fps_opt,
+                                    bitrate: bps,
+                                })
+                            },
+                        )
                     }),
                 ),
         )
         .into_any_element();
 
+    let mut fps_control = div().flex().flex_col().gap(px(Space::SM)).child(
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(Space::LG))
+            .children(fps_options.into_iter().map(|fps_opt| {
+                let active = current_fps_opt == fps_opt;
+                let disabled =
+                    matches!(fps_opt, Some(f) if f >= 60 && fps_60_unsupported && !active);
+                let label = match fps_opt {
+                    None => "Auto".to_string(),
+                    Some(f) => format!("{f} fps"),
+                };
+                let id = match fps_opt {
+                    None => "fps-auto".to_string(),
+                    Some(f) => format!("fps-{f}"),
+                };
+                pill_button(
+                    id,
+                    label,
+                    active,
+                    disabled,
+                    focus.as_deref_mut(),
+                    move |_window, _cx| {
+                        push_effect(SideEffect::SetVideo {
+                            fps: fps_opt,
+                            bitrate: current_bitrate,
+                        })
+                    },
+                )
+            })),
+    );
+    if let Some((req, actual)) = fps_mismatch {
+        fps_control = fps_control.child(div().flex().flex_row().child(chip(
+            format!("Requested {req} · Active {actual}"),
+            Tone::Warn,
+        )));
+    }
+
     children.push(section(
         "Source & Quality",
         vec![
-            camera_tiles(&cameras, &resolved_id),
+            camera_tiles(
+                &cameras,
+                &resolved_id,
+                state.pending_camera_id.as_deref(),
+                focus.as_deref_mut(),
+            ),
             div().h(px(Space::SM)).into_any_element(),
             crate::views::widgets::field(
                 "Resolution",
@@ -2314,22 +2472,17 @@ pub fn capture_panel_with_ui(
                         let label = if res == "auto" {
                             "Auto".to_string()
                         } else {
-                            let base_label = resolution_label_of(&res);
-                            if let Some(cam) = selected_cam {
-                                let max_fps = if base_label == "4K" || base_label == "2160p" {
-                                    30
-                                } else {
-                                    cam.fps.iter().copied().max().unwrap_or(60)
-                                };
-                                format!("{base_label}@{max_fps}")
-                            } else {
-                                base_label
-                            }
+                            resolution_label_of(&res)
                         };
                         let id = format!("res-{res}");
-                        pill_button(id, label, active, false, move |_window, _cx| {
-                            push_effect(SideEffect::SetResolution(res.clone()))
-                        })
+                        pill_button(
+                            id,
+                            label,
+                            active,
+                            false,
+                            focus.as_deref_mut(),
+                            move |_window, _cx| push_effect(SideEffect::SetResolution(res.clone())),
+                        )
                     }))
                     .into_any_element(),
                 res_detail,
@@ -2337,30 +2490,8 @@ pub fn capture_panel_with_ui(
             crate::views::widgets::field(
                 "Frame rate",
                 fps_hint,
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(Space::LG))
-                    .children(fps_options.into_iter().map(|fps_opt| {
-                        let active = current_fps_opt == fps_opt;
-                        let label = match fps_opt {
-                            None => "Auto".to_string(),
-                            Some(f) => format!("{f} fps"),
-                        };
-                        let id = match fps_opt {
-                            None => "fps-auto".to_string(),
-                            Some(f) => format!("fps-{f}"),
-                        };
-                        pill_button(id, label, active, false, move |_window, _cx| {
-                            push_effect(SideEffect::SetVideo {
-                                fps: fps_opt,
-                                bitrate: current_bitrate,
-                            })
-                        })
-                    }))
-                    .into_any_element(),
-                None,
+                fps_control.into_any_element(),
+                fps_description,
             ),
             crate::views::widgets::field(
                 "Bitrate",
@@ -2398,11 +2529,11 @@ pub fn capture_panel_with_ui(
     } else if latency_ms < 25.0 {
         (format!("{latency_ms:.1} ms"), "Instant", Status::OK)
     } else if latency_ms < 50.0 {
-        (format!("{latency_ms:.1} ms"), "Smooth", Accent::DEFAULT)
+        (format!("{latency_ms:.1} ms"), "Smooth", Accent::HOVER)
     } else if latency_ms < 100.0 {
         (format!("{latency_ms:.1} ms"), "Normal", Status::WARN)
     } else {
-        (format!("{latency_ms:.1} ms"), "Queued", Status::DANGER_TEXT)
+        (format!("{latency_ms:.1} ms"), "High", Status::DANGER_TEXT)
     };
 
     let sensor_cadence_str = format!("{frame_interval_ms:.1} ms ({active_fps} fps)");
@@ -2459,7 +2590,7 @@ pub fn capture_panel_with_ui(
                             .font(numeric_font(Fonts::MONO))
                             .text_size(px(Type::TWO_SM))
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(Accent::DEFAULT)
+                            .text_color(Accent::HOVER)
                             .child(latency_val),
                     ),
             )
@@ -2506,12 +2637,13 @@ pub fn capture_panel_with_ui(
                 }
             })
             .unwrap_or(8.0);
-        let live_zoom = phone
-            .map(|p| p.zoom)
-            .filter(|z| *z > 0.0)
-            .unwrap_or(1.0)
+        let phone_zoom = phone.map(|p| p.zoom).filter(|z| *z > 0.0).unwrap_or(1.0);
+        let live_zoom = ui
+            .pending_zoom
+            .unwrap_or(phone_zoom)
             .clamp(min_zoom, max_zoom);
         let zoom_presets = zoom_presets_for(min_zoom, max_zoom);
+        let slider_zoom_cb = callbacks.on_set_zoom.clone();
 
         let zoom_control = div()
             .flex()
@@ -2528,13 +2660,13 @@ pub fn capture_panel_with_ui(
                             .font(numeric_font(Fonts::MONO))
                             .text_size(px(Type::TITLE))
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(Accent::DEFAULT)
+                            .text_color(Accent::HOVER)
                             .child(format!("{live_zoom:.1}x")),
                     )
                     .child(
                         div()
                             .font(numeric_font(Fonts::SANS))
-                            .text_size(px(Type::TWO_XS))
+                            .text_size(px(Type::XS))
                             .text_color(Text::MUTED)
                             .child(format!("{min_zoom:.1}x to {max_zoom:.1}x")),
                     ),
@@ -2543,7 +2675,13 @@ pub fn capture_panel_with_ui(
                 Slider::new("slider-zoom", live_zoom, min_zoom, max_zoom)
                     .step(0.1)
                     .focus_with(focus.as_deref_mut(), "slider-zoom")
-                    .on_change(|z, _window, _cx| push_effect(SideEffect::SetZoom(z))),
+                    .on_change(move |z, window, cx| {
+                        if let Some(ref cb) = slider_zoom_cb {
+                            cb(z, window, cx);
+                        } else {
+                            push_effect(SideEffect::SetZoom(z));
+                        }
+                    }),
             )
             .child(
                 div()
@@ -2554,12 +2692,20 @@ pub fn capture_panel_with_ui(
                     .children(zoom_presets.into_iter().map(|z| {
                         let active = (live_zoom - z).abs() < 0.05;
                         let label = format!("{z:.1}x");
+                        let preset_zoom_cb = callbacks.on_set_zoom.clone();
                         pill_button_compact(
                             format!("zoom-{z:.1}"),
                             label,
                             active,
                             false,
-                            move |_window, _cx| push_effect(SideEffect::SetZoom(z)),
+                            focus.as_deref_mut(),
+                            move |window, cx| {
+                                if let Some(ref cb) = preset_zoom_cb {
+                                    cb(z, window, cx);
+                                } else {
+                                    push_effect(SideEffect::SetZoom(z));
+                                }
+                            },
                         )
                     })),
             )
@@ -2631,9 +2777,14 @@ pub fn capture_panel_with_ui(
                 .into_iter()
                 .map(|(mode, label, id)| {
                     let active = current_flicker == mode;
-                    pill_button(id, label, active, false, move |_window, _cx| {
-                        push_effect(SideEffect::SetAntiFlicker(mode))
-                    })
+                    pill_button(
+                        id,
+                        label,
+                        active,
+                        false,
+                        focus.as_deref_mut(),
+                        move |_window, _cx| push_effect(SideEffect::SetAntiFlicker(mode)),
+                    )
                 }),
             )
             .into_any_element(),
@@ -2673,6 +2824,7 @@ pub fn capture_panel_with_ui(
                             label,
                             exp_val == step,
                             false,
+                            focus.as_deref_mut(),
                             move |_window, _cx| push_effect(SideEffect::SetExposure(step)),
                         )
                     })),
@@ -2715,6 +2867,7 @@ pub fn capture_panel_with_ui(
                         "Auto AWB",
                         current_wb.is_none(),
                         false,
+                        focus.as_deref_mut(),
                         |_window, _cx| push_effect(SideEffect::SetWhiteBalance(None)),
                     ))
                     .child(pill_button_compact(
@@ -2722,6 +2875,7 @@ pub fn capture_panel_with_ui(
                         "3200K",
                         current_wb == Some(3200),
                         false,
+                        focus.as_deref_mut(),
                         |_window, _cx| push_effect(SideEffect::SetWhiteBalance(Some(3200))),
                     ))
                     .child(pill_button_compact(
@@ -2729,6 +2883,7 @@ pub fn capture_panel_with_ui(
                         "4000K",
                         current_wb == Some(4000),
                         false,
+                        focus.as_deref_mut(),
                         |_window, _cx| push_effect(SideEffect::SetWhiteBalance(Some(4000))),
                     ))
                     .child(pill_button_compact(
@@ -2736,6 +2891,7 @@ pub fn capture_panel_with_ui(
                         "5500K",
                         current_wb == Some(5500),
                         false,
+                        focus.as_deref_mut(),
                         |_window, _cx| push_effect(SideEffect::SetWhiteBalance(Some(5500))),
                     ))
                     .child(pill_button_compact(
@@ -2743,6 +2899,7 @@ pub fn capture_panel_with_ui(
                         "6500K",
                         current_wb == Some(6500),
                         false,
+                        focus.as_deref_mut(),
                         |_window, _cx| push_effect(SideEffect::SetWhiteBalance(Some(6500))),
                     )),
             )
@@ -2786,6 +2943,7 @@ pub fn capture_panel_with_ui(
                         "Continuous AF",
                         current_focus.is_none(),
                         false,
+                        focus.as_deref_mut(),
                         |_window, _cx| push_effect(SideEffect::SetFocus(None)),
                     ))
                     .child(pill_button_compact(
@@ -2793,6 +2951,7 @@ pub fn capture_panel_with_ui(
                         "Infinity",
                         current_focus.map(|d| d.abs() < 0.1).unwrap_or(false),
                         false,
+                        focus.as_deref_mut(),
                         |_window, _cx| push_effect(SideEffect::SetFocus(Some(0.0))),
                     ))
                     .child(pill_button_compact(
@@ -2802,6 +2961,7 @@ pub fn capture_panel_with_ui(
                             .map(|d| (d - 2.0).abs() < 0.5)
                             .unwrap_or(false),
                         false,
+                        focus.as_deref_mut(),
                         |_window, _cx| push_effect(SideEffect::SetFocus(Some(2.0))),
                     ))
                     .child(pill_button_compact(
@@ -2811,6 +2971,7 @@ pub fn capture_panel_with_ui(
                             .map(|d| (d - 10.0).abs() < 0.5)
                             .unwrap_or(false),
                         false,
+                        focus.as_deref_mut(),
                         |_window, _cx| push_effect(SideEffect::SetFocus(Some(10.0))),
                     )),
             )
@@ -2869,9 +3030,14 @@ pub fn capture_panel_with_ui(
                         .into_iter()
                         .map(|(mode, label, id)| {
                             let active = state.settings.screen_mode == mode;
-                            pill_button(id, label, active, false, move |_window, _cx| {
-                                push_effect(SideEffect::SetScreenMode(mode))
-                            })
+                            pill_button(
+                                id,
+                                label,
+                                active,
+                                false,
+                                focus.as_deref_mut(),
+                                move |_window, _cx| push_effect(SideEffect::SetScreenMode(mode)),
+                            )
                         }),
                     )
                     .into_any_element(),
@@ -2881,11 +3047,13 @@ pub fn capture_panel_with_ui(
     ));
 
     // --- Single Collapsible Experimental (Labs) Card (collapsed by default) ---
+    let lut_active = state.settings.lut_preset != phonecam_media::LutPreset::None
+        || state.settings.custom_lut_name.is_some();
     let active_labs_count = [
         state.settings.auto_framing,
         state.settings.hand_gestures,
         state.settings.portrait_blur,
-        state.settings.lut_preset != phonecam_media::LutPreset::None,
+        lut_active,
         state.settings.stream_audio,
     ]
     .into_iter()
@@ -2897,6 +3065,19 @@ pub fn capture_panel_with_ui(
     } else {
         chip(format!("{active_labs_count} active"), Tone::Accent)
     };
+    let ml_status_badge = state
+        .ml_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|label| {
+            let tone = if label.to_ascii_lowercase().contains("onnx") {
+                Tone::Ok
+            } else {
+                Tone::Neutral
+            };
+            chip(label.to_string(), tone)
+        });
 
     let toggle_labs_cb = callbacks.on_toggle_labs.clone();
     let labs_header = div()
@@ -2909,6 +3090,7 @@ pub fn capture_panel_with_ui(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(Space::SM))
                 .child(
@@ -2919,7 +3101,8 @@ pub fn capture_panel_with_ui(
                         .text_color(Text::HEADING)
                         .child("Experimental (Labs)"),
                 )
-                .child(labs_badge),
+                .child(labs_badge)
+                .children(ml_status_badge),
         )
         .child(
             Button::ghost(if ui.labs_expanded {
@@ -2940,36 +3123,114 @@ pub fn capture_panel_with_ui(
 
     if ui.labs_expanded {
         let current_lut = state.settings.lut_preset;
+        let lut_strength = state.settings.lut_strength.clamp(0.0, 1.0);
+        let lut_strength_pct = (lut_strength * 100.0).round() as u32;
+        let custom_lut = state
+            .settings
+            .custom_lut_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let lut_hint: SharedString = match custom_lut {
+            Some(name) => format!("{name} · {lut_strength_pct}%").into(),
+            None if current_lut != phonecam_media::LutPreset::None => {
+                format!("{} · {lut_strength_pct}%", current_lut.display_name()).into()
+            }
+            None => current_lut.display_name().into(),
+        };
+
+        let mut lut_actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(Space::SM))
+            .child(
+                Button::new("Load .cube LUT")
+                    .id("labs-load-cube-lut")
+                    .focus_with(focus.as_deref_mut(), "labs-load-cube-lut")
+                    .on_click(|_window, _cx| push_effect(SideEffect::LoadCustomLut)),
+            );
+        if let Some(name) = custom_lut {
+            lut_actions = lut_actions
+                .child(chip(name.to_string(), Tone::Accent))
+                .child(
+                    Button::ghost("Clear")
+                        .id("labs-clear-cube-lut")
+                        .focus_with(focus.as_deref_mut(), "labs-clear-cube-lut")
+                        .on_click(|_window, _cx| push_effect(SideEffect::ClearCustomLut)),
+                );
+        }
+
         let lut_selector = crate::views::widgets::field(
-            "Color LUT Filter (Preview Only)",
-            Some(current_lut.display_name().into()),
+            "Color LUT Filter",
+            Some(lut_hint),
             div()
                 .flex()
-                .flex_row()
-                .flex_wrap()
+                .flex_col()
                 .gap(px(Space::SM))
-                .children(phonecam_media::LutPreset::all().iter().map(|&preset| {
-                    let active = current_lut == preset;
-                    pill_button(
-                        format!("lut-{}", preset.display_name()),
-                        preset.display_name(),
-                        active,
-                        false,
-                        move |_window, _cx| push_effect(SideEffect::SetLutFilter(preset)),
-                    )
-                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(Space::SM))
+                        .children(phonecam_media::LutPreset::all().iter().map(|&preset| {
+                            let active = custom_lut.is_none() && current_lut == preset;
+                            pill_button(
+                                format!("lut-{}", preset.display_name()),
+                                preset.display_name(),
+                                active,
+                                false,
+                                focus.as_deref_mut(),
+                                move |_window, _cx| push_effect(SideEffect::SetLutFilter(preset)),
+                            )
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font(Fonts::sans())
+                                .text_size(px(Type::XS))
+                                .text_color(Text::MUTED)
+                                .child("LUT strength"),
+                        )
+                        .child(
+                            div()
+                                .font(numeric_font(Fonts::MONO))
+                                .text_size(px(Type::XS))
+                                .text_color(if lut_active {
+                                    Text::PRIMARY
+                                } else {
+                                    Text::MUTED
+                                })
+                                .child(format!("{lut_strength_pct}%")),
+                        ),
+                )
+                .child(
+                    Slider::new("slider-lut-strength", lut_strength, 0.0, 1.0)
+                        .step(0.05)
+                        .disabled(!lut_active)
+                        .focus_with(focus.as_deref_mut(), "slider-lut-strength")
+                        .on_change(|amt, _window, _cx| {
+                            push_effect(SideEffect::SetLutStrength(amt.clamp(0.0, 1.0)))
+                        }),
+                )
+                .child(lut_actions)
                 .into_any_element(),
-            Some(
-                "Local preview color grading presets. Does not alter the Virtual Camera stream."
-                    .into(),
-            ),
+            Some("Applies 3D LUT color grading to both Preview & Virtual Camera.".into()),
         );
 
         let blur_enabled = state.settings.portrait_blur;
         let blur_intensity = state.settings.portrait_blur_intensity.clamp(0.1, 1.0);
         let blur_pct = (blur_intensity * 100.0).round() as u32;
         let blur_element = crate::views::widgets::field(
-            "Portrait Bokeh (Preview Only)",
+            "Portrait Bokeh",
             Some(
                 if blur_enabled {
                     format!("{blur_pct}%")
@@ -2986,7 +3247,11 @@ pub fn capture_panel_with_ui(
                     Toggle::new("Enable Portrait Bokeh Blur", blur_enabled)
                         .id("labs-portrait-blur")
                         .focus_with(focus.as_deref_mut(), "labs-portrait-blur")
-                        .detail(Some(if blur_enabled { "Active" } else { "Off" }))
+                        .detail(Some(if blur_enabled {
+                            "Applies to Preview & Virtual Camera"
+                        } else {
+                            "Off"
+                        }))
                         .on_change(move |enabled, _window, _cx| {
                             push_effect(SideEffect::SetPortraitBlur(enabled, blur_intensity))
                         })
@@ -3012,6 +3277,7 @@ pub fn capture_panel_with_ui(
                             "Soft (30%)",
                             blur_enabled && (blur_intensity - 0.30).abs() < 0.12,
                             false,
+                            focus.as_deref_mut(),
                             move |_window, _cx| {
                                 push_effect(SideEffect::SetPortraitBlur(true, 0.30))
                             },
@@ -3021,6 +3287,7 @@ pub fn capture_panel_with_ui(
                             "Studio (70%)",
                             blur_enabled && (blur_intensity - 0.70).abs() < 0.12,
                             false,
+                            focus.as_deref_mut(),
                             move |_window, _cx| {
                                 push_effect(SideEffect::SetPortraitBlur(true, 0.70))
                             },
@@ -3030,21 +3297,19 @@ pub fn capture_panel_with_ui(
                             "Dreamy (100%)",
                             blur_enabled && (blur_intensity - 1.00).abs() < 0.12,
                             false,
+                            focus.as_deref_mut(),
                             move |_window, _cx| {
                                 push_effect(SideEffect::SetPortraitBlur(true, 1.00))
                             },
                         )),
                 )
                 .into_any_element(),
-            Some(
-                "Applies background blur to the preview surface only (not sent to Virtual Camera)."
-                    .into(),
-            ),
+            Some("Applies local background blur to both Preview & Virtual Camera.".into()),
         );
 
         let auto_framing_enabled = state.settings.auto_framing;
         let auto_framing_element = crate::views::widgets::field(
-            "Auto-Framing (Preview Only)",
+            "Auto-Framing",
             Some(
                 if auto_framing_enabled {
                     if state.tracking_locked {
@@ -3057,23 +3322,42 @@ pub fn capture_panel_with_ui(
                 }
                 .into(),
             ),
-            Toggle::new("Face Tracking Auto-Framing", auto_framing_enabled)
-                .id("labs-auto-framing")
-                .focus_with(focus.as_deref_mut(), "labs-auto-framing")
-                .detail(Some(if auto_framing_enabled {
-                    if state.tracking_locked {
-                        "Locked (Open Palm to unlock)"
-                    } else {
-                        "PTZ face tracking active"
-                    }
-                } else {
-                    "Off"
-                }))
-                .on_change(|enabled, _window, _cx| {
-                    push_effect(SideEffect::SetAutoFraming(enabled))
-                })
-                .into_element(),
-            Some("Smooth pan and zoom tracking in the preview window. Does not crop the Virtual Camera output.".into()),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(Space::SM))
+                .child(
+                    Toggle::new("Face Tracking Auto-Framing", auto_framing_enabled)
+                        .id("labs-auto-framing")
+                        .focus_with(focus.as_deref_mut(), "labs-auto-framing")
+                        .detail(Some(if auto_framing_enabled {
+                            if state.tracking_locked {
+                                "Locked (Open Palm or Reset to unlock)"
+                            } else {
+                                "Smooth PTZ tracking active"
+                            }
+                        } else {
+                            "Off"
+                        }))
+                        .on_change(|enabled, _window, _cx| {
+                            push_effect(SideEffect::SetAutoFraming(enabled))
+                        })
+                        .into_element(),
+                )
+                .child(
+                    div().flex().flex_row().child(
+                        Button::new("Reset / Recenter")
+                            .id("labs-reset-auto-framing")
+                            .disabled(!auto_framing_enabled)
+                            .focus_with(focus.as_deref_mut(), "labs-reset-auto-framing")
+                            .on_click(|_window, _cx| push_effect(SideEffect::ResetAutoFraming)),
+                    ),
+                )
+                .into_any_element(),
+            Some(
+                "Smooth pan and zoom face tracking applied to both Preview & Virtual Camera."
+                    .into(),
+            ),
         );
 
         let audio_stream_enabled = state.settings.stream_audio;
@@ -3121,6 +3405,7 @@ pub fn capture_panel_with_ui(
                     "Monitor only (VU meter)",
                     selected_audio_out.is_none(),
                     false,
+                    focus.as_deref_mut(),
                     move |_window, _cx| push_effect(SideEffect::SetAudioOutputDevice(None)),
                 ))
                 .child(pill_button_compact(
@@ -3128,6 +3413,7 @@ pub fn capture_panel_with_ui(
                     "Windows default",
                     selected_audio_out == Some("default"),
                     false,
+                    focus.as_deref_mut(),
                     move |_window, _cx| {
                         push_effect(SideEffect::SetAudioOutputDevice(Some("default".into())))
                     },
@@ -3142,58 +3428,70 @@ pub fn capture_panel_with_ui(
                 || lower.contains("virtual audio")
                 || lower.contains("voicemeeter");
             let dev_clone = dev_name.clone();
+            let dev_key_clone = dev_name.clone();
+            let row_key = format!("audio-out-dev-{idx}");
             let label = if is_vbcable {
                 format!("{dev_name} [Virtual Cable]")
             } else {
                 dev_name.clone()
             };
-            device_rows = device_rows.child(
-                div()
-                    .id(gpui::ElementId::Name(SharedString::from(format!(
-                        "audio-out-dev-{idx}"
-                    ))))
-                    .key_context("Control")
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(Space::SM))
-                    .rounded(px(Radius::MD))
-                    .border_1()
-                    .border_color(if is_selected {
-                        Accent::DEFAULT
-                    } else {
-                        SHELL.border
-                    })
-                    .bg(SHELL.control)
-                    .px(px(Space::MD))
-                    .py(px(Space::XS))
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(Accent::HOVER).bg(SHELL.hover))
-                    .child(
-                        div()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .font(Fonts::sans())
-                            .text_size(px(Type::XS))
-                            .font_weight(if is_selected {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::MEDIUM
-                            })
-                            .text_color(if is_selected {
-                                Accent::DEFAULT
-                            } else {
-                                Text::PRIMARY
-                            })
-                            .child(label),
-                    )
-                    .on_click(move |_event, _window, _cx| {
-                        push_effect(SideEffect::SetAudioOutputDevice(Some(dev_clone.clone())))
-                    }),
-            );
+            let mut dev_el = div()
+                .id(gpui::ElementId::Name(SharedString::from(row_key.clone())))
+                .key_context("Control")
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(Space::SM))
+                .rounded(px(Radius::MD))
+                .border_1()
+                .border_color(if is_selected {
+                    Accent::DEFAULT
+                } else {
+                    SHELL.control_border
+                })
+                .bg(SHELL.control)
+                .px(px(Space::MD))
+                .py(px(Space::XS))
+                .cursor_pointer()
+                .hover(|s| s.border_color(Accent::HOVER).bg(SHELL.hover))
+                .focus(|s| s.border_color(Accent::HOVER))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .font(Fonts::sans())
+                        .text_size(px(Type::XS))
+                        .font_weight(if is_selected {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .text_color(if is_selected {
+                            Accent::HOVER
+                        } else {
+                            Text::PRIMARY
+                        })
+                        .child(label),
+                )
+                .on_click(move |_event, _window, _cx| {
+                    push_effect(SideEffect::SetAudioOutputDevice(Some(dev_clone.clone())))
+                })
+                .on_key_down(move |ev, _window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        push_effect(SideEffect::SetAudioOutputDevice(Some(
+                            dev_key_clone.clone(),
+                        )));
+                        cx.stop_propagation();
+                    }
+                });
+            if let Some(ctx) = focus.as_deref_mut() {
+                let (handle, tab_idx) = ctx.acquire(&row_key);
+                dev_el = dev_el.track_focus(&handle).tab_index(tab_idx);
+            }
+            device_rows = device_rows.child(dev_el);
         }
 
         audio_content = audio_content.child(device_rows);
@@ -3217,16 +3515,16 @@ pub fn capture_panel_with_ui(
         );
 
         labs_children.push(prose(
-            "Experimental features: visual effects run locally on the preview stage; Audio Monitor & Output can optionally play to a Windows playback device or VB-Audio Virtual Cable.",
+            "Applies to Preview & Virtual Camera (100% local processing). Audio Monitor & Output can optionally route to a Windows playback device or VB-Audio Virtual Cable.",
         ));
         labs_children.push(auto_framing_element);
-        labs_children.push(hand_gestures_element);
-        labs_children.push(lut_selector);
         labs_children.push(blur_element);
+        labs_children.push(lut_selector);
+        labs_children.push(hand_gestures_element);
         labs_children.push(audio_element);
     } else {
         labs_children.push(prose(
-            "Auto-Framing, Hand Gestures, Portrait Bokeh, Color LUTs, and Audio Monitor & Output.",
+            "Auto-Framing, Portrait Bokeh, 3D Color LUTs, Hand Gestures, and Audio Monitor & Output (applies to Preview & Virtual Camera).",
         ));
     }
 
@@ -3240,13 +3538,65 @@ pub fn capture_panel_with_ui(
         .into_any_element()
 }
 
-fn camera_tiles(cameras: &[phonecam_protocol::CameraCapability], selected_id: &str) -> AnyElement {
+/// Disambiguates camera lens labels so multiple lenses on the same facing
+/// (e.g. `Back Main` vs `Back Ultrawide` / `Front Main` vs `Front #2 (ID 2)`)
+/// are clearly distinguishable.
+pub fn disambiguate_camera_labels(cameras: &[phonecam_protocol::CameraCapability]) -> Vec<String> {
+    use phonecam_protocol::CameraFacing;
+    let mut back_idx = 0usize;
+    let mut front_idx = 0usize;
+    let mut ext_idx = 0usize;
+    let mut unk_idx = 0usize;
+
+    cameras
+        .iter()
+        .map(|cam| match cam.facing {
+            CameraFacing::Back => {
+                back_idx += 1;
+                if back_idx == 1 {
+                    "Back Main".to_string()
+                } else if cam.min_zoom > 0.0 && cam.min_zoom < 0.9 {
+                    format!("Back Ultrawide (ID {})", cam.id)
+                } else {
+                    format!("Back #{back_idx} (ID {})", cam.id)
+                }
+            }
+            CameraFacing::Front => {
+                front_idx += 1;
+                if front_idx == 1 {
+                    "Front Main".to_string()
+                } else {
+                    format!("Front #{front_idx} (ID {})", cam.id)
+                }
+            }
+            CameraFacing::External => {
+                ext_idx += 1;
+                if ext_idx == 1 {
+                    "External Main".to_string()
+                } else {
+                    format!("External #{ext_idx} (ID {})", cam.id)
+                }
+            }
+            CameraFacing::Unknown => {
+                unk_idx += 1;
+                format!("{} (ID {})", camera_facing_label(cam.facing), cam.id)
+            }
+        })
+        .collect()
+}
+
+fn camera_tiles(
+    cameras: &[phonecam_protocol::CameraCapability],
+    selected_id: &str,
+    pending_camera_id: Option<&str>,
+    mut focus: Option<&mut FocusContext<'_>>,
+) -> AnyElement {
     let fallback_cams = [
         phonecam_protocol::CameraCapability {
             id: "0".to_string(),
             facing: phonecam_protocol::CameraFacing::Back,
             resolutions: vec!["1920x1080".into(), "1280x720".into()],
-            fps: vec![30, 24],
+            fps: vec![24, 30, 60],
             torch: true,
             focus: true,
             zoom: true,
@@ -3255,6 +3605,8 @@ fn camera_tiles(cameras: &[phonecam_protocol::CameraCapability], selected_id: &s
             min_zoom: 1.0,
             max_zoom: 8.0,
             orientation_degrees: 90,
+            resolution_max_fps: Default::default(),
+            high_speed_sizes: Default::default(),
         },
         phonecam_protocol::CameraCapability {
             id: "1".to_string(),
@@ -3269,6 +3621,8 @@ fn camera_tiles(cameras: &[phonecam_protocol::CameraCapability], selected_id: &s
             min_zoom: 1.0,
             max_zoom: 4.0,
             orientation_degrees: 270,
+            resolution_max_fps: Default::default(),
+            high_speed_sizes: Default::default(),
         },
     ];
     let list: &[phonecam_protocol::CameraCapability] = if cameras.is_empty() {
@@ -3276,21 +3630,18 @@ fn camera_tiles(cameras: &[phonecam_protocol::CameraCapability], selected_id: &s
     } else {
         cameras
     };
+    let labels = disambiguate_camera_labels(list);
 
     div()
         .flex()
-        .flex_row()
-        .flex_wrap()
+        .flex_col()
         .gap(px(Space::SM))
-        .children(list.iter().map(|camera| {
+        .children(list.iter().zip(labels).map(|(camera, label)| {
             let is_selected = camera.id == selected_id;
+            let is_switching = pending_camera_id == Some(camera.id.as_str());
             let id = camera.id.clone();
-            let label = match camera.facing {
-                phonecam_protocol::CameraFacing::Back => "Back camera",
-                phonecam_protocol::CameraFacing::Front => "Front camera",
-                phonecam_protocol::CameraFacing::External => "External camera",
-                phonecam_protocol::CameraFacing::Unknown => camera_facing_label(camera.facing),
-            };
+            let key_id = camera.id.clone();
+            let focus_key = format!("camera-{}", camera.id);
             let sub = if camera.zoom && camera.max_zoom > camera.min_zoom {
                 format!(
                     "Lens {} · {:.1}x-{:.1}x",
@@ -3300,52 +3651,65 @@ fn camera_tiles(cameras: &[phonecam_protocol::CameraCapability], selected_id: &s
                 format!("Lens ID {}", camera.id)
             };
 
-            div()
-                .id(gpui::ElementId::Name(SharedString::from(format!(
-                    "camera-{id}"
-                ))))
+            let status_badge: AnyElement = if is_switching {
+                chip("Switching…", Tone::Accent)
+            } else if is_selected {
+                chip("Active", Tone::Accent)
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .font(Fonts::sans())
+                    .text_size(px(Type::XS))
+                    .text_color(Text::MUTED)
+                    .child("Select")
+                    .into_any_element()
+            };
+
+            let mut row = div()
+                .id(gpui::ElementId::Name(SharedString::from(focus_key.clone())))
                 .key_context("Control")
-                .flex_1()
-                .min_w(px(120.0))
+                .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(Space::SM))
+                .gap(px(Space::MD))
                 .rounded(px(Radius::MD))
                 .border_1()
-                .border_color(if is_selected {
+                .border_color(if is_selected || is_switching {
                     Accent::DEFAULT
                 } else {
                     SHELL.control_border
                 })
-                .bg(if is_selected {
+                .bg(if is_selected || is_switching {
                     Accent::DEFAULT.alpha(0.14)
                 } else {
                     SHELL.control
                 })
                 .px(px(12.0))
-                .py(px(10.0))
+                .py(px(9.0))
                 .cursor_pointer()
                 .hover(|s| s.border_color(SHELL.control_border_hover).bg(SHELL.hover))
-                .focus(|s| s.border_2().border_color(Accent::DEFAULT))
+                .focus(|s| s.border_color(Accent::HOVER))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .flex_1()
                         .min_w(px(0.0))
+                        .gap(px(2.0))
                         .child(
                             div()
                                 .w_full()
                                 .font(Fonts::sans())
                                 .text_size(px(Type::TWO_SM))
-                                .font_weight(if is_selected {
+                                .line_height(px(Type::LINE_TWO_SM))
+                                .font_weight(if is_selected || is_switching {
                                     gpui::FontWeight::SEMIBOLD
                                 } else {
                                     gpui::FontWeight::MEDIUM
                                 })
-                                .text_color(if is_selected {
+                                .text_color(if is_selected || is_switching {
                                     Text::PRIMARY
                                 } else {
                                     Text::BODY
@@ -3356,41 +3720,29 @@ fn camera_tiles(cameras: &[phonecam_protocol::CameraCapability], selected_id: &s
                             div()
                                 .w_full()
                                 .font(numeric_font(Fonts::MONO))
-                                .text_size(px(Type::TWO_XS))
+                                .text_size(px(Type::XS))
+                                .line_height(px(Type::LINE_XS))
                                 .text_color(Text::MUTED)
                                 .child(sub),
                         ),
                 )
-                .child(if is_selected {
-                    div()
-                        .flex_shrink_0()
-                        .rounded(px(Radius::FULL))
-                        .bg(Accent::DEFAULT)
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .font(Fonts::sans())
-                        .text_size(px(Type::TWO_XS))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(SHELL.base)
-                        .child("Active")
-                } else {
-                    div()
-                        .flex_shrink_0()
-                        .rounded(px(Radius::FULL))
-                        .border_1()
-                        .border_color(SHELL.border)
-                        .bg(SHELL.base)
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .font(Fonts::sans())
-                        .text_size(px(Type::TWO_XS))
-                        .text_color(Text::MUTED)
-                        .child("Select")
-                })
+                .child(status_badge)
                 .on_click(move |_event, _window, _cx| {
                     push_effect(SideEffect::SetCamera(id.clone()))
                 })
-                .into_any_element()
+                .on_key_down(move |ev, _window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        push_effect(SideEffect::SetCamera(key_id.clone()));
+                        cx.stop_propagation();
+                    }
+                });
+
+            if let Some(ctx) = focus.as_deref_mut() {
+                let (handle, idx) = ctx.acquire(&focus_key);
+                row = row.track_focus(&handle).tab_index(idx);
+            }
+
+            row.into_any_element()
         }))
         .into_any_element()
 }
@@ -3401,6 +3753,14 @@ fn camera_tiles(cameras: &[phonecam_protocol::CameraCapability], selected_id: &s
 
 /// The camera other apps open.
 pub fn publish_panel(state: &AppState) -> AnyElement {
+    publish_panel_with_focus(state, None)
+}
+
+/// Virtual camera output panel with keyboard focus tracking and backend status.
+pub fn publish_panel_with_focus(
+    state: &AppState,
+    mut focus: Option<&mut FocusContext<'_>>,
+) -> AnyElement {
     let vcam_error = state
         .core
         .as_ref()
@@ -3435,6 +3795,7 @@ pub fn publish_panel(state: &AppState) -> AnyElement {
     children.push(
         Toggle::new("PhoneCam Camera", running || starting)
             .id("publish-vcam-toggle")
+            .focus_with(focus.as_deref_mut(), "publish-vcam-toggle")
             .detail(rules::vcam_usage_detail(
                 state.vcam_state(),
                 streaming,
@@ -3478,6 +3839,7 @@ pub fn publish_panel(state: &AppState) -> AnyElement {
                     "Register Virtual Camera"
                 })
                 .id("publish-restart-vcam")
+                .focus_with(focus.as_deref_mut(), "publish-restart-vcam")
                 .on_click(|_window, _cx| push_effect(SideEffect::RestartVcam)),
             )
             .into_any_element(),
@@ -3518,6 +3880,7 @@ pub fn publish_panel(state: &AppState) -> AnyElement {
         vec![
             Toggle::new("Follow phone stream", state.settings.output_follows_stream)
                 .id("publish-follow-stream")
+                .focus_with(focus.as_deref_mut(), "publish-follow-stream")
                 .on_change(|enabled, _window, _cx| {
                     push_effect(SideEffect::SetOutputFollowsStream(enabled))
                 })
@@ -3539,6 +3902,7 @@ pub fn publish_panel(state: &AppState) -> AnyElement {
                             format!("{w}x{h}"),
                             active,
                             false,
+                            focus.as_deref_mut(),
                             move |_window, _cx| push_effect(SideEffect::SetOutputSize(w, h)),
                         )
                     }))
@@ -3549,7 +3913,7 @@ pub fn publish_panel(state: &AppState) -> AnyElement {
                 ),
             ),
             key_value("Orientation & mirror", framing_summary, false),
-            prose("Adjust Mirror, Rotation, and Auto-rotate from Quick framing in the Capture tab."),
+            prose("Adjust Mirror, Rotation, and Auto-rotate from Framing in the Camera tab."),
             sideways
                 .then(|| {
                     div()
@@ -3575,9 +3939,26 @@ pub fn publish_panel(state: &AppState) -> AnyElement {
         ],
     ));
 
-    children.push(section(
-        "Right now",
-        vec![key_value(
+    let transport = state
+        .core
+        .as_ref()
+        .map(|c| c.transport.as_str())
+        .unwrap_or("none");
+    let link_label = match transport {
+        "usb" => "USB cable",
+        "lan" => "Wi-Fi",
+        _ => "Not connected",
+    };
+    let link_tone = if transport != "none" && streaming {
+        Some(Tone::Ok)
+    } else if transport != "none" {
+        Some(Tone::Accent)
+    } else {
+        None
+    };
+
+    let mut status_rows = vec![
+        key_value(
             "What apps receive",
             if streaming {
                 "Your phone, live"
@@ -3587,8 +3968,14 @@ pub fn publish_panel(state: &AppState) -> AnyElement {
                 "Nothing"
             },
             false,
-        )],
-    ));
+        ),
+        key_value_toned("Phone link", link_label, link_tone),
+    ];
+    if let Some(backend) = state.vcam_backend() {
+        status_rows.push(key_value("Driver backend", backend.to_string(), false));
+    }
+
+    children.push(section("Right now", status_rows));
 
     panel.children(children).into_element()
 }
@@ -3604,6 +3991,14 @@ fn rotation_label(rotation: u32) -> &'static str {
 
 /// The connection's own numbers. Informational, never a control.
 pub fn connection_panel(state: &AppState) -> AnyElement {
+    connection_panel_with_focus(state, None)
+}
+
+/// Connection plumbing panel with keyboard focus tracking.
+pub fn connection_panel_with_focus(
+    state: &AppState,
+    focus: Option<&mut FocusContext<'_>>,
+) -> AnyElement {
     let transport = state
         .core
         .as_ref()
@@ -3659,6 +4054,7 @@ pub fn connection_panel(state: &AppState) -> AnyElement {
         usb_row = usb_row.child(
             Button::danger("Stop forwarding")
                 .id("conn-stop-forwarding")
+                .focus_with(focus, "conn-stop-forwarding")
                 .on_click(|_window, _cx| push_effect(SideEffect::DisconnectUsb)),
         );
     }
@@ -3776,7 +4172,7 @@ pub fn diagnostics_panel_with_ui(
         .child(
             Button::new("Open Log File")
                 .id("diag-open-log")
-                .focus_with(focus, "diag-open-log")
+                .focus_with(focus.as_deref_mut(), "diag-open-log")
                 .full_width()
                 .on_click(|_window, _cx| push_effect(SideEffect::OpenLogFile)),
         )
@@ -3874,7 +4270,7 @@ pub fn diagnostics_panel_with_ui(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| crate::theme::EMPTY_VALUE.to_string());
 
-    let output_rows = vec![
+    let mut output_rows = vec![
         (
             "Mirror".into(),
             card_text_val(
@@ -3900,6 +4296,12 @@ pub fn diagnostics_panel_with_ui(
             card_text_val(phone_out_str, true),
         ),
     ];
+    if let Some(backend) = state.vcam_backend() {
+        output_rows.push((
+            "Driver backend".into(),
+            card_text_val(backend.to_string(), false),
+        ));
+    }
     children.push(section(
         "Output stream",
         vec![info_card_from_rows(output_rows)],
@@ -3982,17 +4384,40 @@ pub fn diagnostics_panel_with_ui(
                 .text_size(px(Type::TWO_SM))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(if state.status.connected {
-                    Accent::DEFAULT
+                    Accent::HOVER
                 } else {
                     Status::DANGER_TEXT
                 })
                 .child(if state.status.connected {
                     "Connected"
                 } else {
-                    "Disconnected"
+                    "Retrying"
                 }),
         )
         .into_any_element();
+
+    let forwarding = state
+        .core
+        .as_ref()
+        .map(|c| c.usb.forwarding)
+        .unwrap_or(false);
+    let usb_forwarding_el = if forwarding {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(Space::SM))
+            .child(chip("Forwarding", Tone::Accent))
+            .child(
+                Button::danger("Stop")
+                    .id("diag-stop-forwarding")
+                    .focus_with(focus.as_deref_mut(), "diag-stop-forwarding")
+                    .on_click(|_window, _cx| push_effect(SideEffect::DisconnectUsb)),
+            )
+            .into_any_element()
+    } else {
+        chip("Idle", Tone::Neutral)
+    };
 
     let network_rows = vec![
         (
@@ -4000,7 +4425,19 @@ pub fn diagnostics_panel_with_ui(
             card_text_val(service_endpoint, true),
         ),
         ("Wi-Fi endpoint".into(), card_text_val(wifi_endpoint, true)),
-        ("Socket status".into(), socket_dot_el),
+        ("Service socket".into(), socket_dot_el),
+        (
+            "Received".into(),
+            card_text_val(
+                crate::views::state::format_bytes(state.status.bytes_in),
+                true,
+            ),
+        ),
+        (
+            "Reconnects".into(),
+            card_text_val(state.status.connects.to_string(), true),
+        ),
+        ("USB forwarding".into(), usb_forwarding_el),
         (
             "Log file".into(),
             card_text_val("%APPDATA%\\PhoneCam\\desktop.log", true),
@@ -4076,7 +4513,7 @@ pub fn diagnostics_panel_with_ui(
                             .py(px(1.0))
                             .font(Fonts::mono())
                             .text_size(px(Type::TWO_XS))
-                            .text_color(Accent::DEFAULT)
+                            .text_color(Accent::HOVER)
                             .child(line.source.label()),
                     )
                     .child(
@@ -4137,6 +4574,7 @@ pub fn diagnostics_panel_with_ui(
                     label,
                     state.log_filter_level == lvl,
                     false,
+                    focus.as_deref_mut(),
                     move |_window, _cx| push_effect(SideEffect::SetLogFilterLevel(lvl)),
                 )
             }),
@@ -4164,6 +4602,7 @@ pub fn diagnostics_panel_with_ui(
                     label,
                     state.log_filter_source == src,
                     false,
+                    focus.as_deref_mut(),
                     move |_window, _cx| push_effect(SideEffect::SetLogFilterSource(src)),
                 )
             }),
@@ -4192,7 +4631,7 @@ pub fn diagnostics_panel_with_ui(
                         .child(
                             div()
                                 .font(numeric_font(Fonts::MONO))
-                                .text_size(px(Type::TWO_XS))
+                                .text_size(px(Type::XS))
                                 .text_color(Text::MUTED)
                                 .child(log_line_count),
                         )
@@ -4200,6 +4639,7 @@ pub fn diagnostics_panel_with_ui(
                             Button::new("Clear")
                                 .id("diag-clear-logs")
                                 .disabled(state.logs.is_empty())
+                                .focus_with(focus.as_deref_mut(), "diag-clear-logs")
                                 .on_click(|_window, _cx| push_effect(SideEffect::ClearLogs)),
                         ),
                 ),
@@ -4244,6 +4684,7 @@ pub fn diagnostics_panel_with_ui(
                     label,
                     state.settings.log_level == lvl,
                     false,
+                    focus.as_deref_mut(),
                     move |_window, _cx| push_effect(SideEffect::SetLogLevel(lvl)),
                 )
             }),
@@ -4254,28 +4695,14 @@ pub fn diagnostics_panel_with_ui(
         .flex()
         .flex_col()
         .gap(px(Space::SM))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(Space::MD))
-                .child(runtime_lvl_pills)
-                .child(
-                    Button::new("Open in Notepad")
-                        .id("diag-open-notepad")
-                        .on_click(|_window, _cx| push_effect(SideEffect::OpenLogFile)),
-                ),
-        )
+        .child(runtime_lvl_pills)
         .child(
             div()
                 .font(Fonts::sans())
                 .text_size(px(Type::XS))
                 .line_height(px(Type::LINE_XS))
                 .text_color(Text::MUTED)
-                .child("Pairing tokens, device secrets and video frames are never logged. Open desktop.log directly in Notepad."),
+                .child("Pairing tokens, device secrets and video frames are never logged."),
         )
         .into_any_element();
 
@@ -4394,6 +4821,7 @@ pub fn updates_modal(
     on_close: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
     mut focus: Option<&mut FocusContext<'_>>,
 ) -> AnyElement {
+    let backdrop_close = on_close.clone();
     let close_btn = Button::ghost("Close")
         .id("updates-modal-close")
         .focus_with(focus.as_deref_mut(), "updates-modal-close")
@@ -4570,29 +4998,7 @@ pub fn updates_modal(
         } else {
             info.changelog
                 .lines()
-                .map(|line| {
-                    let trimmed = line.trim_end();
-                    div()
-                        .font(Fonts::sans())
-                        .text_size(px(Type::XS))
-                        .line_height(px(Type::LINE_XS))
-                        .text_color(if trimmed.starts_with('#') {
-                            Text::PRIMARY
-                        } else {
-                            Text::BODY
-                        })
-                        .font_weight(if trimmed.starts_with('#') {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .child(if trimmed.is_empty() {
-                            " ".to_string()
-                        } else {
-                            trimmed.to_string()
-                        })
-                        .into_any_element()
-                })
+                .map(render_markdown_changelog_line)
                 .collect()
         };
 
@@ -4660,7 +5066,11 @@ pub fn updates_modal(
         );
     }
 
-    card = card.child(footer);
+    card = card
+        .child(footer)
+        .on_mouse_down(gpui::MouseButton::Left, |_ev, _window, cx| {
+            cx.stop_propagation();
+        });
 
     div()
         .id("updates-modal-overlay")
@@ -4671,6 +5081,11 @@ pub fn updates_modal(
         .justify_center()
         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.68))
         .p(px(24.0))
+        .on_mouse_down(gpui::MouseButton::Left, move |_ev, window, cx| {
+            if let Some(ref cb) = backdrop_close {
+                cb(window, cx);
+            }
+        })
         .child(card)
         .into_any_element()
 }
@@ -4736,7 +5151,7 @@ fn card_kv_row(label: impl Into<SharedString>, value_el: AnyElement, is_last: bo
             div()
                 .flex_shrink_0()
                 .font(Fonts::sans())
-                .text_size(px(Type::TWO_XS))
+                .text_size(px(Type::XS))
                 .text_color(Text::MUTED)
                 .child(label.into()),
         )
@@ -4853,7 +5268,7 @@ fn log_level_colour(level: phonecam_protocol::LogLevel) -> Hsla {
     match level {
         phonecam_protocol::LogLevel::Error => Status::DANGER_TEXT,
         phonecam_protocol::LogLevel::Warn => Status::WARN,
-        phonecam_protocol::LogLevel::Info => Accent::DEFAULT,
+        phonecam_protocol::LogLevel::Info => Accent::HOVER,
         _ => Text::MUTED,
     }
 }
@@ -4869,6 +5284,7 @@ pub fn preferences_drawer(
     on_close: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
     focus: Option<&mut FocusContext<'_>>,
 ) -> AnyElement {
+    let backdrop_close = on_close.clone();
     div()
         .id("preferences-overlay")
         .absolute()
@@ -4878,6 +5294,11 @@ pub fn preferences_drawer(
         .justify_end()
         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
         .p(px(Space::XL))
+        .on_mouse_down(gpui::MouseButton::Left, move |_ev, window, cx| {
+            if let Some(ref cb) = backdrop_close {
+                cb(window, cx);
+            }
+        })
         .child(
             div()
                 .id("preferences-drawer-scroll")
@@ -4890,6 +5311,9 @@ pub fn preferences_drawer(
                 .border_color(SHELL.control_border)
                 .bg(SHELL.panel)
                 .p(px(16.0))
+                .on_mouse_down(gpui::MouseButton::Left, |_ev, _window, cx| {
+                    cx.stop_propagation();
+                })
                 .child(preferences_panel_with_focus(state, on_close, focus)),
         )
         .into_any_element()
@@ -4952,18 +5376,6 @@ fn preferences_panel_with_focus(
             }))
             .on_change(|val, _window, _cx| push_effect(SideEffect::SetAutoStartStream(val)))
             .into_element(),
-        )
-        .child(
-            Toggle::new("Auto-connect on USB plug", state.settings.auto_connect_usb)
-                .id("prefs-auto-connect-usb")
-                .focus_with(focus.as_deref_mut(), "prefs-auto-connect-usb")
-                .detail(Some(if state.settings.auto_connect_usb {
-                    "Automatic USB setup"
-                } else {
-                    "Manual"
-                }))
-                .on_change(|val, _window, _cx| push_effect(SideEffect::SetAutoConnectUsb(val)))
-                .into_element(),
         )
         .child(
             Toggle::new(
@@ -5037,7 +5449,7 @@ fn key_value_toned(label: &str, value: &str, tone: Option<Tone>) -> AnyElement {
         .child(
             div()
                 .font(Fonts::sans())
-                .text_size(px(Type::TWO_XS))
+                .text_size(px(Type::XS))
                 .text_color(Text::MUTED)
                 .child(label.to_string()),
         )
@@ -5047,7 +5459,7 @@ fn key_value_toned(label: &str, value: &str, tone: Option<Tone>) -> AnyElement {
                 .min_w(px(0.0))
                 .truncate()
                 .text_right()
-                .font(Fonts::sans())
+                .font(numeric_font(Fonts::SANS))
                 .text_size(px(Type::TWO_SM))
                 .text_color(tone.map(|t| t.fg()).unwrap_or(Text::HEADING))
                 .child(value.to_string()),
@@ -5060,8 +5472,10 @@ fn pill_button(
     label: impl Into<SharedString>,
     selected: bool,
     disabled: bool,
+    focus: Option<&mut FocusContext<'_>>,
     on_click: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    let id_str: SharedString = id.into();
     let (border, background, text) = if selected {
         (
             Accent::DEFAULT.alpha(0.75),
@@ -5073,7 +5487,7 @@ fn pill_button(
     };
 
     let mut el = div()
-        .id(gpui::ElementId::Name(id.into()))
+        .id(gpui::ElementId::Name(id_str.clone()))
         .flex()
         .flex_row()
         .flex_shrink_0()
@@ -5112,7 +5526,7 @@ fn pill_button(
             .cursor_pointer()
             .hover(move |style| style.border_color(hover_border).bg(hover_bg))
             .active(|style| style.opacity(0.85))
-            .focus(|style| style.border_2().border_color(Accent::DEFAULT))
+            .focus(|style| style.border_color(Accent::HOVER))
             .on_click(move |_event, window, cx| cb(window, cx))
             .on_key_down(move |ev, window, cx| {
                 if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
@@ -5120,6 +5534,10 @@ fn pill_button(
                     cx.stop_propagation();
                 }
             });
+        if let Some(ctx) = focus {
+            let (handle, idx) = ctx.acquire(id_str.as_ref());
+            el = el.track_focus(&handle).tab_index(idx);
+        }
     }
 
     el.into_any_element()
@@ -5130,8 +5548,10 @@ fn pill_button_compact(
     label: impl Into<SharedString>,
     selected: bool,
     disabled: bool,
+    focus: Option<&mut FocusContext<'_>>,
     on_click: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    let id_str: SharedString = id.into();
     let (border, background, text) = if selected {
         (
             Accent::DEFAULT.alpha(0.75),
@@ -5143,7 +5563,7 @@ fn pill_button_compact(
     };
 
     let mut el = div()
-        .id(gpui::ElementId::Name(id.into()))
+        .id(gpui::ElementId::Name(id_str.clone()))
         .flex()
         .flex_row()
         .flex_shrink_0()
@@ -5182,7 +5602,7 @@ fn pill_button_compact(
             .cursor_pointer()
             .hover(move |style| style.border_color(hover_border).bg(hover_bg))
             .active(|style| style.opacity(0.85))
-            .focus(|style| style.border_2().border_color(Accent::DEFAULT))
+            .focus(|style| style.border_color(Accent::HOVER))
             .on_click(move |_event, window, cx| cb(window, cx))
             .on_key_down(move |ev, window, cx| {
                 if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
@@ -5190,9 +5610,204 @@ fn pill_button_compact(
                     cx.stop_propagation();
                 }
             });
+        if let Some(ctx) = focus {
+            let (handle, idx) = ctx.acquire(id_str.as_ref());
+            el = el.track_focus(&handle).tab_index(idx);
+        }
     }
 
     el.into_any_element()
+}
+
+/// Parses inline `**bold**` spans into `(text, is_bold)` segments.
+pub(crate) fn parse_inline_bold(text: &str) -> Vec<(String, bool)> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("**") {
+        let before = &rest[..start];
+        if !before.is_empty() {
+            spans.push((before.to_string(), false));
+        }
+        let after_open = &rest[start + 2..];
+        if let Some(end) = after_open.find("**") {
+            let bold_part = &after_open[..end];
+            if !bold_part.is_empty() {
+                spans.push((bold_part.to_string(), true));
+            }
+            rest = &after_open[end + 2..];
+        } else {
+            spans.push((rest[start..].to_string(), false));
+            rest = "";
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        spans.push((rest.to_string(), false));
+    }
+    spans
+}
+
+fn render_inline_markdown_runs(text: &str, base_color: Hsla) -> AnyElement {
+    let spans = parse_inline_bold(text);
+    if spans.len() <= 1 && spans.first().is_none_or(|(_, bold)| !bold) {
+        return div()
+            .font(Fonts::sans())
+            .text_size(px(Type::XS))
+            .line_height(px(Type::LINE_XS))
+            .text_color(base_color)
+            .child(text.to_string())
+            .into_any_element();
+    }
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_baseline()
+        .children(spans.into_iter().map(|(chunk, bold)| {
+            div()
+                .font(Fonts::sans())
+                .text_size(px(Type::XS))
+                .line_height(px(Type::LINE_XS))
+                .font_weight(if bold {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(if bold { Text::PRIMARY } else { base_color })
+                .child(chunk)
+        }))
+        .into_any_element()
+}
+
+/// Renders one line of GitHub Release Markdown (`#`/`##`/`###`, `- `/`• `, `**bold**`).
+pub(crate) fn render_markdown_changelog_line(line: &str) -> AnyElement {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return div().h(px(4.0)).into_any_element();
+    }
+    if let Some(heading) = trimmed
+        .strip_prefix("### ")
+        .or_else(|| trimmed.strip_prefix("## "))
+        .or_else(|| trimmed.strip_prefix("# "))
+    {
+        return div()
+            .pt(px(4.0))
+            .font(Fonts::sans())
+            .text_size(px(Type::TWO_SM))
+            .line_height(px(Type::LINE_TWO_SM))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(Text::PRIMARY)
+            .child(heading.trim().to_string())
+            .into_any_element();
+    }
+    if let Some(bullet) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+    {
+        return div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(Space::SM))
+            .pl(px(4.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font(Fonts::sans())
+                    .text_size(px(Type::XS))
+                    .line_height(px(Type::LINE_XS))
+                    .text_color(Accent::HOVER)
+                    .child("•"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(render_inline_markdown_runs(bullet.trim(), Text::BODY)),
+            )
+            .into_any_element();
+    }
+    render_inline_markdown_runs(trimmed, Text::BODY)
+}
+
+/// Standard resolution tiers ordered highest-to-lowest for capability summaries.
+const STANDARD_RES_TIERS: [&str; 6] = ["4K", "1440p", "1080p", "720p", "480p", "360p"];
+
+/// Looks up the maximum achievable FPS for `selected_res` from `cam.resolution_max_fps`.
+pub fn selected_res_max_fps(
+    cam: &phonecam_protocol::CameraCapability,
+    selected_res: &str,
+) -> Option<u32> {
+    if selected_res.is_empty() || selected_res == "auto" {
+        return None;
+    }
+    if let Some(&fps) = cam.resolution_max_fps.get(selected_res) {
+        return Some(fps);
+    }
+    let target_label = resolution_label_of(selected_res);
+    cam.resolution_max_fps
+        .iter()
+        .filter(|(res, _)| resolution_label_of(res) == target_label)
+        .map(|(_, &fps)| fps)
+        .max()
+}
+
+/// Returns the highest standard resolution tier (e.g. `"1080p"`) supporting `>= 60` fps.
+pub fn highest_60fps_resolution_label(
+    cam: &phonecam_protocol::CameraCapability,
+) -> Option<&'static str> {
+    for &tier in &STANDARD_RES_TIERS {
+        let supported = cam
+            .resolution_max_fps
+            .iter()
+            .any(|(res, &fps)| resolution_label_of(res) == tier && fps >= 60);
+        if supported {
+            return Some(tier);
+        }
+    }
+    None
+}
+
+/// Builds a concise 1-line lens capability summary derived from `resolution_max_fps`
+/// (e.g. `"Max 60 fps up to 1080p · 4K up to 30 fps"`), eliminating noisy raw sensor dumps.
+pub fn lens_capability_summary(cam: &phonecam_protocol::CameraCapability) -> Option<String> {
+    if !cam.resolution_max_fps.is_empty() {
+        let max_60_tier = highest_60fps_resolution_label(cam);
+        let highest_any = STANDARD_RES_TIERS.iter().copied().find_map(|tier| {
+            cam.resolution_max_fps
+                .iter()
+                .filter(|(res, _)| resolution_label_of(res) == tier)
+                .map(|(_, &fps)| fps)
+                .max()
+                .map(|fps| (tier, fps))
+        });
+
+        return match (max_60_tier, highest_any) {
+            (Some(tier60), Some((top_tier, top_fps))) if top_tier != tier60 && top_fps < 60 => {
+                Some(format!(
+                    "Max 60 fps up to {tier60} · {top_tier} up to {top_fps} fps"
+                ))
+            }
+            (Some(tier60), _) => Some(format!("Max 60 fps up to {tier60}")),
+            (None, Some((top_tier, top_fps))) => Some(format!("Up to {top_tier} at {top_fps} fps")),
+            (None, None) => None,
+        };
+    }
+
+    // Fallback when older phone app omits `resolution_max_fps`.
+    let top_tier = STANDARD_RES_TIERS.iter().copied().find(|&tier| {
+        cam.resolutions
+            .iter()
+            .any(|r| resolution_label_of(r) == tier)
+    })?;
+    let max_fps = cam.fps.iter().copied().max().unwrap_or(30);
+    if max_fps >= 60 && top_tier == "4K" {
+        Some("Max 60 fps up to 1080p · 4K up to 30 fps".to_string())
+    } else if max_fps >= 60 {
+        Some(format!("Max 60 fps up to {top_tier}"))
+    } else {
+        Some(format!("Up to {top_tier} at {max_fps} fps"))
+    }
 }
 
 const OUTPUT_SIZE_PRESETS: [(u32, u32); 6] = [
@@ -5852,12 +6467,23 @@ mod tests {
                 min_zoom: 1.0,
                 max_zoom: 10.0,
                 orientation_degrees: 90,
+                resolution_max_fps: std::collections::BTreeMap::from([
+                    ("3840x2160".into(), 30),
+                    ("1920x1080".into(), 60),
+                    ("1280x720".into(), 60),
+                ]),
+                high_speed_sizes: vec!["1920x1080".into()],
             }],
         });
+        state.vcam.backend = Some("Media Foundation (Windows 11)".into());
+        state.ml_status = Some("Local AI (ONNX DirectML)".into());
+        state.settings.lut_strength = 0.85;
+        state.settings.custom_lut_name = Some("Kodak2383.cube".into());
 
         let _el = capture_panel(&state);
         let _diag = diagnostics_panel(&state);
         let _pref = preferences_panel(&state);
+        let _pub = publish_panel(&state);
     }
 
     #[test]
@@ -5976,6 +6602,7 @@ mod tests {
                 usb_help_expanded: false,
                 labs_expanded: false,
                 gesture_ref_expanded: false,
+                pending_zoom: None,
             },
             &callbacks,
             None,
@@ -5988,6 +6615,7 @@ mod tests {
                 usb_help_expanded: true,
                 labs_expanded: true,
                 gesture_ref_expanded: true,
+                pending_zoom: Some(2.0),
             },
             &callbacks,
             None,
@@ -6073,5 +6701,95 @@ mod tests {
         assert!(!cleaned.contains('\u{270b}'));
         assert_eq!(cleaned, "Tracking Locked");
         let _strip = status_strip(&AppState::default());
+    }
+
+    #[test]
+    fn lens_capability_summary_is_concise_and_honors_resolution_max_fps() {
+        let cam = phonecam_protocol::CameraCapability {
+            id: "0".into(),
+            facing: phonecam_protocol::CameraFacing::Back,
+            resolutions: vec![
+                "3840x2160".into(),
+                "1920x1080".into(),
+                "1440x888".into(),
+                "1280x720".into(),
+                "352x288".into(),
+            ],
+            fps: vec![24, 30, 60],
+            torch: true,
+            focus: true,
+            zoom: true,
+            exposure: true,
+            white_balance: true,
+            min_zoom: 1.0,
+            max_zoom: 8.0,
+            orientation_degrees: 90,
+            resolution_max_fps: std::collections::BTreeMap::from([
+                ("3840x2160".into(), 30),
+                ("1920x1080".into(), 60),
+                ("1280x720".into(), 60),
+                ("352x288".into(), 60),
+            ]),
+            high_speed_sizes: vec!["1920x1080".into()],
+        };
+        let summary = lens_capability_summary(&cam).unwrap();
+        assert_eq!(summary, "Max 60 fps up to 1080p · 4K up to 30 fps");
+        assert!(!summary.contains("888p"));
+        assert!(!summary.contains("288p"));
+        assert_eq!(selected_res_max_fps(&cam, "3840x2160"), Some(30));
+        assert_eq!(selected_res_max_fps(&cam, "1920x1080"), Some(60));
+        assert_eq!(selected_res_max_fps(&cam, "auto"), None);
+        assert_eq!(highest_60fps_resolution_label(&cam), Some("1080p"));
+    }
+
+    #[test]
+    fn disambiguate_camera_labels_distinguishes_duplicate_facings() {
+        let mk = |id: &str, facing, min_zoom| phonecam_protocol::CameraCapability {
+            id: id.into(),
+            facing,
+            resolutions: vec!["1920x1080".into()],
+            fps: vec![30],
+            torch: false,
+            focus: true,
+            zoom: true,
+            exposure: true,
+            white_balance: true,
+            min_zoom,
+            max_zoom: 4.0,
+            orientation_degrees: 90,
+            resolution_max_fps: Default::default(),
+            high_speed_sizes: Default::default(),
+        };
+        let cams = vec![
+            mk("0", phonecam_protocol::CameraFacing::Back, 1.0),
+            mk("2", phonecam_protocol::CameraFacing::Back, 0.5),
+            mk("1", phonecam_protocol::CameraFacing::Front, 1.0),
+            mk("3", phonecam_protocol::CameraFacing::Front, 1.0),
+        ];
+        assert_eq!(
+            disambiguate_camera_labels(&cams),
+            vec![
+                "Back Main",
+                "Back Ultrawide (ID 2)",
+                "Front Main",
+                "Front #2 (ID 3)",
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_changelog_parser_handles_headings_bullets_and_bold() {
+        assert_eq!(
+            parse_inline_bold("Added **3D LUTs** and **60 fps**"),
+            vec![
+                ("Added ".to_string(), false),
+                ("3D LUTs".to_string(), true),
+                (" and ".to_string(), false),
+                ("60 fps".to_string(), true),
+            ]
+        );
+        let _h = render_markdown_changelog_line("### Highlights");
+        let _b = render_markdown_changelog_line("- **Fast** local AI bokeh");
+        let _p = render_markdown_changelog_line("Plain text");
     }
 }

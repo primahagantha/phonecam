@@ -35,7 +35,7 @@ pub use views::{
     bind_keys, default_keybindings, drain_effects, push_effect, AppView, ExitFocusPreview,
     ReleaseInfo, SelectTabCapture, SelectTabDiagnostics, SelectTabPublish, SelectTabSetup,
     SelectTabStream, SelectTabVideo, SideEffect, Tab, TabNext, TabPrev, ToggleFocusPreview,
-    ToggleStream, UpdateStatus,
+    ToggleStream, UpdateStatus, VcamState,
 };
 
 /// Bundled open-source Inter and JetBrains Mono TrueType fonts embedded into the
@@ -49,6 +49,8 @@ pub fn bundled_fonts() -> Vec<Cow<'static, [u8]>> {
         Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Bold.ttf")),
         Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")),
         Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf")),
     ]
 }
 
@@ -59,7 +61,7 @@ mod tests {
     #[test]
     fn bundled_fonts_are_valid_truetype_binaries() {
         let fonts = bundled_fonts();
-        assert_eq!(fonts.len(), 6);
+        assert_eq!(fonts.len(), 8);
         for (idx, font) in fonts.iter().enumerate() {
             assert!(
                 font.len() > 100_000,

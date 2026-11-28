@@ -13,7 +13,7 @@ pub use state::{
     bitrate_for, camera_facing_label, format_battery, format_bytes, format_duration,
     format_log_time, now_ms, screen_mode_label, stream_phase_label, thermal_label, AppState,
     CoreStatus, FailureCode, LogLine, LogSource, Notice, NoticeAction, PairingPrompt, ReleaseInfo,
-    Settings, UpdateStatus,
+    Settings, UpdateStatus, VcamState,
 };
 
 use std::collections::HashMap;
@@ -42,6 +42,9 @@ pub struct AppView {
     pub labs_expanded: bool,
     /// Labs -> Supported gestures reference collapsed/expanded state.
     pub gesture_ref_expanded: bool,
+    /// Optimistic local zoom target while `SetZoom` is in flight to the phone
+    /// so the Zoom slider thumb never snaps back mid-drag.
+    pub pending_zoom: Option<f32>,
     /// Auto-arm QR pairing once on first run when no device has paired yet.
     auto_armed_first_run: bool,
     /// Which network's code the user picked, when the PC is on several.
@@ -75,6 +78,7 @@ impl AppView {
             usb_help_expanded: false,
             labs_expanded: false,
             gesture_ref_expanded: false,
+            pending_zoom: None,
             auto_armed_first_run: false,
             pairing_network: 0,
             preview_image: None,
@@ -143,18 +147,39 @@ impl AppView {
             self.auto_armed_first_run = true;
             push_effect(SideEffect::ArmPairing);
         }
+        // Reconcile optimistic zoom target once phone catches up or disconnects.
+        if !state.has_device() || state.pending_camera_id.is_some() {
+            self.pending_zoom = None;
+        } else if let (Some(target), Some(live)) = (
+            self.pending_zoom,
+            state
+                .core
+                .as_ref()
+                .and_then(|c| c.phone.as_ref())
+                .map(|p| p.zoom)
+                .filter(|z| *z > 0.0),
+        ) {
+            if (live - target).abs() < 0.06 {
+                self.pending_zoom = None;
+            }
+        }
         self.state = state;
     }
 
     /// Installs a decoded picture. The pixels are BGRA.
     ///
-    /// Returns `None` because `gpui::RenderImage` owns its pixel frames safely.
+    /// Returns `Some(pixels)` if the buffer length does not match `width * height * 4`
+    /// so the caller can reclaim it immediately. Otherwise returns `None` once
+    /// wrapped in `gpui::RenderImage` (GPUI 0.2.2 stores `data: SmallVec<[Frame; 1]>`
+    /// privately without an `into_raw()` extractor, so buffers are freed synchronously
+    /// via `Arc::try_unwrap` without unsound pointer provenance casts).
     pub fn set_preview(&mut self, pixels: Vec<u8>, width: u32, height: u32) -> Option<Vec<u8>> {
         self.set_preview_in(pixels, width, height, None)
     }
 
     /// Installs a decoded picture into the preview slot and drops the GPU atlas
-    /// texture from two frames ago so VRAM remains bounded without unsafe aliasing.
+    /// texture from two frames ago so VRAM and heap remain strictly bounded
+    /// without unsafe aliasing or UB.
     pub fn set_preview_in(
         &mut self,
         pixels: Vec<u8>,
@@ -166,10 +191,21 @@ impl AppView {
             if let Some(w) = window.as_mut() {
                 let _ = w.drop_image(frame_2_ago.clone());
             }
-            drop(frame_2_ago);
+            // Drop synchronously when we hold exclusive ownership after GPU handoff.
+            match std::sync::Arc::try_unwrap(frame_2_ago) {
+                Ok(owned) => drop(owned),
+                Err(shared) => drop(shared),
+            }
         }
 
         self.previous_preview_image = self.preview_image.take();
+
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px_count| px_count.checked_mul(4));
+        if width == 0 || height == 0 || expected != Some(pixels.len()) {
+            return Some(pixels);
+        }
 
         if let Some(buffer) = image::RgbaImage::from_raw(width, height, pixels) {
             self.preview_image = Some(std::sync::Arc::new(gpui::RenderImage::new(vec![
@@ -190,14 +226,20 @@ impl AppView {
             if let Some(w) = window.as_mut() {
                 let _ = w.drop_image(prev.clone());
             }
-            drop(prev);
+            match std::sync::Arc::try_unwrap(prev) {
+                Ok(owned) => drop(owned),
+                Err(shared) => drop(shared),
+            }
         }
 
         if let Some(curr) = self.preview_image.take() {
             if let Some(w) = window.as_mut() {
                 let _ = w.drop_image(curr.clone());
             }
-            drop(curr);
+            match std::sync::Arc::try_unwrap(curr) {
+                Ok(owned) => drop(owned),
+                Err(shared) => drop(shared),
+            }
         }
 
         None
@@ -343,6 +385,16 @@ impl Render for AppView {
                 });
             })
         };
+        let on_set_zoom: Rc<dyn Fn(f32, &mut Window, &mut gpui::App) + 'static> = {
+            let view = view.clone();
+            Rc::new(move |zoom, _window, app| {
+                push_effect(SideEffect::SetZoom(zoom));
+                view.update(app, |this, cx| {
+                    this.pending_zoom = Some(zoom);
+                    cx.notify();
+                });
+            })
+        };
 
         let ui_state = panels::RailUiState {
             show_preferences: self.show_preferences,
@@ -350,6 +402,7 @@ impl Render for AppView {
             usb_help_expanded: self.usb_help_expanded,
             labs_expanded: self.labs_expanded,
             gesture_ref_expanded: self.gesture_ref_expanded,
+            pending_zoom: self.pending_zoom,
         };
         let callbacks = panels::PanelCallbacks {
             on_toggle_preferences: Some(on_toggle_preferences),
@@ -358,10 +411,19 @@ impl Render for AppView {
             on_toggle_usb_help: Some(on_toggle_usb_help),
             on_toggle_labs: Some(on_toggle_labs),
             on_toggle_gesture_ref: Some(on_toggle_gesture_ref),
+            on_set_zoom: Some(on_set_zoom),
         };
 
         let mut focus_handles = std::mem::take(&mut self.focus_handles);
-        let (status_strip_el, stage, rail_el, prefs_overlay_el, updates_overlay_el) = {
+        let (
+            status_strip_el,
+            notice_bar_el,
+            stage,
+            rail_el,
+            prefs_overlay_el,
+            updates_overlay_el,
+            pair_prompt_el,
+        ) = {
             let mut focus_ctx = widgets::FocusContext::new(&mut focus_handles, cx);
 
             let status_strip_el = panels::status_strip_with_ui(
@@ -370,6 +432,8 @@ impl Render for AppView {
                 &callbacks,
                 Some(&mut focus_ctx),
             );
+
+            let notice_bar_el = panels::notice_bar_with_focus(&self.state, Some(&mut focus_ctx));
 
             let stage: gpui::AnyElement = match &content {
                 StageContent::Picture => {
@@ -463,12 +527,23 @@ impl Render for AppView {
                 None
             };
 
+            let pair_prompt_el = if self.state.pairing_prompt.is_some() {
+                Some(panels::pair_request_prompt_with_focus(
+                    &self.state,
+                    Some(&mut focus_ctx),
+                ))
+            } else {
+                None
+            };
+
             (
                 status_strip_el,
+                notice_bar_el,
                 stage,
                 rail_el,
                 prefs_overlay_el,
                 updates_overlay_el,
+                pair_prompt_el,
             )
         };
         self.focus_handles = focus_handles;
@@ -501,7 +576,9 @@ impl Render for AppView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ExitFocusPreview, _window, cx| {
-                if this.show_updates {
+                if this.state.pairing_prompt.is_some() {
+                    push_effect(SideEffect::ResolvePair(false));
+                } else if this.show_updates {
                     this.show_updates = false;
                     cx.notify();
                 } else if this.show_preferences {
@@ -551,7 +628,7 @@ impl Render for AppView {
             .text_size(px(Type::TWO_SM))
             .text_color(Text::PRIMARY)
             .child(status_strip_el)
-            .child(panels::notice_bar(&self.state));
+            .child(notice_bar_el);
 
         if let Some(toast) = self.state.toast.clone() {
             root = root.child(panels::toast(&toast));
@@ -567,8 +644,8 @@ impl Render for AppView {
             root = root.child(updates);
         }
 
-        if self.state.pairing_prompt.is_some() {
-            root = root.child(panels::pair_request_prompt(&self.state));
+        if let Some(prompt_el) = pair_prompt_el {
+            root = root.child(prompt_el);
         }
 
         root
@@ -701,6 +778,11 @@ mod tests {
         assert!(view.clear_preview().is_none());
         assert!(view.preview_image.is_none());
         assert!(view.previous_preview_image.is_none());
+
+        // Dimension mismatch returns the buffer to caller instead of dropping it.
+        let mismatched = vec![1u8; 12];
+        let returned = view.set_preview(mismatched, 5, 5);
+        assert_eq!(returned.as_ref().map(|v| v.len()), Some(12));
     }
 
     #[test]

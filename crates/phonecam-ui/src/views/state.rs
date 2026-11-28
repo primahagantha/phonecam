@@ -284,6 +284,10 @@ pub struct Settings {
     pub white_balance_kelvin: Option<u32>,
     pub focus_distance: Option<f32>,
     pub lut_preset: phonecam_media::LutPreset,
+    /// 3D LUT blend strength (`0.0..=1.0`, default `1.0`).
+    pub lut_strength: f32,
+    /// Display name of the loaded custom `.cube` 3D LUT, if any.
+    pub custom_lut_name: Option<String>,
     pub portrait_blur: bool,
     pub portrait_blur_intensity: f32,
     pub auto_framing: bool,
@@ -317,7 +321,7 @@ impl Default for Settings {
             window_x: None,
             window_y: None,
             window_width: 1280.0,
-            window_height: 840.0,
+            window_height: 720.0,
             window_maximized: false,
             preview_enabled: true,
             last_device_id: None,
@@ -325,6 +329,8 @@ impl Default for Settings {
             white_balance_kelvin: None,
             focus_distance: None,
             lut_preset: phonecam_media::LutPreset::None,
+            lut_strength: 1.0,
+            custom_lut_name: None,
             portrait_blur: false,
             portrait_blur_intensity: 0.70,
             auto_framing: false,
@@ -333,10 +339,18 @@ impl Default for Settings {
             minimize_to_tray: true,
             stream_audio: false,
             audio_output_device: None,
-            auto_start_stream: false,
+            auto_start_stream: true,
             auto_rotate: false,
         }
     }
+}
+
+/// Host virtual camera backend metadata surfaced in the UI (`Output` / `System`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VcamState {
+    /// Active virtual camera backend label, e.g. `"Media Foundation (Windows 11)"`,
+    /// `"DirectShow (Windows 10)"`, or `"v4l2loopback (Linux)"`.
+    pub backend: Option<String>,
 }
 
 /// The loopback connection's own state, separate from the core's.
@@ -423,6 +437,11 @@ pub struct AppState {
     pub update_status: UpdateStatus,
     /// Running desktop app SemVer string.
     pub current_version: String,
+    /// Host virtual camera backend metadata (e.g. Media Foundation vs DirectShow).
+    pub vcam: VcamState,
+    /// Active local CV/ML backend status shown in Labs (e.g. `"Local AI (ONNX DirectML)"`,
+    /// `"Local AI (ONNX)"`, or `"Fast CPU Fallback"`).
+    pub ml_status: Option<String>,
 }
 
 impl Default for AppState {
@@ -450,6 +469,8 @@ impl Default for AppState {
             tracking_locked: false,
             update_status: UpdateStatus::Idle,
             current_version: env!("CARGO_PKG_VERSION").to_string(),
+            vcam: VcamState::default(),
+            ml_status: None,
         }
     }
 }
@@ -550,6 +571,14 @@ impl AppState {
             .and_then(|c| c.vcam.as_ref())
             .map(|v| v.consumers)
             .unwrap_or(0)
+    }
+
+    pub fn vcam_backend(&self) -> Option<&str> {
+        self.vcam
+            .backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     /// Adds a notice, replacing one with the same key in place.
@@ -740,18 +769,33 @@ pub fn bitrate_for(resolution: &str, fps: u32, current: u64) -> u64 {
         return current;
     };
     let short = w.min(h);
+    let high_fps = fps >= 50;
     if short >= 2000 {
-        16_000_000
+        if high_fps {
+            24_000_000
+        } else {
+            20_000_000
+        }
     } else if short >= 1400 {
-        12_000_000
+        if high_fps {
+            16_000_000
+        } else {
+            12_000_000
+        }
     } else if short >= 1000 {
-        if fps >= 50 {
+        if high_fps {
             12_000_000
         } else {
             8_000_000
         }
     } else if short >= 700 {
-        4_000_000
+        if high_fps {
+            6_000_000
+        } else {
+            4_000_000
+        }
+    } else if high_fps {
+        2_500_000
     } else {
         1_500_000
     }
@@ -1010,11 +1054,15 @@ mod tests {
     fn bitrate_for_scales_cleanly_by_resolution_and_fps() {
         assert_eq!(bitrate_for("auto", 30, 5_500_000), 5_500_000);
         assert_eq!(bitrate_for("640x480", 30, 4_000_000), 1_500_000);
+        assert_eq!(bitrate_for("640x480", 60, 4_000_000), 2_500_000);
         assert_eq!(bitrate_for("1280x720", 30, 8_000_000), 4_000_000);
+        assert_eq!(bitrate_for("1280x720", 60, 8_000_000), 6_000_000);
         assert_eq!(bitrate_for("1920x1080", 30, 4_000_000), 8_000_000);
         assert_eq!(bitrate_for("1920x1080", 60, 4_000_000), 12_000_000);
         assert_eq!(bitrate_for("1080x1920", 30, 4_000_000), 8_000_000);
-        assert_eq!(bitrate_for("3840x2160", 30, 4_000_000), 16_000_000);
+        assert_eq!(bitrate_for("2560x1440", 30, 4_000_000), 12_000_000);
+        assert_eq!(bitrate_for("2560x1440", 60, 4_000_000), 16_000_000);
+        assert_eq!(bitrate_for("3840x2160", 30, 4_000_000), 20_000_000);
     }
 
     #[test]
@@ -1040,7 +1088,10 @@ mod tests {
         assert!(!s.auto_framing);
         assert!(!s.portrait_blur);
         assert!(!s.stream_audio);
-        assert!(!s.auto_start_stream);
+        assert!(s.auto_start_stream);
         assert!(!s.auto_rotate);
+        assert_eq!(s.window_height, 720.0);
+        assert!((s.lut_strength - 1.0).abs() < 1e-6);
+        assert!(s.custom_lut_name.is_none());
     }
 }

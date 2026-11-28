@@ -124,8 +124,8 @@ pub const SHELL: ShellColors = ShellColors {
     control: hsla_from_hex(0x18212c),
     hover: hsla_from_hex(0x212d3c),
     border: hsla_from_hex(0x1d2633),
-    control_border: hsla_from_hex(0x2d3a4c),
-    control_border_hover: hsla_from_hex(0x44566e),
+    control_border: hsla_from_hex(0x475569),
+    control_border_hover: hsla_from_hex(0x64748b),
 };
 
 /// The one accent. Means "active, selected, or actionable". Never "healthy".
@@ -345,7 +345,7 @@ impl Tone {
             Self::Ok => Status::OK,
             Self::Warn => Status::WARN,
             Self::Danger => Status::DANGER_TEXT,
-            Self::Accent => Accent::DEFAULT,
+            Self::Accent => Accent::HOVER,
         }
     }
 
@@ -517,6 +517,22 @@ mod tests {
     #[test]
     fn the_accent_passes_aa_on_a_panel() {
         assert!(contrast(Accent::DEFAULT, SHELL.panel) >= 4.5);
+        assert!(
+            contrast(Tone::Accent.fg(), SHELL.panel) >= 6.5,
+            "Tone::Accent.fg() must exceed 6.5:1 on panel"
+        );
+        assert!(
+            contrast(Tone::Accent.fg(), SHELL.control) >= 4.5,
+            "Tone::Accent.fg() must pass WCAG AA on control fill"
+        );
+        assert!(
+            contrast(Tone::Accent.fg(), Tone::Accent.fill()) >= 4.5,
+            "Tone::Accent.fg() must pass WCAG AA on Tone::Accent.fill()"
+        );
+        assert!(
+            contrast(SHELL.control_border, SHELL.panel) >= 2.4,
+            "SHELL.control_border must provide crisp non-text boundary contrast"
+        );
     }
 
     #[test]

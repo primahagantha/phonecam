@@ -43,8 +43,12 @@ pub enum SideEffect {
     SetWhiteBalance(Option<u32>),
     SetFocus(Option<f32>),
     SetLutFilter(phonecam_media::LutPreset),
+    SetLutStrength(f32),
+    LoadCustomLut,
+    ClearCustomLut,
     SetPortraitBlur(bool, f32),
     SetAutoFraming(bool),
+    ResetAutoFraming,
     SetHandGestures(bool),
     SetAutoConnectUsb(bool),
     SetMinimizeToTray(bool),
@@ -204,12 +208,20 @@ mod tests {
         push_effect(SideEffect::SetAutoStartStream(true));
         push_effect(SideEffect::SetAutoRotate(true));
         push_effect(SideEffect::SetAudioOutputDevice(Some("default".into())));
+        push_effect(SideEffect::SetLutStrength(0.75));
+        push_effect(SideEffect::LoadCustomLut);
+        push_effect(SideEffect::ClearCustomLut);
+        push_effect(SideEffect::ResetAutoFraming);
         assert_eq!(
             drain_effects(),
             vec![
                 SideEffect::SetAutoStartStream(true),
                 SideEffect::SetAutoRotate(true),
                 SideEffect::SetAudioOutputDevice(Some("default".into())),
+                SideEffect::SetLutStrength(0.75),
+                SideEffect::LoadCustomLut,
+                SideEffect::ClearCustomLut,
+                SideEffect::ResetAutoFraming,
             ]
         );
     }
