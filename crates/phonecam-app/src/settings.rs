@@ -76,6 +76,12 @@ struct SettingsFile {
     #[serde(default)]
     lut_preset: Option<phonecam_media::LutPreset>,
     #[serde(default)]
+    lut_strength: Option<f32>,
+    #[serde(default)]
+    custom_lut_name: Option<String>,
+    #[serde(default)]
+    custom_lut_path: Option<String>,
+    #[serde(default)]
     portrait_blur: Option<bool>,
     #[serde(default)]
     portrait_blur_intensity: Option<f32>,
@@ -203,6 +209,15 @@ fn coerce(file: SettingsFile) -> Settings {
         white_balance_kelvin: file.white_balance_kelvin.or(defaults.white_balance_kelvin),
         focus_distance: file.focus_distance.or(defaults.focus_distance),
         lut_preset: file.lut_preset.unwrap_or(defaults.lut_preset),
+        lut_strength: file
+            .lut_strength
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(0.0, 1.0))
+            .unwrap_or(defaults.lut_strength),
+        custom_lut_name: file
+            .custom_lut_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         portrait_blur: file.portrait_blur.unwrap_or(defaults.portrait_blur),
         portrait_blur_intensity: file
             .portrait_blur_intensity
@@ -226,6 +241,24 @@ fn is_dimension(value: u32) -> bool {
 }
 
 static CACHED_SERVER_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static CACHED_CUSTOM_LUT_PATH: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+/// Loads the persisted custom `.cube` LUT file path from `desktop-settings.json`, if any.
+pub fn load_custom_lut_path() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(settings_path()).ok()?;
+    let file = serde_json::from_str::<SettingsFile>(&text).ok()?;
+    let path = file
+        .custom_lut_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    *CACHED_CUSTOM_LUT_PATH.lock() = Some(path.clone());
+    Some(PathBuf::from(path))
+}
+
+/// Updates the cached custom `.cube` LUT file path that is persisted alongside settings.
+pub fn set_custom_lut_path(path: Option<&std::path::Path>) {
+    *CACHED_CUSTOM_LUT_PATH.lock() = path.map(|p| p.to_string_lossy().into_owned());
+}
 
 /// Loads the persisted `server_id` from `desktop-settings.json`, or generates a
 /// new one once and persists it so phones recognize this PC across restarts.
@@ -289,6 +322,18 @@ fn save_at(
         .filter(|s| !s.trim().is_empty())
         .or(fallback_server_id);
 
+    let preserved_custom_lut_path = if settings.custom_lut_name.is_some() {
+        CACHED_CUSTOM_LUT_PATH.lock().clone().or_else(|| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<SettingsFile>(&text).ok())
+                .and_then(|f| f.custom_lut_path)
+                .filter(|s| !s.trim().is_empty())
+        })
+    } else {
+        None
+    };
+
     let file = SettingsFile {
         vcam_enabled: Some(settings.vcam_enabled),
         output_mirror: Some(settings.output_mirror),
@@ -316,6 +361,9 @@ fn save_at(
         white_balance_kelvin: settings.white_balance_kelvin,
         focus_distance: settings.focus_distance,
         lut_preset: Some(settings.lut_preset),
+        lut_strength: Some(settings.lut_strength.clamp(0.0, 1.0)),
+        custom_lut_name: settings.custom_lut_name.clone(),
+        custom_lut_path: preserved_custom_lut_path,
         portrait_blur: Some(settings.portrait_blur),
         portrait_blur_intensity: Some(settings.portrait_blur_intensity),
         auto_framing: Some(settings.auto_framing),
@@ -479,14 +527,32 @@ mod tests {
     }
 
     #[test]
-    fn auto_start_and_auto_rotate_default_false_and_parse() {
+    fn auto_start_and_auto_rotate_defaults_and_parse() {
         let defaults = parse("{}");
-        assert!(!defaults.auto_start_stream);
+        assert!(defaults.auto_start_stream);
         assert!(!defaults.auto_rotate);
 
-        let enabled = parse(r#"{"auto_start_stream": true, "auto_rotate": true}"#);
-        assert!(enabled.auto_start_stream);
-        assert!(enabled.auto_rotate);
+        let toggled = parse(r#"{"auto_start_stream": false, "auto_rotate": true}"#);
+        assert!(!toggled.auto_start_stream);
+        assert!(toggled.auto_rotate);
+    }
+
+    #[test]
+    fn lut_strength_and_custom_lut_name_coerce_and_clamp() {
+        let defaults = parse("{}");
+        assert!((defaults.lut_strength - 1.0).abs() < 1e-6);
+        assert_eq!(defaults.custom_lut_name, None);
+
+        let valid = parse(r#"{"lut_strength": 0.65, "custom_lut_name": "Kodak 2383"}"#);
+        assert!((valid.lut_strength - 0.65).abs() < 1e-6);
+        assert_eq!(valid.custom_lut_name.as_deref(), Some("Kodak 2383"));
+
+        let clamped_hi = parse(r#"{"lut_strength": 2.5, "custom_lut_name": "  "}"#);
+        assert!((clamped_hi.lut_strength - 1.0).abs() < 1e-6);
+        assert_eq!(clamped_hi.custom_lut_name, None);
+
+        let clamped_lo = parse(r#"{"lut_strength": -0.5}"#);
+        assert!((clamped_lo.lut_strength - 0.0).abs() < 1e-6);
     }
 
     #[test]

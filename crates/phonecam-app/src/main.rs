@@ -486,17 +486,22 @@ fn apply_effect(
             let (fps, bitrate) = {
                 let state = runtime.state.lock();
                 let fps_opt = (state.settings.fps > 0).then_some(state.settings.fps);
+                let eff_fps = if state.settings.fps == 0 {
+                    30
+                } else {
+                    state.settings.fps
+                };
                 let prev_default = phonecam_ui::views::bitrate_for(
                     &state.settings.resolution,
-                    state.settings.fps,
+                    eff_fps,
                     state.settings.bitrate,
                 );
-                let next_bitrate = if state.settings.bitrate == prev_default {
-                    phonecam_ui::views::bitrate_for(
-                        &resolution,
-                        state.settings.fps,
-                        state.settings.bitrate,
-                    )
+                let scaled =
+                    phonecam_ui::views::bitrate_for(&resolution, eff_fps, state.settings.bitrate);
+                let next_bitrate = if state.settings.bitrate == prev_default
+                    || state.settings.resolution.eq_ignore_ascii_case("auto")
+                {
+                    scaled
                 } else {
                     state.settings.bitrate
                 };
@@ -505,8 +510,36 @@ fn apply_effect(
             runtime.set_video(resolution, fps, bitrate);
         }
         SideEffect::SetVideo { fps, bitrate } => {
-            let resolution = runtime.state.lock().settings.resolution.clone();
-            runtime.set_video(resolution, fps, bitrate);
+            let (resolution, next_bitrate) = {
+                let state = runtime.state.lock();
+                let res = state.settings.resolution.clone();
+                let next_fps = fps.filter(|&f| f > 0).unwrap_or(0);
+                let fps_changed = next_fps != state.settings.fps;
+                let bitrate_unchanged = bitrate == state.settings.bitrate;
+                let next_bitrate = if fps_changed && bitrate_unchanged {
+                    let prev_eff = if state.settings.fps == 0 {
+                        30
+                    } else {
+                        state.settings.fps
+                    };
+                    let next_eff = if next_fps == 0 { 30 } else { next_fps };
+                    let prev_default =
+                        phonecam_ui::views::bitrate_for(&res, prev_eff, state.settings.bitrate);
+                    let scaled =
+                        phonecam_ui::views::bitrate_for(&res, next_eff, state.settings.bitrate);
+                    if state.settings.bitrate == prev_default
+                        || (next_eff >= 50 && state.settings.bitrate < scaled)
+                    {
+                        scaled
+                    } else {
+                        bitrate
+                    }
+                } else {
+                    bitrate
+                };
+                (res, next_bitrate)
+            };
+            runtime.set_video(resolution, fps, next_bitrate);
         }
         SideEffect::SetQualityMode(auto) => runtime.set_quality_mode(auto),
         SideEffect::SetScreenMode(mode) => runtime.set_screen_mode(mode),
@@ -517,10 +550,52 @@ fn apply_effect(
         SideEffect::SetWhiteBalance(kelvin) => runtime.set_white_balance(kelvin),
         SideEffect::SetFocus(distance) => runtime.set_focus(distance),
         SideEffect::SetLutFilter(preset) => runtime.set_lut_filter(preset),
+        SideEffect::SetLutStrength(strength) => runtime.set_lut_strength(strength),
+        SideEffect::LoadCustomLut => match tray::open_cube_lut_dialog(hwnd) {
+            tray::SaveDialogResult::Selected(path) => match runtime.load_custom_lut(&path) {
+                Ok(name) => {
+                    runtime
+                        .state
+                        .lock()
+                        .set_toast(format!("Loaded LUT: {name}"), Timing::TOAST_MS as i64);
+                    runtime.bump_state_version();
+                }
+                Err(err) => {
+                    runtime.log_error(
+                        "custom_lut_failed",
+                        &format!("Could not load .cube LUT: {err}"),
+                    );
+                }
+            },
+            tray::SaveDialogResult::Cancelled => {}
+            tray::SaveDialogResult::Unavailable => {
+                runtime.state.lock().set_toast(
+                    "File picker for .cube LUTs is unavailable on this platform",
+                    Timing::TOAST_MS as i64,
+                );
+                runtime.bump_state_version();
+            }
+        },
+        SideEffect::ClearCustomLut => {
+            runtime.clear_custom_lut();
+            runtime
+                .state
+                .lock()
+                .set_toast("Cleared custom LUT", Timing::TOAST_MS as i64);
+            runtime.bump_state_version();
+        }
         SideEffect::SetPortraitBlur(enabled, intensity) => {
             runtime.set_portrait_blur(enabled, intensity)
         }
         SideEffect::SetAutoFraming(enabled) => runtime.set_auto_framing(enabled),
+        SideEffect::ResetAutoFraming => {
+            runtime.reset_auto_framing();
+            runtime
+                .state
+                .lock()
+                .set_toast("Auto-framing recentered", Timing::TOAST_MS as i64);
+            runtime.bump_state_version();
+        }
         SideEffect::SetHandGestures(enabled) => runtime.set_hand_gestures(enabled),
         SideEffect::SetAutoConnectUsb(enabled) => runtime.set_auto_connect_usb(enabled),
         SideEffect::SetMinimizeToTray(enabled) => runtime.set_minimize_to_tray(enabled),

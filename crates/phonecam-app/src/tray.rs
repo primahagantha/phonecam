@@ -626,6 +626,65 @@ pub fn save_diagnostics_dialog(_hwnd: Option<isize>) -> SaveDialogResult {
     SaveDialogResult::Unavailable
 }
 
+/// Opens a native Windows file picker filtered to `*.cube` 3D LUT files.
+#[cfg(windows)]
+pub fn open_cube_lut_dialog(hwnd: Option<isize>) -> SaveDialogResult {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Controls::Dialogs::{
+        CommDlgExtendedError, GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let mut file_buf = [0u16; 1024];
+    let filter: Vec<u16> = "3D LUT files (*.cube)\0*.cube\0All files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "Load 3D .cube LUT\0".encode_utf16().collect();
+    let def_ext: Vec<u16> = "cube\0".encode_utf16().collect();
+
+    let owner = hwnd
+        .filter(|h| *h != 0)
+        .map(|h| HWND(h as *mut _))
+        .unwrap_or_default();
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    // SAFETY: `GetOpenFileNameW` writes at most `nMaxFile` UTF-16 code units into `file_buf`,
+    // and all string pointers in `ofn` remain pinned on the stack across the modal Win32 call.
+    if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+        let len = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        let os = OsString::from_wide(&file_buf[..len]);
+        SaveDialogResult::Selected(std::path::PathBuf::from(os))
+    // SAFETY: `CommDlgExtendedError` reads thread-local common dialog status with no pointers.
+    } else if unsafe { CommDlgExtendedError().0 } == 0 {
+        SaveDialogResult::Cancelled
+    } else {
+        SaveDialogResult::Unavailable
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_cube_lut_dialog(_hwnd: Option<isize>) -> SaveDialogResult {
+    SaveDialogResult::Unavailable
+}
+
 fn find_icon_path_in(candidates: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
     candidates.iter().find(|p| p.is_file()).cloned()
 }
@@ -760,8 +819,10 @@ mod imp {
     ) -> LRESULT {
         match message {
             WM_PHONECAM_TRAY => {
-                let event = lparam.0 as u32;
-                // WM_LBUTTONUP shows the window; WM_RBUTTONUP opens the menu.
+                // Under NOTIFYICON_VERSION_4, LOWORD(lParam) carries the notification event
+                // while HIWORD(lParam) carries the icon ID (important on Windows 10 1809-22H2).
+                let event = (lparam.0 as u32) & 0xFFFF;
+                // WM_LBUTTONUP shows the window; WM_RBUTTONUP / WM_CONTEXTMENU opens the menu.
                 if event == WM_LBUTTONUP {
                     if let Some(commands) = COMMANDS.get() {
                         commands.lock().push(TrayCommand::ShowWindow);

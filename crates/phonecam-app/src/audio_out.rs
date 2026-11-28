@@ -119,6 +119,7 @@ mod platform {
         hdr: Box<WAVEHDR>,
         data: Box<[u8]>,
         prepared: bool,
+        in_flight: bool,
     }
 
     impl AudioSlot {
@@ -127,11 +128,12 @@ mod platform {
                 hdr: Box::new(WAVEHDR::default()),
                 data: vec![0u8; capacity].into_boxed_slice(),
                 prepared: false,
+                in_flight: false,
             }
         }
 
         fn is_done(&self) -> bool {
-            if !self.prepared {
+            if !self.in_flight {
                 return true;
             }
             fence(Ordering::Acquire);
@@ -142,7 +144,7 @@ mod platform {
         }
     }
 
-    /// WinMM `waveOut` player with pre-allocated ring buffers.
+    /// WinMM `waveOut` player with pre-allocated, pre-prepared ring buffers.
     pub struct WaveOutPlayer {
         hwo: HWAVEOUT,
         slots: Vec<AudioSlot>,
@@ -153,7 +155,8 @@ mod platform {
 
     impl WaveOutPlayer {
         /// Opens a Windows playback device (`"default"` uses `WAVE_MAPPER`, any
-        /// other string matches a device name returned by [`list_output_devices`]).
+        /// other string matches a device name returned by [`list_output_devices`]),
+        /// preparing all [`RING_SLOTS`] `WAVEHDR` buffers once up front.
         pub fn open(device: &str, sample_rate: u32) -> Result<Self, String> {
             let rate = if sample_rate == 0 {
                 48_000
@@ -192,18 +195,41 @@ mod platform {
                 ));
             }
 
-            let mut slots = Vec::with_capacity(RING_SLOTS);
-            for _ in 0..RING_SLOTS {
-                slots.push(AudioSlot::new(SLOT_CAPACITY_BYTES));
-            }
-
-            Ok(Self {
+            let mut player = Self {
                 hwo,
-                slots,
+                slots: Vec::with_capacity(RING_SLOTS),
                 cursor: 0,
                 sample_rate: rate,
                 device_name: device.to_string(),
-            })
+            };
+
+            let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
+            for _ in 0..RING_SLOTS {
+                let mut slot = AudioSlot::new(SLOT_CAPACITY_BYTES);
+                slot.hdr.lpData = PSTR(slot.data.as_mut_ptr());
+                slot.hdr.dwBufferLength = SLOT_CAPACITY_BYTES as u32;
+                slot.hdr.dwBytesRecorded = 0;
+                slot.hdr.dwUser = 0;
+                slot.hdr.dwFlags = 0;
+                slot.hdr.dwLoops = 0;
+                slot.hdr.lpNext = null_mut();
+                slot.hdr.reserved = 0;
+
+                let hdr_ptr: *mut WAVEHDR = &mut *slot.hdr;
+                // SAFETY: `player.hwo` is an open WinMM output handle; `hdr_ptr` and its
+                // `lpData` point to stable boxed heap allocations of `SLOT_CAPACITY_BYTES`
+                // that remain pinned at the same addresses until `close()`/`Drop` unprepares
+                // them via `waveOutUnprepareHeader`.
+                let prep_res = unsafe { waveOutPrepareHeader(player.hwo, hdr_ptr, hdr_size) };
+                if prep_res != MMSYSERR_NOERROR {
+                    player.close();
+                    return Err(format!("waveOutPrepareHeader failed (code {prep_res})"));
+                }
+                slot.prepared = true;
+                player.slots.push(slot);
+            }
+
+            Ok(player)
         }
 
         pub fn sample_rate(&self) -> u32 {
@@ -214,7 +240,42 @@ mod platform {
             &self.device_name
         }
 
-        /// Writes 16-bit mono PCM bytes to the WinMM output ring without allocating.
+        /// Stops playback, unprepares all pre-prepared `WAVEHDR` buffers once, and closes `hwo`.
+        pub fn close(&mut self) {
+            if !self.hwo.is_invalid() {
+                // SAFETY: `self.hwo` is an open WinMM output handle; `waveOutReset` stops
+                // playback and marks all queued headers `WHDR_DONE` so they can be
+                // safely unprepared before freeing `slots`.
+                unsafe {
+                    let _ = waveOutReset(self.hwo);
+                }
+
+                let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
+                for slot in &mut self.slots {
+                    if slot.prepared {
+                        slot.hdr.dwBufferLength = SLOT_CAPACITY_BYTES as u32;
+                        let hdr_ptr: *mut WAVEHDR = &mut *slot.hdr;
+                        // SAFETY: `waveOutReset` has completed and `hdr_ptr` was prepared on
+                        // `self.hwo` with the full `SLOT_CAPACITY_BYTES` backing buffer.
+                        unsafe {
+                            let _ = waveOutUnprepareHeader(self.hwo, hdr_ptr, hdr_size);
+                        }
+                        slot.prepared = false;
+                        slot.in_flight = false;
+                    }
+                }
+
+                // SAFETY: All prepared headers have been reset and unprepared; closing `self.hwo`
+                // releases the WinMM device handle exactly once.
+                unsafe {
+                    let _ = waveOutClose(self.hwo);
+                }
+                self.hwo = HWAVEOUT::default();
+            }
+        }
+
+        /// Writes 16-bit mono PCM bytes to the WinMM output ring without allocating or
+        /// re-preparing `WAVEHDR` buffers.
         pub fn write_pcm(&mut self, pcm: &[u8]) -> Result<(), String> {
             let aligned_len = pcm.len() & !1;
             if aligned_len == 0 {
@@ -229,7 +290,7 @@ mod platform {
 
         fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
             let slot = &mut self.slots[self.cursor];
-            if slot.prepared && !slot.is_done() {
+            if slot.in_flight && !slot.is_done() {
                 // Brief bounded wait (up to 4 ms) so jitter bursts don't immediately
                 // drop frames, while ensuring the audio socket reader never stalls.
                 let mut ready = false;
@@ -246,45 +307,29 @@ mod platform {
                 }
             }
 
-            let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
-            if slot.prepared {
-                let hdr_ptr: *mut WAVEHDR = &mut *slot.hdr;
-                // SAFETY: `self.hwo` is an open `HWAVEOUT` handle, `hdr_ptr` points to the
-                // heap-allocated `WAVEHDR` previously prepared with `waveOutPrepareHeader`,
-                // and `WHDR_DONE` was observed set.
-                let unprep = unsafe { waveOutUnprepareHeader(self.hwo, hdr_ptr, hdr_size) };
-                if unprep != MMSYSERR_NOERROR {
-                    tracing::warn!("waveOutUnprepareHeader returned {unprep}");
-                }
-                slot.prepared = false;
-            }
-
             slot.data[..chunk.len()].copy_from_slice(chunk);
-            slot.hdr.lpData = PSTR(slot.data.as_mut_ptr());
             slot.hdr.dwBufferLength = chunk.len() as u32;
-            slot.hdr.dwBytesRecorded = 0;
-            slot.hdr.dwUser = 0;
-            slot.hdr.dwFlags = 0;
-            slot.hdr.dwLoops = 0;
-            slot.hdr.lpNext = null_mut();
-            slot.hdr.reserved = 0;
-
-            let hdr_ptr: *mut WAVEHDR = &mut *slot.hdr;
-            // SAFETY: `self.hwo` is open; `hdr_ptr` and its `lpData` point to boxed heap
-            // allocations whose addresses remain stable until `Drop` / `waveOutUnprepareHeader`,
-            // and `dwBufferLength <= slot.data.len()`.
-            let prep_res = unsafe { waveOutPrepareHeader(self.hwo, hdr_ptr, hdr_size) };
-            if prep_res != MMSYSERR_NOERROR {
-                return Err(format!("waveOutPrepareHeader failed (code {prep_res})"));
+            // Clear WHDR_DONE while keeping WHDR_PREPARED intact across reuses.
+            // SAFETY: `slot.hdr` is a valid heap-allocated `WAVEHDR` not currently owned by
+            // WinMM (`!in_flight || WHDR_DONE`), and `read_unaligned`/`write_unaligned` handle
+            // `#[repr(C, packed(1))]` safely.
+            unsafe {
+                let flags_ptr = std::ptr::addr_of_mut!(slot.hdr.dwFlags);
+                let flags = flags_ptr.read_unaligned() & !WHDR_DONE;
+                flags_ptr.write_unaligned(flags);
             }
-            slot.prepared = true;
 
-            // SAFETY: `hdr_ptr` is prepared and valid for `chunk.len()` bytes of `slot.data`;
-            // WinMM retains read access until `WHDR_DONE` is set or `waveOutReset` completes.
+            let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
+            let hdr_ptr: *mut WAVEHDR = &mut *slot.hdr;
+            // SAFETY: `self.hwo` is open; `hdr_ptr` was prepared once in `open()` for
+            // `SLOT_CAPACITY_BYTES` and `chunk.len() <= SLOT_CAPACITY_BYTES`. WinMM retains
+            // read access until `WHDR_DONE` is observed or `waveOutReset` completes in `close()`.
             let write_res = unsafe { waveOutWrite(self.hwo, hdr_ptr, hdr_size) };
             if write_res != MMSYSERR_NOERROR {
+                slot.in_flight = false;
                 return Err(format!("waveOutWrite failed (code {write_res})"));
             }
+            slot.in_flight = true;
 
             self.cursor = (self.cursor + 1) % self.slots.len();
             Ok(())
@@ -293,33 +338,7 @@ mod platform {
 
     impl Drop for WaveOutPlayer {
         fn drop(&mut self) {
-            if !self.hwo.is_invalid() {
-                // SAFETY: `self.hwo` is an open WinMM output handle; `waveOutReset` stops
-                // playback and marks all queued headers `WHDR_DONE` so they can be
-                // safely unprepared before freeing `slots`.
-                unsafe {
-                    let _ = waveOutReset(self.hwo);
-                }
-
-                let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
-                for slot in &mut self.slots {
-                    if slot.prepared {
-                        let hdr_ptr: *mut WAVEHDR = &mut *slot.hdr;
-                        // SAFETY: `waveOutReset` has completed and `hdr_ptr` was prepared on `self.hwo`.
-                        unsafe {
-                            let _ = waveOutUnprepareHeader(self.hwo, hdr_ptr, hdr_size);
-                        }
-                        slot.prepared = false;
-                    }
-                }
-
-                // SAFETY: All prepared headers have been reset and unprepared; closing `self.hwo`
-                // releases the WinMM device handle exactly once.
-                unsafe {
-                    let _ = waveOutClose(self.hwo);
-                }
-                self.hwo = HWAVEOUT::default();
-            }
+            self.close();
         }
     }
 }

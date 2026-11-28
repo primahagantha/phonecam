@@ -25,6 +25,193 @@ pub struct Registrar {
     path: PathBuf,
 }
 
+/// Virtual camera backend detected on the host OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VcamBackend {
+    MediaFoundation,
+    DirectShow,
+    V4l2Loopback,
+    #[default]
+    None,
+}
+
+impl VcamBackend {
+    /// Human-readable backend label surfaced in the UI (`state.vcam.backend`).
+    pub fn display_label(self) -> Option<&'static str> {
+        match self {
+            Self::MediaFoundation => Some("Media Foundation (Windows 11)"),
+            Self::DirectShow => Some("DirectShow (Windows 10)"),
+            Self::V4l2Loopback => Some("v4l2loopback (Linux)"),
+            Self::None => None,
+        }
+    }
+
+    fn parse_token(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "media_foundation" | "mediafoundation" | "mf" => Self::MediaFoundation,
+            "directshow" | "dshow" => Self::DirectShow,
+            "v4l2loopback" | "v4l2" => Self::V4l2Loopback,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Structured result parsed from `phonecam-vcam-register.exe --status` or Linux `v4l2loopback` probing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VcamStatusReport {
+    pub state: RegistrationState,
+    pub backend: VcamBackend,
+    pub preferred_backend: VcamBackend,
+}
+
+impl VcamStatusReport {
+    /// Returns the display label for the active backend (falling back to the host's
+    /// preferred backend when not yet registered so the UI still shows what backend will be used).
+    pub fn backend_label(&self) -> Option<&'static str> {
+        self.backend
+            .display_label()
+            .or_else(|| self.preferred_backend.display_label())
+    }
+}
+
+/// Parses structured key-value lines emitted by `phonecam-vcam-register.exe --status`.
+pub fn parse_status_output(success: bool, output: &str) -> VcamStatusReport {
+    let mut backend = VcamBackend::None;
+    let mut preferred_backend = VcamBackend::None;
+    let mut installed_flag: Option<bool> = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some((key, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let val = val.split('#').next().unwrap_or("").trim();
+        match key.as_str() {
+            "backend" => backend = VcamBackend::parse_token(val),
+            "preferred_backend" => preferred_backend = VcamBackend::parse_token(val),
+            "installed" => {
+                installed_flag = match val.to_ascii_lowercase().as_str() {
+                    "yes" | "true" | "1" => Some(true),
+                    "no" | "false" | "0" => Some(false),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    let is_registered = installed_flag.unwrap_or(success) && success;
+    let state = if is_registered {
+        RegistrationState::Registered
+    } else {
+        RegistrationState::NotRegistered {
+            detail: output.trim().to_string(),
+        }
+    };
+
+    VcamStatusReport {
+        state,
+        backend,
+        preferred_backend,
+    }
+}
+
+/// Checks virtual camera status on the current OS (Windows registrar or Linux `v4l2loopback`).
+pub fn check_host_vcam(exe_dir: Option<&Path>) -> VcamStatusReport {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = exe_dir;
+        probe_linux_v4l2loopback()
+    }
+
+    #[cfg(windows)]
+    {
+        match Registrar::locate(exe_dir) {
+            Some(registrar) => registrar.status_report(),
+            None => VcamStatusReport {
+                state: RegistrationState::Unavailable {
+                    detail: "the virtual camera registrar was not found beside the app".into(),
+                },
+                backend: VcamBackend::None,
+                preferred_backend: VcamBackend::None,
+            },
+        }
+    }
+
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        let _ = exe_dir;
+        VcamStatusReport {
+            state: RegistrationState::Unavailable {
+                detail: "virtual camera registration is not supported on this platform".into(),
+            },
+            backend: VcamBackend::None,
+            preferred_backend: VcamBackend::None,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_v4l2loopback() -> VcamStatusReport {
+    let module_loaded = Path::new("/sys/module/v4l2loopback").exists();
+    let mut found_device: Option<PathBuf> = None;
+
+    if let Ok(entries) = std::fs::read_dir("/sys/class/video4linux") {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("video"))
+            .collect();
+        names.sort();
+        for name in names {
+            let label = std::fs::read_to_string(format!("/sys/class/video4linux/{name}/name"))
+                .unwrap_or_default();
+            let dev_path = PathBuf::from(format!("/dev/{name}"));
+            if !dev_path.exists() {
+                continue;
+            }
+            let lower = label.to_ascii_lowercase();
+            if lower.contains("phonecam")
+                || lower.contains("v4l2loopback")
+                || lower.contains("dummy")
+            {
+                found_device = Some(dev_path);
+                break;
+            }
+            if found_device.is_none()
+                && Path::new(&format!("/sys/devices/virtual/video4linux/{name}")).exists()
+            {
+                found_device = Some(dev_path);
+            }
+        }
+    }
+
+    if let Some(_dev) = found_device {
+        VcamStatusReport {
+            state: RegistrationState::Registered,
+            backend: VcamBackend::V4l2Loopback,
+            preferred_backend: VcamBackend::V4l2Loopback,
+        }
+    } else if module_loaded {
+        VcamStatusReport {
+            state: RegistrationState::NotRegistered {
+                detail: "v4l2loopback kernel module is loaded, but no virtual /dev/video* device was found.".into(),
+            },
+            backend: VcamBackend::V4l2Loopback,
+            preferred_backend: VcamBackend::V4l2Loopback,
+        }
+    } else {
+        VcamStatusReport {
+            state: RegistrationState::NotRegistered {
+                detail: "v4l2loopback is not loaded. Run: sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"PhoneCam Camera\"".into(),
+            },
+            backend: VcamBackend::V4l2Loopback,
+            preferred_backend: VcamBackend::V4l2Loopback,
+        }
+    }
+}
+
 /// What `--status` said.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistrationState {
@@ -139,20 +326,22 @@ impl Registrar {
         &self.path
     }
 
+    /// Asks whether the camera is registered **and enumerable**, returning both
+    /// registration state and parsed backend metadata (`Media Foundation` vs `DirectShow`).
+    pub fn status_report(&self) -> VcamStatusReport {
+        match self.run(&["--status"]) {
+            Ok((success, output)) => parse_status_output(success, &output),
+            Err(detail) => VcamStatusReport {
+                state: RegistrationState::Unavailable { detail },
+                backend: VcamBackend::None,
+                preferred_backend: VcamBackend::None,
+            },
+        }
+    }
+
     /// Asks whether the camera is registered **and enumerable**.
     pub fn status(&self) -> RegistrationState {
-        match self.run(&["--status"]) {
-            Ok((success, output)) => {
-                if success {
-                    RegistrationState::Registered
-                } else {
-                    RegistrationState::NotRegistered {
-                        detail: output.trim().to_string(),
-                    }
-                }
-            }
-            Err(detail) => RegistrationState::Unavailable { detail },
-        }
+        self.status_report().state
     }
 
     /// Registers the camera. Attempts direct execution first, then falls back to
@@ -526,5 +715,44 @@ mod tests {
             RegistrationState::NotRegistered { detail } => assert!(detail.contains("ABSENT")),
             other => panic!("expected NotRegistered, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_status_output_extracts_media_foundation_and_directshow_backends() {
+        let mf_out = "\
+Virtual camera status check for 'PhoneCam Camera':
+  backend: media_foundation
+  preferred_backend: media_foundation
+  installed: yes
+  Device enumerable: YES
+";
+        let mf = parse_status_output(true, mf_out);
+        assert!(mf.state.is_registered());
+        assert_eq!(mf.backend, VcamBackend::MediaFoundation);
+        assert_eq!(mf.backend_label(), Some("Media Foundation (Windows 11)"));
+
+        let ds_out = "\
+Virtual camera status check for 'PhoneCam Camera':
+  backend: directshow
+  preferred_backend: directshow
+  installed: yes
+  DirectShow capture filter: PRESENT
+";
+        let ds = parse_status_output(true, ds_out);
+        assert!(ds.state.is_registered());
+        assert_eq!(ds.backend, VcamBackend::DirectShow);
+        assert_eq!(ds.backend_label(), Some("DirectShow (Windows 10)"));
+
+        let missing_out = "\
+Virtual camera status check for 'PhoneCam Camera':
+  backend: none
+  preferred_backend: directshow
+  installed: no
+";
+        let missing = parse_status_output(false, missing_out);
+        assert!(!missing.state.is_registered());
+        assert_eq!(missing.backend, VcamBackend::None);
+        assert_eq!(missing.preferred_backend, VcamBackend::DirectShow);
+        assert_eq!(missing.backend_label(), Some("DirectShow (Windows 10)"));
     }
 }

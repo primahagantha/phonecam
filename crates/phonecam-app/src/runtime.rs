@@ -138,12 +138,16 @@ pub struct PublishScratch {
     pub spare: Vec<u8>,
     /// The last size published, so the state lock is not taken per frame.
     pub last_size: Option<(u32, u32)>,
-    /// Temporal auto-framing tracker (zoom 1.25, smoothing 0.12).
+    /// Temporal auto-framing tracker (One-Euro filtered, zoom 1.25, smoothing 0.12).
     pub tracker: phonecam_media::AutoFramingTracker,
-    /// Fast zero-allocation face detector for Center Stage face tracking.
-    pub face_detector: phonecam_media::FaceDetector,
-    /// OBSBOT-style hand gesture detector (Open Palm & Peace/V-Sign).
-    pub gesture_detector: phonecam_media::GestureDetector,
+    /// Sequence number of the last [`phonecam_media::VisionSnapshot`] consumed on this thread.
+    pub last_vision_seq: u64,
+    /// Generation counter matching `Runtime::auto_framing_reset_gen`.
+    pub last_reset_gen: u64,
+    /// Previous `auto_framing` toggle state so toggling off/on resets the tracker cleanly.
+    pub was_auto_framing: bool,
+    /// Pre-allocated scratch buffer for unrotating the 256×144 person matte when rotated.
+    pub matte_unrotated: Vec<u8>,
 }
 
 impl Default for PublishScratch {
@@ -158,8 +162,10 @@ impl Default for PublishScratch {
             spare: Vec::new(),
             last_size: None,
             tracker: phonecam_media::AutoFramingTracker::new(1.25, 0.12),
-            face_detector: phonecam_media::FaceDetector::new(),
-            gesture_detector: phonecam_media::GestureDetector::new(),
+            last_vision_seq: 0,
+            last_reset_gen: 0,
+            was_auto_framing: false,
+            matte_unrotated: Vec::new(),
         }
     }
 }
@@ -225,6 +231,9 @@ pub struct Runtime {
     pub vcam_registered: Arc<AtomicBool>,
     /// Last virtual camera registration/unregistration error, if any.
     pub vcam_error: Mutex<Option<String>>,
+    /// Active virtual camera backend label (e.g. `"Media Foundation (Windows 11)"`,
+    /// `"DirectShow (Windows 10)"`, or `"v4l2loopback (Linux)"`).
+    pub vcam_backend: Mutex<Option<String>>,
     /// True while a background virtual camera registration operation is running.
     pub vcam_starting: AtomicBool,
     /// Last known USB / ADB state so `broadcast_state()` never clobbers `core.usb`.
@@ -279,14 +288,32 @@ pub struct Runtime {
     output_follows_stream: AtomicBool,
     /// Atomic mirror of `settings.lut_preset` for lock-free per-frame reads in effects pipeline.
     lut_preset: AtomicU8,
+    /// Atomic mirror of `settings.lut_strength` (`0.0..=1.0` as `f32::to_bits`).
+    lut_strength: AtomicU32,
+    /// Loaded custom `.cube` 3D LUT (shared read-only via `Arc` on the video thread).
+    custom_lut: Mutex<Option<Arc<phonecam_media::Lut3D>>>,
+    /// Lock-free flag indicating whether `custom_lut` is currently loaded.
+    has_custom_lut: AtomicBool,
     /// Atomic mirror of `settings.portrait_blur` for lock-free per-frame reads in effects pipeline.
     portrait_blur: AtomicBool,
     /// Atomic mirror of `settings.portrait_blur_intensity` (f32::to_bits) for lock-free reads.
     portrait_blur_intensity: AtomicU32,
     /// Atomic mirror of `settings.auto_framing` for lock-free per-frame reads.
     auto_framing: AtomicBool,
+    /// Generation counter bumped on `ResetAutoFraming` or toggle so the video thread resets tracker.
+    auto_framing_reset_gen: AtomicU64,
     /// Atomic mirror of `settings.hand_gestures` for lock-free per-frame reads.
     hand_gestures: AtomicBool,
+    /// Dedicated background async vision pipeline (YuNet + Selfie Segmentation + CoreThree gestures).
+    vision: std::sync::OnceLock<Arc<phonecam_media::AsyncVisionPipeline>>,
+    /// Last ML backend code published into `state.ml_status` (`u8::MAX` = unpublished).
+    last_ml_backend: AtomicU8,
+    /// Monotonic counter for `DesktopToPhone::Ping { server_nonce }`.
+    ping_nonce_seq: AtomicU64,
+    /// Nonce of the most recently transmitted `Ping` packet, validated on `Pong`.
+    last_ping_nonce: AtomicU64,
+    /// Expiration timestamp (ms) for auto-clearing `state.gesture_action` HUD chip (~2.5s).
+    gesture_action_expires_at_ms: AtomicI64,
     /// Whether the desktop window is visible (false when minimized or hidden in tray).
     window_visible: AtomicBool,
     /// Whether `state.toast_expires_at_ms` is currently `Some(_)`.
@@ -333,6 +360,21 @@ impl Runtime {
         let mut quality = AdaptiveQuality::new();
         quality.set_enabled(settings.quality_mode == QualityMode::Auto);
 
+        // Gracefully reload persisted custom `.cube` LUT if its file still exists on disk.
+        let loaded_custom_lut = if state.settings.custom_lut_name.is_some() {
+            crate::settings::load_custom_lut_path()
+                .filter(|p| p.is_file())
+                .and_then(|path| phonecam_media::Lut3D::from_cube_file(&path).ok())
+                .map(Arc::new)
+        } else {
+            None
+        };
+        if loaded_custom_lut.is_none() && state.settings.custom_lut_name.is_some() {
+            state.settings.custom_lut_name = None;
+        }
+        let has_custom_lut = loaded_custom_lut.is_some();
+        let lut_strength = settings.lut_strength.clamp(0.0, 1.0);
+
         Arc::new_cyclic(|weak| Self {
             session: Arc::new(SessionState::default()),
             pairing: Arc::new(Mutex::new(PairingManager::new())),
@@ -361,6 +403,7 @@ impl Runtime {
             stage_max_us: Arc::new(Mutex::new([0; 3])),
             vcam_registered: Arc::new(AtomicBool::new(false)),
             vcam_error: Mutex::new(None),
+            vcam_backend: Mutex::new(None),
             vcam_starting: AtomicBool::new(false),
             usb_status: Mutex::new(phonecam_protocol::UsbStatus::default()),
             vcam_op_lock: Mutex::new(()),
@@ -385,10 +428,19 @@ impl Runtime {
             output_height: AtomicU32::new(settings.output_height),
             output_follows_stream: AtomicBool::new(settings.output_follows_stream),
             lut_preset: AtomicU8::new(lut_to_u8(settings.lut_preset)),
+            lut_strength: AtomicU32::new(lut_strength.to_bits()),
+            custom_lut: Mutex::new(loaded_custom_lut),
+            has_custom_lut: AtomicBool::new(has_custom_lut),
             portrait_blur: AtomicBool::new(settings.portrait_blur),
             portrait_blur_intensity: AtomicU32::new(settings.portrait_blur_intensity.to_bits()),
             auto_framing: AtomicBool::new(settings.auto_framing),
+            auto_framing_reset_gen: AtomicU64::new(0),
             hand_gestures: AtomicBool::new(settings.hand_gestures),
+            vision: std::sync::OnceLock::new(),
+            last_ml_backend: AtomicU8::new(u8::MAX),
+            ping_nonce_seq: AtomicU64::new(0),
+            last_ping_nonce: AtomicU64::new(0),
+            gesture_action_expires_at_ms: AtomicI64::new(0),
             window_visible: AtomicBool::new(true),
             has_active_toast: AtomicBool::new(false),
             toast_check_needed: AtomicBool::new(false),
@@ -437,6 +489,10 @@ impl Runtime {
             .store(state.settings.output_follows_stream, Ordering::Relaxed);
         self.lut_preset
             .store(lut_to_u8(state.settings.lut_preset), Ordering::Relaxed);
+        self.lut_strength.store(
+            state.settings.lut_strength.clamp(0.0, 1.0).to_bits(),
+            Ordering::Relaxed,
+        );
         self.portrait_blur
             .store(state.settings.portrait_blur, Ordering::Relaxed);
         self.portrait_blur_intensity.store(
@@ -449,6 +505,33 @@ impl Runtime {
             .store(state.settings.hand_gestures, Ordering::Relaxed);
         self.has_active_toast
             .store(state.toast_expires_at_ms.is_some(), Ordering::Relaxed);
+    }
+
+    /// Lazily spawns the dedicated background [`phonecam_media::AsyncVisionPipeline`] once
+    /// and returns a shared reference to it.
+    pub fn vision(&self) -> &Arc<phonecam_media::AsyncVisionPipeline> {
+        self.vision
+            .get_or_init(|| Arc::new(phonecam_media::AsyncVisionPipeline::spawn_default()))
+    }
+
+    /// Publishes the active local ML backend label into `state.ml_status` whenever
+    /// it changes (lock-free fast path on the 60 FPS video thread).
+    fn sync_ml_status_from_vision(&self, vision: &phonecam_media::AsyncVisionPipeline) {
+        let backend = vision.backend_status();
+        let code = match backend {
+            phonecam_media::MlBackendStatus::OnnxDirectMl => 2,
+            phonecam_media::MlBackendStatus::OnnxCpu => 1,
+            phonecam_media::MlBackendStatus::FastCpuFallback => 0,
+        };
+        if self.last_ml_backend.load(Ordering::Relaxed) != code {
+            self.last_ml_backend.store(code, Ordering::Relaxed);
+            let label = backend.status_label();
+            {
+                let mut state = self.state.lock();
+                state.ml_status = Some(label.to_string());
+            }
+            self.bump_state_version();
+        }
     }
 
     /// Updates `preview_enabled` atomically and clears any queued preview frame when turned off.
@@ -860,6 +943,10 @@ impl Runtime {
     /// with a message about a second copy of *this* app, which is not what
     /// happened.
     pub fn start(self: &Arc<Self>) -> Option<u16> {
+        // Initialize the background async vision worker once at app start so Labs
+        // displays the detected ML backend status immediately.
+        let vision = self.vision();
+        self.sync_ml_status_from_vision(vision);
         let port = std::env::var("PHONECAM_PORT")
             .ok()
             .and_then(|value| value.parse::<u16>().ok())
@@ -1131,7 +1218,7 @@ impl Runtime {
                     ) {
                         self.quality.lock().confirm(rung);
                     }
-                    self.reconcile_resolution_downgrade(&phone_state);
+                    self.reconcile_video_downgrade(&phone_state);
                     *self.session.phone_thermal.lock() = phone_state.thermal;
                     *self.session.phone_state.lock() = Some(phone_state);
                     // The phase rules live in the core and are unit tested there.
@@ -1173,12 +1260,22 @@ impl Runtime {
                     let mut state = self.state.lock();
                     state.phone_stats = Some(stats);
                 }
-                PhoneToDesktop::Pong { .. } => {
-                    let sent = self.session.ping_sent_at_us.swap(0, Ordering::Relaxed);
-                    if sent != 0 {
-                        self.session
-                            .rtt_us
-                            .store(now_us() - sent, Ordering::Relaxed);
+                PhoneToDesktop::Pong { client_nonce } => {
+                    let expected = self.last_ping_nonce.load(Ordering::Acquire);
+                    if expected != 0 && client_nonce == expected {
+                        let sent = self.session.ping_sent_at_us.swap(0, Ordering::AcqRel);
+                        if sent != 0 {
+                            let sample_us = now_us().saturating_sub(sent).max(1);
+                            let prev = self.session.rtt_us.load(Ordering::Relaxed);
+                            let smoothed = if prev <= 0 {
+                                sample_us
+                            } else {
+                                ((0.25 * sample_us as f64) + (0.75 * prev as f64)).round() as i64
+                            };
+                            self.session
+                                .rtt_us
+                                .store(smoothed.max(1), Ordering::Relaxed);
+                        }
                     }
                 }
                 PhoneToDesktop::PairToken { .. } => {
@@ -1376,7 +1473,6 @@ impl Runtime {
             decode_queue_len.fetch_sub(1, Ordering::Relaxed);
 
             let payload = &packet.buf[VIDEO_HEADER_SIZE..packet.total_len];
-            stats_window.note_frame(payload.len());
 
             if packet.flags.is_codec_config() {
                 if !decoder.set_parameter_sets(payload) {
@@ -1399,6 +1495,8 @@ impl Runtime {
                 let _ = buf_return_tx.try_send(buf);
                 continue;
             }
+
+            stats_window.note_frame(payload.len());
 
             let decode_started = now_us();
             let pts_us = packet.pts.max(0) as u64;
@@ -1488,6 +1586,8 @@ impl Runtime {
         let mut leftover: Option<u8> = None;
         let mut last_report_ms = 0i64;
         let mut last_published_level: f32 = 0.0;
+        let mut last_published_db: f32 = -60.0;
+        let mut smoothed_level: f32 = 0.0;
         let mut player: Option<crate::audio_out::WaveOutPlayer> = None;
         let mut active_out_gen: u64 = u64::MAX;
 
@@ -1605,18 +1705,48 @@ impl Runtime {
 
                     if sample_count > 0 {
                         let rms = ((sum_sq / sample_count as f64).sqrt() / 32768.0) as f32;
-                        let level = (peak * 0.7 + rms * 0.3).clamp(0.0, 1.0);
+                        let to_dbfs = |amp: f32| -> f32 {
+                            if amp <= 1e-3 {
+                                -60.0
+                            } else {
+                                (20.0 * amp.log10()).clamp(-60.0, 0.0)
+                            }
+                        };
+                        let peak_db = to_dbfs(peak);
+                        let rms_db = to_dbfs(rms);
+                        // Blend true Peak and RMS in dBFS, preserving digital clipping spikes (>= -0.5 dBFS).
+                        let combined_db = if peak >= 0.95 {
+                            peak_db
+                        } else {
+                            (peak_db * 0.65 + rms_db * 0.35).clamp(-60.0, 0.0)
+                        };
+                        let raw_level = if combined_db <= -59.5 {
+                            0.0
+                        } else {
+                            10.0_f32.powf(combined_db / 20.0).clamp(0.0, 1.0)
+                        };
+                        // Fast attack, smooth broadcast release ballistics.
+                        smoothed_level = if raw_level >= smoothed_level {
+                            raw_level
+                        } else {
+                            (smoothed_level * 0.80).max(raw_level)
+                        };
+                        if smoothed_level < 1e-3 {
+                            smoothed_level = 0.0;
+                        }
+                        let meter_db = to_dbfs(smoothed_level);
                         let now = now_ms();
-                        // Throttle UI snapshots to ~11 Hz and skip redundant bumps when level is steady.
-                        if now.saturating_sub(last_report_ms) >= 90
-                            && ((level - last_published_level).abs() >= 0.015
-                                || (level == 0.0 && last_published_level > 0.0))
+                        // Throttle UI VU updates to ~30 Hz (33 ms) with 0.5 dB deadband.
+                        if now.saturating_sub(last_report_ms) >= 33
+                            && ((meter_db - last_published_db).abs() >= 0.5
+                                || (smoothed_level == 0.0 && last_published_level > 0.0))
                         {
                             last_report_ms = now;
-                            last_published_level = level;
+                            last_published_level = smoothed_level;
+                            last_published_db = meter_db;
                             {
                                 let mut state = self.state.lock();
-                                state.audio_level = level;
+                                state.audio_level = smoothed_level;
                             }
                             self.bump_state_version();
                         }
@@ -1627,10 +1757,16 @@ impl Runtime {
                         let mut state = self.state.lock();
                         if state.audio_level > 0.0 {
                             state.audio_level = (state.audio_level * 0.8).max(0.0);
-                            if state.audio_level < 0.01 {
+                            if state.audio_level < 1e-3 {
                                 state.audio_level = 0.0;
                             }
+                            smoothed_level = state.audio_level;
                             last_published_level = state.audio_level;
+                            last_published_db = if state.audio_level <= 1e-3 {
+                                -60.0
+                            } else {
+                                (20.0 * state.audio_level.log10()).clamp(-60.0, 0.0)
+                            };
                             true
                         } else {
                             false
@@ -1700,45 +1836,102 @@ impl Runtime {
         writer.as_mut()
     }
 
-    fn process_hand_gestures(
+    /// Clears `state.gesture_action` (and `active_gesture`) once its ~2.5s HUD timeout elapses.
+    fn expire_gesture_chip_if_due(&self, now: i64) {
+        let expires = self.gesture_action_expires_at_ms.load(Ordering::Relaxed);
+        if expires > 0 && now >= expires {
+            if self
+                .gesture_action_expires_at_ms
+                .compare_exchange(expires, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                let mut changed = false;
+                {
+                    let mut state = self.state.lock();
+                    if state.gesture_action.take().is_some() {
+                        changed = true;
+                    }
+                    if state.active_gesture.take().is_some() {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.bump_state_version();
+                }
+            }
+        }
+    }
+
+    fn process_async_gesture(
         &self,
         scratch: &mut PublishScratch,
-        width: usize,
-        height: usize,
-        face: Option<phonecam_media::FaceRect>,
+        gesture_res: phonecam_media::GestureResult,
+        is_new_frame: bool,
+        auto_framing: bool,
     ) {
-        let gesture_event = scratch
-            .gesture_detector
-            .detect(&scratch.bgra, width, height, face);
-        if gesture_event.triggered {
-            if let Some(action) = scratch.tracker.handle_gesture(&gesture_event) {
-                let msg = match gesture_event.gesture {
-                    phonecam_media::HandGesture::OpenPalm => {
-                        if scratch.tracker.is_tracking_locked() {
-                            "Open Palm: Tracking Locked"
-                        } else {
-                            "Open Palm: Tracking Unlocked"
+        let gesture_event = gesture_res.event;
+        if gesture_event.triggered && is_new_frame {
+            let msg: Option<&'static str> = if auto_framing {
+                scratch
+                    .tracker
+                    .handle_gesture(&gesture_event)
+                    .map(|action| match gesture_event.gesture {
+                        phonecam_media::HandGesture::OpenPalm => {
+                            if scratch.tracker.is_tracking_locked() {
+                                "Open Palm: Tracking Locked"
+                            } else {
+                                "Open Palm: Tracking Unlocked"
+                            }
                         }
-                    }
+                        phonecam_media::HandGesture::PeaceV => {
+                            if scratch.tracker.target_zoom > 1.5 {
+                                "V-Sign: 2.0x Zoom"
+                            } else {
+                                "V-Sign: 1.0x Zoom"
+                            }
+                        }
+                        phonecam_media::HandGesture::ShakaCall
+                        | phonecam_media::HandGesture::ThumbsUp => "Reset: 1.0x Framing",
+                        _ => action,
+                    })
+            } else {
+                // Standalone gesture routing when Auto-Framing is off: route zoom/reset
+                // actions directly to optical/digital phone zoom (`SetZoom`)!
+                match gesture_event.gesture {
                     phonecam_media::HandGesture::PeaceV => {
-                        if scratch.tracker.target_zoom > 1.5 {
+                        let cur_zoom = f32::from_bits(self.zoom_bits.load(Ordering::Relaxed));
+                        let next_zoom = if cur_zoom > 1.5 { 1.0 } else { 2.0 };
+                        self.set_zoom(next_zoom);
+                        Some(if next_zoom > 1.5 {
                             "V-Sign: 2.0x Zoom"
                         } else {
                             "V-Sign: 1.0x Zoom"
-                        }
+                        })
                     }
-                    phonecam_media::HandGesture::ThumbsUp => {
-                        if scratch.tracker.target_zoom > 1.5 {
-                            "Thumbs Up: 2.0x Zoom"
+                    phonecam_media::HandGesture::ShakaCall
+                    | phonecam_media::HandGesture::ThumbsUp => {
+                        self.set_zoom(1.0);
+                        Some("Reset: 1.0x Zoom")
+                    }
+                    phonecam_media::HandGesture::OpenPalm => {
+                        scratch.tracker.toggle_tracking_lock();
+                        Some(if scratch.tracker.is_tracking_locked() {
+                            "Open Palm: Tracking Locked"
                         } else {
-                            "Thumbs Up: 1.0x Zoom"
-                        }
+                            "Open Palm: Tracking Unlocked"
+                        })
                     }
-                    _ => action,
-                };
+                    _ => None,
+                }
+            };
+
+            if let Some(msg) = msg {
+                let expires = now_ms().saturating_add(2_500);
+                self.gesture_action_expires_at_ms
+                    .store(expires, Ordering::Relaxed);
                 {
                     let mut state = self.state.lock();
-                    state.set_toast(msg, 2500);
+                    state.set_toast(msg, 2_500);
                     state.active_gesture = Some(gesture_event.gesture);
                     state.gesture_action = Some(msg.to_string());
                     state.tracking_locked = scratch.tracker.is_tracking_locked();
@@ -1761,7 +1954,7 @@ impl Runtime {
         } else {
             let state_needs_update = {
                 let mut state = self.state.lock();
-                if state.active_gesture.is_some() {
+                if state.active_gesture.is_some() && state.gesture_action.is_none() {
                     state.active_gesture = None;
                     true
                 } else {
@@ -1779,8 +1972,12 @@ impl Runtime {
     /// Keeps the fast zero-copy `YuvPlanes -> NV12` path when all visual FX are
     /// off; when any visual FX (LUT, portrait blur, auto-framing) is active,
     /// processes pre-allocated BGRA buffers once (even when the window is hidden)
-    /// and writes the processed output to both the virtual camera (`bgra_to_nv12`)
+    /// and writes the processed output to both the virtual camera (AVX2 `bgra_to_nv12`)
     /// and the desktop preview mailbox so consumers see the exact same picture.
+    ///
+    /// Local AI face detection, person matting, and hand gesture inference execute
+    /// asynchronously on [`phonecam_media::AsyncVisionPipeline`] so the 60 FPS video
+    /// thread never stalls.
     fn publish_planes(&self, planes: YuvPlanes<'_>, pts_us: u64, scratch: &mut PublishScratch) {
         self.placeholder_published.store(false, Ordering::Relaxed);
 
@@ -1804,13 +2001,32 @@ impl Runtime {
         let rotation = self.output_rotation.load(Ordering::Relaxed) % 360;
 
         let lut_preset = u8_to_lut(self.lut_preset.load(Ordering::Relaxed));
-        let lut_active = lut_preset != phonecam_media::LutPreset::None
-            && lut_preset != phonecam_media::LutPreset::Natural;
+        let lut_strength =
+            f32::from_bits(self.lut_strength.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+        let has_custom_lut = self.has_custom_lut.load(Ordering::Relaxed);
+        let lut_active = lut_strength > 0.001
+            && (has_custom_lut || lut_preset != phonecam_media::LutPreset::None);
         let portrait_blur = self.portrait_blur.load(Ordering::Relaxed);
-        let blur_amt = f32::from_bits(self.portrait_blur_intensity.load(Ordering::Relaxed));
+        let blur_amt =
+            f32::from_bits(self.portrait_blur_intensity.load(Ordering::Relaxed)).clamp(0.0, 1.0);
         let auto_framing = self.auto_framing.load(Ordering::Relaxed);
         let hand_gestures = self.hand_gestures.load(Ordering::Relaxed);
         let any_visual_fx = lut_active || portrait_blur || auto_framing;
+        let any_vision = auto_framing || portrait_blur || hand_gestures;
+
+        // Auto-clear expired gesture HUD chips (~2.5s) even while streaming continuously.
+        if self.gesture_action_expires_at_ms.load(Ordering::Relaxed) > 0 {
+            self.expire_gesture_chip_if_due(now_ms());
+        }
+
+        // Reset tracker cleanly whenever ResetAutoFraming is pressed or auto_framing toggles.
+        let reset_gen = self.auto_framing_reset_gen.load(Ordering::Acquire);
+        if reset_gen != scratch.last_reset_gen || auto_framing != scratch.was_auto_framing {
+            scratch.last_reset_gen = reset_gen;
+            scratch.was_auto_framing = auto_framing;
+            scratch.tracker.reset();
+            scratch.effects_scratch.reset_matte_smoother();
+        }
 
         let needed = planes.width as usize * planes.height as usize * 4;
 
@@ -1863,18 +2079,25 @@ impl Runtime {
             }
 
             if hand_gestures {
-                let face = scratch.tracker.process_frame(
-                    &mut scratch.face_detector,
+                let vision = self.vision();
+                self.sync_ml_status_from_vision(vision);
+                vision.submit_frame_bgra(
                     &scratch.bgra,
-                    planes.width as usize,
-                    planes.height as usize,
+                    planes.width,
+                    planes.height,
+                    rotation,
+                    true,
+                    false,
+                    true,
                 );
-                self.process_hand_gestures(
-                    scratch,
-                    planes.width as usize,
-                    planes.height as usize,
-                    face,
-                );
+                let snap = vision.latest_results();
+                let is_new_frame = snap.frame_seq != 0 && snap.frame_seq != scratch.last_vision_seq;
+                if let Some(gesture_res) = snap.gesture {
+                    self.process_async_gesture(scratch, gesture_res, is_new_frame, false);
+                }
+                if is_new_frame {
+                    scratch.last_vision_seq = snap.frame_seq;
+                }
             }
 
             if !preview_needed {
@@ -1891,28 +2114,95 @@ impl Runtime {
                 return;
             }
 
-            let face = if auto_framing || hand_gestures || portrait_blur {
-                scratch.tracker.process_frame(
-                    &mut scratch.face_detector,
-                    &scratch.bgra,
-                    planes.width as usize,
-                    planes.height as usize,
-                )
-            } else {
-                None
-            };
+            let mut snap_face: Option<phonecam_media::FaceRect> = None;
+            let mut snap_matte: Option<phonecam_media::SegmentationMatte> = None;
+            let mut snap_rot: u32 = 0;
+            let mut is_new_vision_frame = false;
 
-            if hand_gestures {
-                self.process_hand_gestures(
-                    scratch,
-                    planes.width as usize,
-                    planes.height as usize,
-                    face,
+            if any_vision {
+                let vision = self.vision();
+                self.sync_ml_status_from_vision(vision);
+                vision.submit_frame_bgra(
+                    &scratch.bgra,
+                    planes.width,
+                    planes.height,
+                    rotation,
+                    auto_framing || portrait_blur || hand_gestures,
+                    portrait_blur,
+                    hand_gestures,
                 );
+                let snap = vision.latest_results();
+                is_new_vision_frame =
+                    snap.frame_seq != 0 && snap.frame_seq != scratch.last_vision_seq;
+                snap_rot = snap.source_rotation_deg;
+                snap_face = snap.face.map(|f| f.unrotate(snap_rot));
+                snap_matte = snap.matte;
+
+                if hand_gestures {
+                    if let Some(gesture_res) = snap.gesture {
+                        self.process_async_gesture(
+                            scratch,
+                            gesture_res,
+                            is_new_vision_frame,
+                            auto_framing,
+                        );
+                    }
+                }
+                if is_new_vision_frame {
+                    scratch.last_vision_seq = snap.frame_seq;
+                }
             }
 
-            let mut applied_crop: Option<phonecam_media::CropRect> = None;
+            // Portrait Bokeh runs before auto-framing crop so the full-frame segmentation matte
+            // aligns 1:1 with the person without requiring crop warping.
+            if portrait_blur && blur_amt > 0.001 {
+                if let Some(matte) = snap_matte.as_ref() {
+                    if snap_rot % 360 == 0 {
+                        phonecam_media::apply_portrait_bokeh_with_matte(
+                            &mut scratch.bgra,
+                            planes.width,
+                            planes.height,
+                            matte.as_slice(),
+                            matte.width,
+                            matte.height,
+                            blur_amt,
+                            &mut scratch.effects_scratch,
+                        );
+                    } else if let Some((umw, umh)) = unrotate_matte_into(
+                        matte.as_slice(),
+                        matte.width as usize,
+                        matte.height as usize,
+                        snap_rot,
+                        &mut scratch.matte_unrotated,
+                    ) {
+                        phonecam_media::apply_portrait_bokeh_with_matte(
+                            &mut scratch.bgra,
+                            planes.width,
+                            planes.height,
+                            &scratch.matte_unrotated[..umw * umh],
+                            umw as u32,
+                            umh as u32,
+                            blur_amt,
+                            &mut scratch.effects_scratch,
+                        );
+                    }
+                } else {
+                    let face_for_bokeh = snap_face.or(scratch.tracker.last_face);
+                    phonecam_media::apply_portrait_blur_with_scratch(
+                        &mut scratch.bgra,
+                        planes.width,
+                        planes.height,
+                        blur_amt,
+                        face_for_bokeh,
+                        &mut scratch.effects_scratch,
+                    );
+                }
+            }
+
             if auto_framing {
+                if is_new_vision_frame {
+                    scratch.tracker.update_face(snap_face);
+                }
                 let dt_secs = if scratch.last_fx_us == 0 {
                     1.0 / 30.0
                 } else {
@@ -1920,7 +2210,9 @@ impl Runtime {
                 };
                 scratch.last_fx_us = now;
                 scratch.tracker.step_with_dt(None, dt_secs);
-                let crop = scratch.tracker.compute_crop(planes.width, planes.height);
+                let crop = scratch
+                    .tracker
+                    .compute_crop_f32(planes.width, planes.height);
                 if scratch.auto_framing_scratch.capacity() < needed {
                     if let Some(buf) = self.take_spare_buffer(needed) {
                         scratch.auto_framing_scratch = buf;
@@ -1933,47 +2225,40 @@ impl Runtime {
                     &scratch.bgra,
                     planes.width as usize,
                     planes.height as usize,
-                    &crop,
+                    crop,
                     &mut scratch.auto_framing_scratch,
                     planes.width as usize,
                     planes.height as usize,
                     &mut scratch.effects_scratch,
                 );
                 std::mem::swap(&mut scratch.bgra, &mut scratch.auto_framing_scratch);
-                applied_crop = Some(crop);
             } else {
                 scratch.last_fx_us = 0;
             }
 
-            if portrait_blur {
-                let intensity = if blur_amt <= 0.45 {
-                    phonecam_media::BlurIntensity::Soft
-                } else if blur_amt <= 0.80 {
-                    phonecam_media::BlurIntensity::Studio
-                } else {
-                    phonecam_media::BlurIntensity::Dreamy
-                };
-                let blur_face = match applied_crop {
-                    Some(ref crop) => remap_face_to_crop(
-                        scratch.tracker.last_face,
-                        crop,
-                        planes.width,
-                        planes.height,
-                    ),
-                    None => scratch.tracker.last_face,
-                };
-                phonecam_media::apply_portrait_blur_with_scratch(
-                    &mut scratch.bgra,
-                    planes.width,
-                    planes.height,
-                    intensity,
-                    blur_face,
-                    &mut scratch.effects_scratch,
-                );
-            }
-
             if lut_active {
-                phonecam_media::apply_lut(&mut scratch.bgra, lut_preset);
+                if has_custom_lut {
+                    let custom = self.custom_lut.lock().clone();
+                    if let Some(lut) = custom {
+                        phonecam_media::apply_lut_with_strength(
+                            &mut scratch.bgra,
+                            &lut,
+                            lut_strength,
+                        );
+                    } else if lut_preset != phonecam_media::LutPreset::None {
+                        phonecam_media::apply_lut_preset_with_strength(
+                            &mut scratch.bgra,
+                            lut_preset,
+                            lut_strength,
+                        );
+                    }
+                } else {
+                    phonecam_media::apply_lut_preset_with_strength(
+                        &mut scratch.bgra,
+                        lut_preset,
+                        lut_strength,
+                    );
+                }
             }
 
             // Virtual camera parity: write the exact post-processed BGRA frame to FrameWriter.
@@ -2118,23 +2403,26 @@ impl Runtime {
                     }
                 }
 
-                // --- ping, so the round trip can be measured at all
+                // --- ping, so the round trip can be measured accurately on socket write
                 if runtime.session.phone_is_streaming() {
-                    if runtime.session.ping_sent_at_us.load(Ordering::Relaxed) != 0 {
-                        // A ping with no pong in a full interval means the link
-                        // is slow, not that it is healthy.
+                    let sent_at = runtime.session.ping_sent_at_us.load(Ordering::Acquire);
+                    if sent_at != 0 && now_us().saturating_sub(sent_at) >= 1_500_000 {
+                        // A ping with no pong after 1.5 s means the link stalled, not healthy.
+                        runtime.session.ping_sent_at_us.store(0, Ordering::Release);
                         runtime.session.rtt_us.store(0, Ordering::Relaxed);
                     }
-                    runtime
-                        .session
-                        .ping_sent_at_us
-                        .store(now_us(), Ordering::Relaxed);
+                    let nonce = runtime.ping_nonce_seq.fetch_add(1, Ordering::Relaxed) + 1;
                     runtime.send_to_phone(DesktopToPhone::Ping {
-                        server_nonce: now as u64,
+                        server_nonce: nonce,
                     });
 
                     runtime.tick_quality();
                 }
+
+                if let Some(vision) = runtime.vision.get() {
+                    runtime.sync_ml_status_from_vision(vision);
+                }
+                runtime.expire_gesture_chip_if_due(now);
 
                 // --- the beacon, so a phone on its search screen can find us
                 if now - last_beacon >= BEACON_INTERVAL_MS {
@@ -2281,6 +2569,9 @@ impl Runtime {
         self.queue_command(DesktopToPhone::SetAudioStream {
             enabled: settings.stream_audio,
         });
+        self.queue_command(DesktopToPhone::SetQualityMode {
+            mode: settings.quality_mode,
+        });
         self.queue_command(DesktopToPhone::StartStream);
     }
 
@@ -2297,7 +2588,8 @@ impl Runtime {
     }
 
     /// Updates stream video parameters (`fps: None` or `Some(0)` maps to `"auto"`),
-    /// persists settings, and immediately queues `set_video`.
+    /// persists settings, resets adaptive streaks (switching to Manual when an explicit
+    /// resolution or FPS is chosen), and immediately queues `set_video`.
     pub fn set_video(&self, resolution: String, fps: Option<u32>, bitrate: u64) {
         let clamped_fps = fps.filter(|&f| f > 0).unwrap_or(0);
         let fps_value = if clamped_fps == 0 {
@@ -2305,12 +2597,32 @@ impl Runtime {
         } else {
             FpsValue::fixed(clamped_fps)
         };
+        let explicit_manual = !resolution.trim().eq_ignore_ascii_case("auto") || clamped_fps > 0;
+        let switched_to_manual = {
+            let mut quality = self.quality.lock();
+            quality.reset_pending_and_streaks();
+            if explicit_manual && quality.enabled() {
+                quality.set_enabled(false);
+                true
+            } else {
+                false
+            }
+        };
+        *self.last_downgraded.lock() = None;
         {
             let mut state = self.state.lock();
             state.settings.resolution = resolution.clone();
             state.settings.fps = clamped_fps;
             state.settings.bitrate = bitrate;
+            if explicit_manual {
+                state.settings.quality_mode = QualityMode::Manual;
+            }
             let _ = crate::settings::save(&state.settings);
+        }
+        if switched_to_manual {
+            self.send_to_phone(DesktopToPhone::SetQualityMode {
+                mode: QualityMode::Manual,
+            });
         }
         self.send_to_phone(DesktopToPhone::SetVideo {
             resolution,
@@ -2513,15 +2825,80 @@ impl Runtime {
         self.broadcast_state();
     }
 
+    /// Sets the 3D LUT blend intensity (`0.0..=1.0`), persisting settings cleanly.
+    pub fn set_lut_strength(&self, strength: f32) {
+        let clamped = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.lut_strength
+            .store(clamped.to_bits(), Ordering::Relaxed);
+        {
+            let mut state = self.state.lock();
+            state.settings.lut_strength = clamped;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
+    /// Loads a custom `.cube` 3D LUT file, installs it on the video pipeline, and saves its name.
+    pub fn load_custom_lut(&self, path: &std::path::Path) -> Result<String, String> {
+        let lut = phonecam_media::Lut3D::from_cube_file(path)?;
+        let display_name = lut
+            .title()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| "Custom LUT".into());
+
+        *self.custom_lut.lock() = Some(Arc::new(lut));
+        self.has_custom_lut.store(true, Ordering::Release);
+        crate::settings::set_custom_lut_path(Some(path));
+        {
+            let mut state = self.state.lock();
+            state.settings.custom_lut_name = Some(display_name.clone());
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.log_info(&format!("loaded custom 3D LUT '{display_name}'"));
+        self.broadcast_state();
+        Ok(display_name)
+    }
+
+    /// Clears any loaded custom `.cube` 3D LUT and falls back to the selected preset.
+    pub fn clear_custom_lut(&self) {
+        self.has_custom_lut.store(false, Ordering::Release);
+        *self.custom_lut.lock() = None;
+        crate::settings::set_custom_lut_path(None);
+        {
+            let mut state = self.state.lock();
+            state.settings.custom_lut_name = None;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
     /// Configures portrait bokeh background blur.
     pub fn set_portrait_blur(&self, enabled: bool, intensity: f32) {
+        let clamped = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            0.70
+        };
         self.portrait_blur.store(enabled, Ordering::Relaxed);
         self.portrait_blur_intensity
-            .store(intensity.to_bits(), Ordering::Relaxed);
+            .store(clamped.to_bits(), Ordering::Relaxed);
         {
             let mut state = self.state.lock();
             state.settings.portrait_blur = enabled;
-            state.settings.portrait_blur_intensity = intensity;
+            state.settings.portrait_blur_intensity = clamped;
             let _ = crate::settings::save(&state.settings);
         }
         self.broadcast_state();
@@ -2530,10 +2907,32 @@ impl Runtime {
     /// Configures digital pan/crop auto-framing.
     pub fn set_auto_framing(&self, enabled: bool) {
         self.auto_framing.store(enabled, Ordering::Relaxed);
+        self.auto_framing_reset_gen.fetch_add(1, Ordering::AcqRel);
+        if !enabled {
+            if let Some(vision) = self.vision.get() {
+                vision.reset();
+            }
+        }
         {
             let mut state = self.state.lock();
             state.settings.auto_framing = enabled;
+            if !enabled {
+                state.tracking_locked = false;
+            }
             let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
+    /// Resets the One-Euro `AutoFramingTracker` and background `AsyncVisionPipeline`.
+    pub fn reset_auto_framing(&self) {
+        self.auto_framing_reset_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(vision) = self.vision.get() {
+            vision.reset();
+        }
+        {
+            let mut state = self.state.lock();
+            state.tracking_locked = false;
         }
         self.broadcast_state();
     }
@@ -2541,6 +2940,10 @@ impl Runtime {
     /// Configures OBSBOT hand gesture recognition.
     pub fn set_hand_gestures(&self, enabled: bool) {
         self.hand_gestures.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.gesture_action_expires_at_ms
+                .store(0, Ordering::Relaxed);
+        }
         {
             let mut state = self.state.lock();
             state.settings.hand_gestures = enabled;
@@ -2735,6 +3138,9 @@ impl Runtime {
             DesktopToPhone::SetAudioStream { .. } => {
                 outbox.retain(|m| !matches!(m, DesktopToPhone::SetAudioStream { .. }));
             }
+            DesktopToPhone::Ping { .. } => {
+                outbox.retain(|m| !matches!(m, DesktopToPhone::Ping { .. }));
+            }
             _ => {}
         }
         if outbox.len() < 256 {
@@ -2752,7 +3158,22 @@ impl Runtime {
         let mut iter = commands.into_iter();
         while let Some(command) = iter.next() {
             if let Some(bytes) = control_frame(&command) {
+                let ping_nonce = match &command {
+                    DesktopToPhone::Ping { server_nonce } => Some(*server_nonce),
+                    _ => None,
+                };
+                if let Some(nonce) = ping_nonce {
+                    // Stamp the exact instant Ping hits the TCP socket (not pre-outbox) so
+                    // RTT never includes the control read-timeout idle interval.
+                    self.last_ping_nonce.store(nonce, Ordering::Release);
+                    self.session
+                        .ping_sent_at_us
+                        .store(now_us(), Ordering::Release);
+                }
                 if !conn.write_all(&bytes) {
+                    if ping_nonce.is_some() {
+                        self.session.ping_sent_at_us.store(0, Ordering::Release);
+                    }
                     // Preserve the failed command and all remaining commands in order,
                     // ahead of any newer commands queued concurrently.
                     let mut rest = Vec::with_capacity(1 + iter.len());
@@ -3057,22 +3478,51 @@ impl Runtime {
         self.set_notice(FailureCode::ApprovalPending, vec![], "pair-request");
     }
 
-    fn reconcile_resolution_downgrade(&self, phone_state: &phonecam_protocol::PhoneState) {
+    fn reconcile_video_downgrade(&self, phone_state: &phonecam_protocol::PhoneState) {
         let (requested, actual, downgraded) = {
             let state = self.state.lock();
-            let req = state.settings.resolution.trim().to_string();
-            let act = phone_state.actual_resolution.trim().to_string();
-            let is_explicit = !req.is_empty() && req != "auto";
-            // Only flag when streaming at a different resolution than requested and
-            // not intentionally stepped down by adaptive quality (`phone_state.resolution`).
-            let same_asked_target =
-                phone_state.resolution.is_empty() || phone_state.resolution == req;
-            let dow = phone_state.streaming
-                && is_explicit
-                && !act.is_empty()
-                && act != req
-                && same_asked_target;
-            (req, act, dow)
+            let req_res = state.settings.resolution.trim().to_string();
+            let act_res = phone_state.actual_resolution.trim().to_string();
+            let req_fps = state.settings.fps;
+            let act_fps = phone_state.actual_fps;
+
+            let is_explicit_res = !req_res.is_empty() && !req_res.eq_ignore_ascii_case("auto");
+            // Only flag when streaming at a different target than requested and
+            // not intentionally stepped down by adaptive quality (`phone_state.resolution`/`fps`).
+            let same_asked_res = phone_state.resolution.is_empty()
+                || phone_state.resolution == req_res
+                || !is_explicit_res;
+            let same_asked_fps = req_fps == 0 || phone_state.fps == 0 || phone_state.fps == req_fps;
+
+            let res_downgraded =
+                is_explicit_res && !act_res.is_empty() && act_res != req_res && same_asked_res;
+            let fps_downgraded = req_fps > 0
+                && act_fps > 0
+                && same_asked_fps
+                && (act_fps + 2 < req_fps
+                    || (phone_state.actual_fps_mode.as_deref() == Some("fallback")
+                        && act_fps < req_fps));
+
+            let dow = phone_state.streaming && (res_downgraded || fps_downgraded);
+            let (req_label, act_label) = match (res_downgraded, fps_downgraded) {
+                (true, true) => (
+                    format!("{req_res} @ {req_fps} fps"),
+                    format!("{act_res} @ {act_fps} fps"),
+                ),
+                (true, false) => (req_res, act_res),
+                (false, true) => {
+                    if is_explicit_res {
+                        (
+                            format!("{req_res} @ {req_fps} fps"),
+                            format!("{act_res} @ {act_fps} fps"),
+                        )
+                    } else {
+                        (format!("{req_fps} fps"), format!("{act_fps} fps"))
+                    }
+                }
+                (false, false) => (req_res, act_res),
+            };
+            (req_label, act_label, dow)
         };
 
         let mut last = self.last_downgraded.lock();
@@ -3325,6 +3775,7 @@ impl Runtime {
         }
 
         state.core = Some(core);
+        state.vcam.backend = self.vcam_backend.lock().clone();
         state.local_ip = local_ipv4_addresses()
             .into_iter()
             .find(|ip| ip != "127.0.0.1");
@@ -3343,30 +3794,66 @@ impl Runtime {
     }
 }
 
-fn remap_face_to_crop(
-    face: Option<phonecam_media::FaceRect>,
-    crop: &phonecam_media::CropRect,
-    src_w: u32,
-    src_h: u32,
-) -> Option<phonecam_media::FaceRect> {
-    let f = face?;
-    if crop.width == 0 || crop.height == 0 {
-        return Some(f);
-    }
-    let cx = (f.center_x * src_w as f32 - crop.x as f32) / crop.width as f32;
-    let cy = (f.center_y * src_h as f32 - crop.y as f32) / crop.height as f32;
-    if !(0.0..=1.0).contains(&cx) || !(0.0..=1.0).contains(&cy) {
+/// Unrotates an upright `u8` person segmentation matte back into the raw (pre-rotation)
+/// frame coordinate space using a pre-allocated scratch buffer (zero hot-path allocations).
+fn unrotate_matte_into(
+    src: &[u8],
+    uw: usize,
+    uh: usize,
+    rotation_deg: u32,
+    dst: &mut Vec<u8>,
+) -> Option<(usize, usize)> {
+    if uw == 0 || uh == 0 || src.len() < uw * uh {
         return None;
     }
-    let w = (f.width * src_w as f32 / crop.width as f32).clamp(0.05, 0.95);
-    let h = (f.height * src_h as f32 / crop.height as f32).clamp(0.05, 0.95);
-    Some(phonecam_media::FaceRect::new(
-        (cx - w * 0.5).clamp(0.0, 1.0 - w),
-        (cy - h * 0.5).clamp(0.0, 1.0 - h),
-        w,
-        h,
-        f.confidence,
-    ))
+    let rot = rotation_deg % 360;
+    let (dw, dh) = match rot {
+        90 | 270 => (uh, uw),
+        _ => (uw, uh),
+    };
+    let needed = dw * dh;
+    dst.resize(needed, 0);
+    match rot {
+        90 => {
+            // Forward 90 CW maps raw (rx, ry) -> upright (ux = dh - 1 - ry, uy = rx)
+            // wait: in ml_vision::sample_upright_bgr, rot 90 reads (sx = uy, sy = src_h - 1 - ux)
+            // so upright (ux, uy) came from raw (dx = uy, dy = dh - 1 - ux).
+            for uy in 0..uh {
+                let row = uy * uw;
+                for ux in 0..uw {
+                    let dx = uy;
+                    let dy = dh - 1 - ux;
+                    dst[dy * dw + dx] = src[row + ux];
+                }
+            }
+        }
+        180 => {
+            for uy in 0..uh {
+                let row = uy * uw;
+                let dy = dh - 1 - uy;
+                let dst_row = dy * dw;
+                for ux in 0..uw {
+                    dst[dst_row + (dw - 1 - ux)] = src[row + ux];
+                }
+            }
+        }
+        270 => {
+            // In ml_vision::sample_upright_bgr, rot 270 reads (sx = src_w - 1 - uy, sy = ux)
+            // so upright (ux, uy) came from raw (dx = dw - 1 - uy, dy = ux).
+            for uy in 0..uh {
+                let row = uy * uw;
+                for ux in 0..uw {
+                    let dx = dw - 1 - uy;
+                    let dy = ux;
+                    dst[dy * dw + dx] = src[row + ux];
+                }
+            }
+        }
+        _ => {
+            dst[..needed].copy_from_slice(&src[..needed]);
+        }
+    }
+    Some((dw, dh))
 }
 
 #[cfg(windows)]
@@ -3770,7 +4257,8 @@ impl Runtime {
         self.bump_state_version();
     }
 
-    /// Asks the registrar whether the camera is registered, and records it.
+    /// Asks the host virtual camera backend (Windows registrar or Linux `v4l2loopback`)
+    /// whether the camera is registered/available, and records its backend label.
     ///
     /// Checked at startup rather than assumed, because an interrupted install, a
     /// moved DLL or a developer build beside an installed copy all leave a camera
@@ -3780,31 +4268,32 @@ impl Runtime {
             .ok()
             .and_then(|p| p.parent().map(|p| p.to_path_buf()));
 
-        let Some(registrar) = crate::vcam::Registrar::locate(exe_dir.as_deref()) else {
-            self.vcam_registered.store(false, Ordering::Relaxed);
-            crate::logging::append_file_line(
-                LogLevel::Warn,
-                LogSource::Core,
-                "the virtual camera registrar was not found beside the app",
-            );
-            return;
-        };
+        let report = crate::vcam::check_host_vcam(exe_dir.as_deref());
+        let backend_label = report.backend_label().map(str::to_string);
+        *self.vcam_backend.lock() = backend_label.clone();
+        {
+            let mut state = self.state.lock();
+            state.vcam.backend = backend_label.clone();
+        }
 
-        let state = registrar.status();
-        let registered = state.is_registered();
+        let registered = report.state.is_registered();
         self.vcam_registered.store(registered, Ordering::Relaxed);
 
-        match state {
+        match report.state {
             crate::vcam::RegistrationState::Registered => {
                 *self.vcam_error.lock() = None;
+                let suffix = backend_label
+                    .as_deref()
+                    .map(|b| format!(" ({b})"))
+                    .unwrap_or_default();
                 crate::logging::append_file_line(
                     LogLevel::Info,
                     LogSource::Core,
-                    "virtual camera: registered and enumerable",
+                    &format!("virtual camera: registered and enumerable{suffix}"),
                 );
             }
             crate::vcam::RegistrationState::NotRegistered { detail } => {
-                // Say what the tool said rather than guessing at a cause.
+                // Say what the tool/probe said rather than guessing at a cause.
                 crate::logging::append_file_line(
                     LogLevel::Warn,
                     LogSource::Core,
@@ -3819,16 +4308,20 @@ impl Runtime {
                 );
             }
         }
+        self.bump_state_version();
     }
 
     /// Enables or disables the virtual camera, running COM registration on a background thread.
     pub fn set_vcam(&self, enabled: bool) {
         self.spawn_vcam_op(enabled, move |rt, registrar, op_gen| {
-            let status = registrar.status();
+            let report = registrar.status_report();
+            if let Some(label) = report.backend_label() {
+                *rt.vcam_backend.lock() = Some(label.to_string());
+            }
             let already_desired = if enabled {
-                status.is_registered()
+                report.state.is_registered()
             } else {
-                !status.is_registered()
+                !report.state.is_registered()
             };
             if already_desired {
                 if rt.vcam_op_gen.load(Ordering::SeqCst) == op_gen {
@@ -3847,6 +4340,12 @@ impl Runtime {
             } else {
                 registrar.unregister()
             };
+            if result.is_ok() {
+                let refreshed = registrar.status_report();
+                if let Some(label) = refreshed.backend_label() {
+                    *rt.vcam_backend.lock() = Some(label.to_string());
+                }
+            }
             if rt.vcam_op_gen.load(Ordering::SeqCst) == op_gen {
                 rt.finish_vcam_op(enabled, action, result);
             }
@@ -3863,6 +4362,12 @@ impl Runtime {
             }
 
             let result = registrar.register();
+            if result.is_ok() {
+                let refreshed = registrar.status_report();
+                if let Some(label) = refreshed.backend_label() {
+                    *rt.vcam_backend.lock() = Some(label.to_string());
+                }
+            }
             if rt.vcam_op_gen.load(Ordering::SeqCst) == op_gen {
                 rt.finish_vcam_op(true, "restart", result);
             }
@@ -3898,29 +4403,62 @@ impl Runtime {
                 return;
             }
 
-            let exe_dir = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|p| p.to_path_buf()));
-            let Some(registrar) = crate::vcam::Registrar::locate(exe_dir.as_deref()) else {
+            #[cfg(target_os = "linux")]
+            {
+                let _ = work;
+                let report = crate::vcam::check_host_vcam(None);
+                if let Some(label) = report.backend_label() {
+                    *rt.vcam_backend.lock() = Some(label.to_string());
+                }
                 if rt.vcam_op_gen.load(Ordering::SeqCst) == op_gen {
-                    if enabled {
-                        let msg = "Virtual camera registrar (phonecam-vcam-register.exe) was not found. Reinstall PhoneCam or run the installer as administrator.".to_string();
-                        rt.vcam_registered.store(false, Ordering::Relaxed);
-                        *rt.vcam_error.lock() = Some(msg.clone());
-                        crate::logging::append_file_line(LogLevel::Error, LogSource::Core, &msg);
-                        rt.set_notice(
-                            FailureCode::VcamUnavailable,
-                            vec![("message".into(), msg)],
-                            "vcam",
-                        );
-                    }
-                    rt.vcam_starting.store(false, Ordering::Relaxed);
-                    rt.broadcast_state();
+                    let result = if !enabled {
+                        *rt.writer.lock() = None;
+                        Ok(())
+                    } else if report.state.is_registered() {
+                        Ok(())
+                    } else {
+                        match report.state {
+                            crate::vcam::RegistrationState::NotRegistered { detail }
+                            | crate::vcam::RegistrationState::Unavailable { detail } => Err(detail),
+                            crate::vcam::RegistrationState::Registered => Ok(()),
+                        }
+                    };
+                    let action = if enabled { "enable" } else { "disable" };
+                    rt.finish_vcam_op(enabled, action, result);
                 }
                 return;
-            };
+            }
 
-            work(&rt, registrar, op_gen);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let exe_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|p| p.to_path_buf()));
+                let Some(registrar) = crate::vcam::Registrar::locate(exe_dir.as_deref()) else {
+                    if rt.vcam_op_gen.load(Ordering::SeqCst) == op_gen {
+                        if enabled {
+                            let msg = "Virtual camera registrar (phonecam-vcam-register.exe) was not found. Reinstall PhoneCam or run the installer as administrator.".to_string();
+                            rt.vcam_registered.store(false, Ordering::Relaxed);
+                            *rt.vcam_error.lock() = Some(msg.clone());
+                            crate::logging::append_file_line(
+                                LogLevel::Error,
+                                LogSource::Core,
+                                &msg,
+                            );
+                            rt.set_notice(
+                                FailureCode::VcamUnavailable,
+                                vec![("message".into(), msg)],
+                                "vcam",
+                            );
+                        }
+                        rt.vcam_starting.store(false, Ordering::Relaxed);
+                        rt.broadcast_state();
+                    }
+                    return;
+                };
+
+                work(&rt, registrar, op_gen);
+            }
         });
     }
 
@@ -4266,49 +4804,27 @@ fn read_video_packet_into(
     Some((flags, pts_us, total))
 }
 
-fn parse_resolution_pixels(resolution: &str) -> Option<u64> {
-    let (w, h) = resolution.trim().split_once('x')?;
-    let w: u64 = w.parse().ok()?;
-    let h: u64 = h.parse().ok()?;
-    Some(w.saturating_mul(h))
-}
-
 /// Computes the adaptive quality ladder ceiling from the user's configured
 /// resolution/fps and the active camera's advertised capabilities.
 fn effective_max_rung(
     settings: &phonecam_ui::views::state::Settings,
     capabilities: Option<&CapabilitiesPayload>,
 ) -> QualityRung {
-    let effective_fps = if settings.fps == 0 { 60 } else { settings.fps };
-
-    let settings_ceiling = if settings.resolution.trim().eq_ignore_ascii_case("auto") {
-        if effective_fps >= 60 {
-            QualityRung::P1080_60
-        } else {
-            QualityRung::P1080_30
-        }
-    } else if let Some(req_pixels) = parse_resolution_pixels(&settings.resolution) {
-        QualityRung::ALL
-            .into_iter()
-            .rev()
-            .find(|rung| {
-                parse_resolution_pixels(rung.resolution()).unwrap_or(0) <= req_pixels
-                    && rung.fps() <= effective_fps
-            })
-            .unwrap_or(QualityRung::P480_30)
-    } else if effective_fps >= 60 {
-        QualityRung::P1080_60
-    } else {
-        QualityRung::P1080_30
-    };
+    let settings_ceiling = QualityRung::ceiling_for(&settings.resolution, settings.fps);
 
     let camera_ceiling = capabilities.and_then(|caps| {
         let cam = caps
             .cameras
             .iter()
-            .find(|c| c.id == settings.camera)
+            .find(|c| {
+                c.id == settings.camera || c.facing.as_str().eq_ignore_ascii_case(&settings.camera)
+            })
             .or_else(|| caps.cameras.first())?;
-        QualityRung::highest_supported(&cam.resolutions, &cam.fps)
+        QualityRung::highest_supported_for_camera(
+            &cam.resolutions,
+            &cam.fps,
+            &cam.resolution_max_fps,
+        )
     });
 
     camera_ceiling.map_or(settings_ceiling, |cam| settings_ceiling.min(cam))
@@ -5170,7 +5686,7 @@ mod tests {
         auto.fps = 60;
         let rt_auto = Runtime::new(&auto);
         assert!(rt_auto.quality.lock().enabled());
-        assert_eq!(effective_max_rung(&auto, None), QualityRung::P720_30);
+        assert_eq!(effective_max_rung(&auto, None), QualityRung::P720_60);
 
         auto.resolution = "1920x1080".into();
         auto.fps = 30;
@@ -5184,7 +5700,7 @@ mod tests {
                 app_version: "1.0.0".into(),
             },
             cameras: vec![phonecam_protocol::CameraCapability {
-                id: "back-0".into(),
+                id: "0".into(),
                 facing: phonecam_protocol::CameraFacing::Back,
                 resolutions: vec!["1280x720".into(), "640x480".into()],
                 fps: vec![30],
@@ -5196,9 +5712,11 @@ mod tests {
                 min_zoom: 1.0,
                 max_zoom: 4.0,
                 orientation_degrees: 90,
+                ..Default::default()
             }],
         };
-        auto.camera = "back-0".into();
+        // Facing match ("back" -> camera id "0") works alongside exact id match.
+        auto.camera = "back".into();
         assert_eq!(effective_max_rung(&auto, Some(&caps)), QualityRung::P720_30);
     }
 
@@ -5206,6 +5724,7 @@ mod tests {
     fn resolution_downgraded_notice_emits_and_retracts() {
         let mut settings = phonecam_ui::views::state::Settings::default();
         settings.resolution = "1920x1080".into();
+        settings.fps = 60;
         settings.quality_mode = QualityMode::Manual;
         let runtime = Runtime::new(&settings);
 
@@ -5213,9 +5732,9 @@ mod tests {
             streaming: true,
             camera: "0".into(),
             resolution: "1920x1080".into(),
-            fps: 30,
+            fps: 60,
             actual_resolution: "1280x720".into(),
-            actual_fps: 30,
+            actual_fps: 60,
             bitrate: 4_000_000,
             mirror: false,
             rotation: 0,
@@ -5227,8 +5746,24 @@ mod tests {
             anti_flicker: phonecam_protocol::AntiFlickerMode::Auto,
             orientation: None,
             audio_sample_rate: None,
+            actual_fps_mode: Some("high_speed".into()),
         };
-        runtime.reconcile_resolution_downgrade(&downgraded);
+        runtime.reconcile_video_downgrade(&downgraded);
+        assert!(runtime
+            .state
+            .lock()
+            .notices
+            .iter()
+            .any(|n| n.code == FailureCode::ResolutionDowngraded));
+
+        // FPS-only fallback (1080p60 requested, 1080p30 active) also emits notice.
+        let fps_fallback = phonecam_protocol::PhoneState {
+            actual_resolution: "1920x1080".into(),
+            actual_fps: 30,
+            actual_fps_mode: Some("fallback".into()),
+            ..downgraded.clone()
+        };
+        runtime.reconcile_video_downgrade(&fps_fallback);
         assert!(runtime
             .state
             .lock()
@@ -5238,9 +5773,11 @@ mod tests {
 
         let exact = phonecam_protocol::PhoneState {
             actual_resolution: "1920x1080".into(),
+            actual_fps: 60,
+            actual_fps_mode: Some("high_speed".into()),
             ..downgraded
         };
-        runtime.reconcile_resolution_downgrade(&exact);
+        runtime.reconcile_video_downgrade(&exact);
         assert!(!runtime
             .state
             .lock()
@@ -5347,6 +5884,7 @@ mod tests {
                 min_zoom: 0.6,
                 max_zoom: 8.0,
                 orientation_degrees: 90,
+                ..Default::default()
             }],
         });
 
@@ -5383,6 +5921,12 @@ mod tests {
             m,
             DesktopToPhone::SetAntiFlicker {
                 mode: AntiFlickerMode::Hz50
+            }
+        )));
+        assert!(outbox.iter().any(|m| matches!(
+            m,
+            DesktopToPhone::SetQualityMode {
+                mode: QualityMode::Auto
             }
         )));
         assert!(matches!(outbox.last(), Some(DesktopToPhone::StartStream)));
@@ -5481,5 +6025,139 @@ mod tests {
         q.push_back(pkt(VideoFlags::CODEC_CONFIG, 5));
         q.push_back(pkt(VideoFlags::KEYFRAME, 6));
         assert_eq!(latest_keyframe_index(&q), Some(5));
+    }
+
+    #[test]
+    fn ping_coalesces_in_outbox_and_stamps_on_flush_write() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let conn = Connection::new(client).unwrap();
+
+        let runtime = Runtime::new(&phonecam_ui::views::state::Settings::default());
+        runtime.queue_command(DesktopToPhone::Ping { server_nonce: 1 });
+        runtime.queue_command(DesktopToPhone::Ping { server_nonce: 2 });
+        runtime.queue_command(DesktopToPhone::Ping { server_nonce: 3 });
+
+        assert_eq!(
+            runtime.outbox.lock().len(),
+            1,
+            "duplicate pings must coalesce to the latest nonce"
+        );
+        assert_eq!(
+            runtime.session.ping_sent_at_us.load(Ordering::Acquire),
+            0,
+            "ping_sent_at_us must NOT be stamped before socket write"
+        );
+
+        runtime.flush_pending(&conn);
+        assert_eq!(runtime.last_ping_nonce.load(Ordering::Acquire), 3);
+        assert!(
+            runtime.session.ping_sent_at_us.load(Ordering::Acquire) > 0,
+            "ping_sent_at_us must be stamped when Ping is written to the socket"
+        );
+    }
+
+    #[test]
+    fn set_video_switches_to_manual_and_resets_adaptive_quality() {
+        let mut settings = phonecam_ui::views::state::Settings::default();
+        settings.quality_mode = QualityMode::Auto;
+        settings.resolution = "1280x720".into();
+        settings.fps = 30;
+        let runtime = Runtime::new(&settings);
+        assert!(runtime.quality.lock().enabled());
+
+        runtime.set_video("1920x1080".into(), Some(60), 12_000_000);
+        assert!(!runtime.quality.lock().enabled());
+        assert_eq!(
+            runtime.state.lock().settings.quality_mode,
+            QualityMode::Manual
+        );
+        assert_eq!(runtime.state.lock().settings.fps, 60);
+        assert_eq!(runtime.state.lock().settings.bitrate, 12_000_000);
+        assert!(runtime.outbox.lock().iter().any(|m| matches!(
+            m,
+            DesktopToPhone::SetQualityMode {
+                mode: QualityMode::Manual
+            }
+        )));
+    }
+
+    #[test]
+    fn custom_lut_strength_load_clear_and_reset_auto_framing() {
+        let runtime = Runtime::new(&phonecam_ui::views::state::Settings::default());
+
+        runtime.set_lut_strength(1.5);
+        assert!((runtime.state.lock().settings.lut_strength - 1.0).abs() < 1e-6);
+        runtime.set_lut_strength(0.42);
+        assert!((runtime.state.lock().settings.lut_strength - 0.42).abs() < 1e-6);
+
+        let dir = std::env::temp_dir().join(format!("phonecam-lut-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cube_path = dir.join("test_film.cube");
+        let cube = "\
+TITLE \"Test Film\"
+LUT_3D_SIZE 2
+0.0 0.0 0.0
+1.0 0.0 0.0
+0.0 1.0 0.0
+1.0 1.0 0.0
+0.0 0.0 1.0
+1.0 0.0 1.0
+0.0 1.0 1.0
+1.0 1.0 1.0
+";
+        std::fs::write(&cube_path, cube).unwrap();
+
+        let loaded_name = runtime.load_custom_lut(&cube_path).expect("load cube LUT");
+        assert_eq!(loaded_name, "Test Film");
+        assert!(runtime.has_custom_lut.load(Ordering::Acquire));
+        assert_eq!(
+            runtime.state.lock().settings.custom_lut_name.as_deref(),
+            Some("Test Film")
+        );
+
+        runtime.clear_custom_lut();
+        assert!(!runtime.has_custom_lut.load(Ordering::Acquire));
+        assert_eq!(runtime.state.lock().settings.custom_lut_name, None);
+
+        let gen_before = runtime.auto_framing_reset_gen.load(Ordering::Acquire);
+        runtime.state.lock().tracking_locked = true;
+        runtime.reset_auto_framing();
+        assert!(runtime.auto_framing_reset_gen.load(Ordering::Acquire) > gen_before);
+        assert!(!runtime.state.lock().tracking_locked);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_hand_gesture_routes_zoom_and_expires_hud_chip() {
+        let runtime = Runtime::new(&phonecam_ui::views::state::Settings::default());
+        let mut scratch = PublishScratch::default();
+
+        let peace = phonecam_media::GestureResult {
+            event: phonecam_media::GestureEvent {
+                gesture: phonecam_media::HandGesture::PeaceV,
+                confidence: 0.9,
+                triggered: true,
+                ..Default::default()
+            },
+            hold_progress: 1.0,
+            mode: phonecam_media::GestureMode::CoreThree,
+        };
+        runtime.process_async_gesture(&mut scratch, peace, true, false);
+        assert!(matches!(
+            runtime.outbox.lock().last(),
+            Some(DesktopToPhone::SetImage { zoom, .. }) if (*zoom - 2.0).abs() < 0.01
+        ));
+        assert!(runtime.state.lock().gesture_action.is_some());
+
+        // Expiring past the ~2.5s window clears the HUD chip cleanly.
+        let future = now_ms() + 3_000;
+        runtime.expire_gesture_chip_if_due(future);
+        assert_eq!(runtime.state.lock().gesture_action, None);
+        assert_eq!(runtime.state.lock().active_gesture, None);
     }
 }

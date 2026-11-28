@@ -18,6 +18,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[cfg(windows)]
+const ADB_EXE: &str = "adb.exe";
+#[cfg(not(windows))]
+const ADB_EXE: &str = "adb";
+
 /// A phone listed by `adb devices`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdbDevice {
@@ -68,62 +73,90 @@ impl Adb {
         let mut candidates: Vec<PathBuf> = Vec::new();
 
         if let Some(dir) = exe_dir {
-            candidates.push(dir.join("adb.exe"));
-            candidates.push(dir.join("platform-tools").join("adb.exe"));
+            candidates.push(dir.join(ADB_EXE));
+            candidates.push(dir.join("platform-tools").join(ADB_EXE));
             if let Some(parent) = dir.parent() {
-                candidates.push(parent.join("dist").join("unpacked").join("adb.exe"));
+                candidates.push(parent.join("dist").join("unpacked").join(ADB_EXE));
                 if let Some(grandparent) = parent.parent() {
-                    candidates.push(grandparent.join("dist").join("unpacked").join("adb.exe"));
+                    candidates.push(grandparent.join("dist").join("unpacked").join(ADB_EXE));
                 }
             }
         }
 
         if let Some(cwd) = current_dir {
-            candidates.push(cwd.join("adb.exe"));
-            candidates.push(cwd.join("dist").join("unpacked").join("adb.exe"));
-            candidates.push(cwd.join("platform-tools").join("adb.exe"));
+            candidates.push(cwd.join(ADB_EXE));
+            candidates.push(cwd.join("dist").join("unpacked").join(ADB_EXE));
+            candidates.push(cwd.join("platform-tools").join(ADB_EXE));
         }
 
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            if !local_app_data.is_empty() {
-                candidates.push(
-                    PathBuf::from(local_app_data)
-                        .join("Android")
-                        .join("Sdk")
-                        .join("platform-tools")
-                        .join("adb.exe"),
-                );
+        #[cfg(windows)]
+        {
+            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                if !local_app_data.is_empty() {
+                    candidates.push(
+                        PathBuf::from(local_app_data)
+                            .join("Android")
+                            .join("Sdk")
+                            .join("platform-tools")
+                            .join(ADB_EXE),
+                    );
+                }
             }
-        }
 
-        if let Ok(user_profile) = std::env::var("USERPROFILE") {
-            if !user_profile.is_empty() {
-                candidates.push(
-                    PathBuf::from(user_profile)
-                        .join("AppData")
-                        .join("Local")
-                        .join("Android")
-                        .join("Sdk")
-                        .join("platform-tools")
-                        .join("adb.exe"),
-                );
+            if let Ok(user_profile) = std::env::var("USERPROFILE") {
+                if !user_profile.is_empty() {
+                    candidates.push(
+                        PathBuf::from(user_profile)
+                            .join("AppData")
+                            .join("Local")
+                            .join("Android")
+                            .join("Sdk")
+                            .join("platform-tools")
+                            .join(ADB_EXE),
+                    );
+                }
             }
+
+            candidates.push(PathBuf::from(r"C:\Program Files\PhoneCam").join(ADB_EXE));
+            candidates.push(PathBuf::from(r"C:\platform-tools").join(ADB_EXE));
         }
 
-        candidates.push(PathBuf::from(r"C:\Program Files\PhoneCam\adb.exe"));
-        candidates.push(PathBuf::from(r"C:\platform-tools\adb.exe"));
+        #[cfg(not(windows))]
+        {
+            if let Ok(home) = std::env::var("HOME") {
+                if !home.is_empty() {
+                    candidates.push(
+                        PathBuf::from(&home)
+                            .join("Android")
+                            .join("Sdk")
+                            .join("platform-tools")
+                            .join(ADB_EXE),
+                    );
+                    candidates.push(
+                        PathBuf::from(&home)
+                            .join("Library")
+                            .join("Android")
+                            .join("sdk")
+                            .join("platform-tools")
+                            .join(ADB_EXE),
+                    );
+                }
+            }
+            candidates.push(PathBuf::from("/usr/bin").join(ADB_EXE));
+            candidates.push(PathBuf::from("/usr/local/bin").join(ADB_EXE));
+        }
 
         for variable in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
             if let Ok(root) = std::env::var(variable) {
                 if !root.is_empty() {
-                    candidates.push(PathBuf::from(root).join("platform-tools").join("adb.exe"));
+                    candidates.push(PathBuf::from(root).join("platform-tools").join(ADB_EXE));
                 }
             }
         }
 
         if let Ok(path) = std::env::var("PATH") {
             for entry in std::env::split_paths(&path) {
-                candidates.push(entry.join("adb.exe"));
+                candidates.push(entry.join(ADB_EXE));
             }
         }
 
@@ -645,7 +678,7 @@ mod tests {
     fn locate_finds_dist_unpacked_from_target_release_and_workspace() {
         let _guard = ENV_LOCK.lock().unwrap();
         let root = TempDirGuard::new("dist_unpacked");
-        let dist_adb = root.0.join("dist").join("unpacked").join("adb.exe");
+        let dist_adb = root.0.join("dist").join("unpacked").join(ADB_EXE);
         std::fs::create_dir_all(dist_adb.parent().unwrap()).unwrap();
         std::fs::write(&dist_adb, b"").unwrap();
 
@@ -674,7 +707,7 @@ mod tests {
         );
 
         // exe_dir itself stays highest priority over dist/unpacked.
-        let exe_adb = target_release.join("adb.exe");
+        let exe_adb = target_release.join(ADB_EXE);
         std::fs::write(&exe_adb, b"").unwrap();
         let found_beside_exe = Adb::locate(Some(&target_release)).expect("locate beside exe");
         assert_eq!(

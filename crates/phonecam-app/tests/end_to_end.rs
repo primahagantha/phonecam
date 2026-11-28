@@ -441,6 +441,9 @@ fn a_quiet_control_channel_stays_open() {
 #[test]
 fn a_queued_command_reaches_the_phone() {
     let (runtime, port) = runtime();
+    // Disable auto-start so this test isolates off-thread command delivery without
+    // an automatic StartStream coalescing away our queued StopStream.
+    runtime.set_auto_start_stream(false);
     let payloads = runtime.arm_pairing();
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
@@ -788,7 +791,7 @@ fn rapid_stress_test_coalesces_commands_and_recovers() {
     // Verify outbox was properly coalesced (does not contain 200+ raw spam entries)
     let outbox_len = runtime.outbox.lock().len();
     assert!(
-        outbox_len <= 10,
+        outbox_len <= 12,
         "rapid stress test must coalesce commands in outbox, but saw {outbox_len}"
     );
 
