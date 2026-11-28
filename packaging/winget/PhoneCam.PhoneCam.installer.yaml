@@ -1,0 +1,30 @@
+# Created with PhoneCam packaging template
+# Replace InstallerSha256 and PackageVersion using SHA256SUMS.txt from the target GitHub Release
+# before submitting to microsoft/winget-pkgs.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: PhoneCam.PhoneCam
+PackageVersion: 1.5.1
+InstallerLocale: en-US
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.17763.0
+InstallerType: nullsoft
+Scope: machine
+InstallModes:
+  - interactive
+  - silent
+UpgradeBehavior: install
+ElevationRequirement: elevationRequired
+AppsAndFeaturesEntries:
+  - DisplayName: PhoneCam
+    Publisher: PhoneCam
+    DisplayVersion: 1.5.1
+    InstallerType: nullsoft
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/primahagantha/phonecam/releases/download/v1.5.1/PhoneCam-Setup-1.5.1.exe
+    # Placeholder 64-hex SHA256 — replace with the actual checksum from release SHA256SUMS.txt before PR submission
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: installer
+ManifestVersion: 1.6.0

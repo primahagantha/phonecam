@@ -1,0 +1,9 @@
+{
+    "id": "com.phonecam.camera",
+    "url": "https://github.com/primahagantha/phonecam",
+    "author": "primahagantha",
+    "name": "PhoneCam",
+    "preferredApkIndex": 0,
+    "additionalSettings": "{\"includePrereleases\":false,\"fallbackToOlderReleases\":true,\"filterReleaseTitlesByRegEx\":\"\",\"filterReleaseNotesByRegEx\":\"\",\"verifyLatestTag\":false,\"dontSortReleasesList\":false,\"useLatestAssetDateAsReleaseDate\":false,\"trackOnly\":false,\"versionExtractionRegEx\":\"\",\"matchGroupToUse\":\"\",\"versionDetection\":true,\"releaseDateAsVersion\":false,\"useVersionCodeAsOSVersion\":false,\"apkFilterRegEx\":\"PhoneCam.*\\\\.apk\",\"invertAPKFilter\":false,\"autoApkFilterByArch\":true,\"appName\":\"PhoneCam\",\"shizukuPretendToBeGooglePlay\":false,\"exemptFromBackgroundUpdates\":false,\"skipUpdateNotifications\":false,\"about\":\"Free, open-source Android-to-PC webcam companion for PhoneCam Desktop.\"}",
+    "overrideSource": "GitHub"
+}

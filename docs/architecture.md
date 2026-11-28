@@ -76,7 +76,7 @@ The legacy C++ core muxed each group of pictures into a fragmented MP4 on disk a
 
 Windows instantiates software camera sources **itself** inside the Camera Frame Server process (`svchost.exe -k Camera`, running as `NT AUTHORITY\LocalService`). `PhoneCamVirtualCamera.dll` is loaded there, not inside `phonecam.exe`, so it cannot share `phonecam.exe`'s heap.
 
-> **100% Open-Source C++ Source:** The full C++17 source for `PhoneCamVirtualCamera.dll` and `phonecam-vcam-register.exe` lives in `native/virtual-camera/` and `native/shared/` and is compiled from source via CMake (`scripts/build-vcam.ps1`) in CI and local builds, with zero closed `.dll`/`.exe` blobs tracked in Git.
+> **100% Open-Source C++ Source:** The full C++17 source for `PhoneCamVirtualCamera.dll` (Windows 11 Media Foundation), `PhoneCamDirectShowCam.dll` (Windows 10 DirectShow COM), and `phonecam-vcam-register.exe` (auto-detect registrar) lives in `native/virtual-camera/`, `native/directshow-camera/`, and `native/shared/`. All three binaries are compiled from source via CMake (`scripts/build-vcam.ps1`) in CI and local builds, with zero closed `.dll`/`.exe` blobs tracked in Git.
 
 Because the DLL runs out-of-process, the shared-memory framebus is a **second, independent wire contract**, pinned byte-for-byte in `phonecam-framebus`:
 
@@ -216,11 +216,11 @@ Only the virtual camera output layer is platform-specific; protocol, core sessio
 
 | Platform / Feature | Mechanism | Status |
 | --- | --- | --- |
-| Windows 11 (`22621+`, `x64`) | Open-source C++ Media Foundation (`MFCreateVirtualCamera`) | **Supported** |
+| Windows 11 (`22621+`, `x64`) | Open-source C++17 Media Foundation (`MFCreateVirtualCamera`) | **Supported** |
+| Windows 10 (`17763+`, `x64`) | Open-source C++17 DirectShow user-mode COM (`PhoneCamDirectShowCam.dll`) | **Supported** |
 | Android (`API 26+`) | Camera2 + `MediaCodec` + Rust JNI | **Supported** |
 | Windows Audio Output | WinMM `waveOut` (`crates/phonecam-app/src/audio_out.rs`) -> VB-Cable / playback devices + 16-segment dBFS VU meter | **Supported (Playback / VB-Cable)** |
-| Linux (`x64`) | `v4l2loopback` (`/dev/video10` / `PHONECAM_V4L2_DEVICE`) NV12 `ioctl`/`write` | **Experimental** (CI-compiled; live Linux test pending) |
-| Windows 10 | DirectShow COM virtual camera | **Roadmap** |
+| Linux (`x64`) | `v4l2loopback` (`/dev/video10` / `PHONECAM_V4L2_DEVICE`) NV12 `ioctl`/`write` + software mirror/rotation | **Experimental** (CI-compiled; live Linux test pending) |
 | macOS (`12.3+`) | CoreMediaIO camera extension | **Roadmap** |
 | Kernel Virtual Microphone | Native virtual audio capture driver | **Roadmap** (currently `waveOut` / VB-Cable + UI VU monitor) |
 | iOS | Native iOS capture client | **Roadmap** |

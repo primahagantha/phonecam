@@ -1,0 +1,33 @@
+# Created with PhoneCam packaging template
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: PhoneCam.PhoneCam
+PackageVersion: 1.5.1
+PackageLocale: en-US
+Publisher: PhoneCam
+PublisherUrl: https://github.com/primahagantha/phonecam
+PublisherSupportUrl: https://github.com/primahagantha/phonecam/issues
+Author: PhoneCam Contributors
+PackageName: PhoneCam
+PackageUrl: https://github.com/primahagantha/phonecam
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/primahagantha/phonecam/blob/master/LICENSE
+ShortDescription: Free, open-source native Rust Android-to-PC webcam with user-mode Windows 10/11 virtual camera.
+Description: |-
+  PhoneCam turns your Android phone into a low-latency PC webcam over USB or Wi-Fi
+  with no resolution paywalls, no watermarks, and zero telemetry. Built as a single
+  native Rust + GPUI desktop binary (~10.5 MB, ~50 MB RAM) paired with a 100% open-source
+  C++17 user-mode virtual camera for Windows 10 (DirectShow) and Windows 11 (Media Foundation).
+Moniker: phonecam
+Tags:
+  - android
+  - camera
+  - obs
+  - open-source
+  - rust
+  - streaming
+  - virtual-camera
+  - webcam
+ReleaseNotesUrl: https://github.com/primahagantha/phonecam/releases/tag/v1.5.1
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

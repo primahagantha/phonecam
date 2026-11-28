@@ -88,10 +88,78 @@ jobs:
         if: matrix.target == 'windows'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Build Windows Virtual Camera C++ binaries
+      - name: Build & verify Windows Virtual Camera C++ binaries (CMake)
         if: matrix.target == 'windows'
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File scripts/build-vcam.ps1
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          Write-Host "==> Configuring native Windows virtual cameras (Win11 MF + Win10 DirectShow)..."
+          cmake -S native -B target/vcam-build -A x64
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
+
+          Write-Host "==> Building C++ virtual camera targets (Release)..."
+          cmake --build target/vcam-build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed ($LASTEXITCODE)" }
+
+          $expected = @(
+            "PhoneCamVirtualCamera.dll",
+            "PhoneCamDirectShowCam.dll",
+            "phonecam-vcam-register.exe"
+          )
+          $searchDirs = @(
+            "target/vcam-build/bin/Release",
+            "target/vcam-build/virtual-camera/Release",
+            "target/vcam-build/directshow-camera/Release"
+          )
+
+          New-Item -ItemType Directory -Force -Path dist/unpacked | Out-Null
+          $resolved = @{}
+          foreach ($artifact in $expected) {
+            $found = $null
+            foreach ($dir in $searchDirs) {
+              $candidate = Join-Path $dir $artifact
+              if (Test-Path $candidate -PathType Leaf) {
+                $found = $candidate
+                break
+              }
+            }
+            if (-not $found) {
+              throw "Expected native C++ build artifact '$artifact' not found in: $($searchDirs -join ', ')"
+            }
+            $item = Get-Item $found
+            if ($item.Length -le 0) {
+              throw "Native C++ build artifact '$artifact' is empty."
+            }
+            $resolved[$artifact] = $item.FullName
+            Copy-Item -Path $item.FullName -Destination (Join-Path "dist/unpacked" $artifact) -Force
+            Write-Host "    Verified & staged $artifact ($($item.Length) bytes)"
+          }
+
+          # Verify Windows 10 load safety: registrar and DirectShow DLL must NOT statically import mfsensorgroup.dll
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = $null
+          if (Get-Command dumpbin.exe -ErrorAction SilentlyContinue) {
+            $dumpbin = (Get-Command dumpbin.exe).Source
+          } elseif (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $dumpbin = Get-ChildItem -Path (Join-Path $vsPath "VC\Tools\MSVC") -Filter "dumpbin.exe" -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } |
+                Select-Object -First 1 -ExpandProperty FullName
+            }
+          }
+          if ($dumpbin) {
+            foreach ($win10Bin in @("phonecam-vcam-register.exe", "PhoneCamDirectShowCam.dll")) {
+              $deps = & $dumpbin /dependents $resolved[$win10Bin] 2>&1 | Out-String
+              if ($deps -match "(?i)mfsensorgroup\.dll") {
+                throw "Windows 10 regression: '$win10Bin' statically imports mfsensorgroup.dll! Load it dynamically via LoadLibraryW."
+              }
+              Write-Host "    Verified Win10 DLL import safety for $win10Bin (no static mfsensorgroup.dll)"
+            }
+          } else {
+            Write-Host "    dumpbin.exe not found; skipping static import check."
+          }
 
       - name: Cargo test workspace (Windows)
         if: matrix.target == 'windows'

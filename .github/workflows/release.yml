@@ -10,11 +10,16 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag or release version (e.g. v1.0.0)'
+        description: 'Tag or release version (e.g. v1.6.0)'
         required: false
-        default: 'v1.0.0'
+        default: 'v1.5.1'
       force_release:
         description: 'Bypass release-gate.json and force release'
+        required: false
+        type: boolean
+        default: false
+      allow_unsigned:
+        description: 'Allow unsigned/debug-signed Android APK dry-run (workflow_dispatch only)'
         required: false
         type: boolean
         default: false
@@ -30,6 +35,7 @@ jobs:
       release_enabled: ${{ steps.gate.outputs.release_enabled }}
       tag_name: ${{ steps.gate.outputs.tag_name }}
       is_prerelease: ${{ steps.gate.outputs.is_prerelease }}
+      require_android_signing: ${{ steps.gate.outputs.require_android_signing }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -41,44 +47,72 @@ jobs:
         shell: bash
         run: |
           FORCE="${{ github.event.inputs.force_release }}"
+          ALLOW_UNSIGNED="${{ github.event.inputs.allow_unsigned }}"
+          EVENT_NAME="${{ github.event_name }}"
+
           if [ "$FORCE" = "true" ]; then
             echo "Force release requested via workflow_dispatch."
-            TAG="${{ github.event.inputs.tag_name || 'v1.0.0' }}"
-            echo "release_enabled=true" >> $GITHUB_OUTPUT
-            echo "tag_name=$TAG" >> $GITHUB_OUTPUT
-            echo "is_prerelease=false" >> $GITHUB_OUTPUT
+            TAG="${{ github.event.inputs.tag_name || 'v1.5.1' }}"
+            if [[ ! "$TAG" =~ ^v ]]; then
+              TAG="v$TAG"
+            fi
+            if [[ "$TAG" =~ - ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+            if [ "$PRERELEASE" = "false" ] && [ "$ALLOW_UNSIGNED" != "true" ]; then
+              REQUIRE_SIGNING="true"
+            else
+              REQUIRE_SIGNING="false"
+            fi
+            echo "release_enabled=true" >> "$GITHUB_OUTPUT"
+            echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+            echo "require_android_signing=$REQUIRE_SIGNING" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           if [ ! -f "release-gate.json" ]; then
             echo "::warning::release-gate.json not found! Release publishing is disabled by default."
-            echo "release_enabled=false" >> $GITHUB_OUTPUT
-            echo "tag_name=v1.0.0" >> $GITHUB_OUTPUT
-            echo "is_prerelease=false" >> $GITHUB_OUTPUT
+            echo "release_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "tag_name=v1.5.1" >> "$GITHUB_OUTPUT"
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "require_android_signing=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           ENABLED=$(jq -r '.release_enabled // false' release-gate.json)
-          VERSION=$(jq -r '.version // "1.0.0"' release-gate.json)
+          VERSION=$(jq -r '.version // "1.5.1"' release-gate.json)
           IS_PRERELEASE=$(jq -r '.allow_prerelease // false' release-gate.json)
-          if [[ "$VERSION" =~ - ]] || [ "$IS_PRERELEASE" = "true" ]; then
-            PRERELEASE="true"
-          else
-            PRERELEASE="false"
+
+          if [ -n "${{ github.ref_name }}" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            VERSION="${{ github.ref_name }}"
           fi
 
           if [[ ! "$VERSION" =~ ^v ]]; then
             VERSION="v$VERSION"
           fi
 
-          if [ -n "${{ github.ref_name }}" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            VERSION="${{ github.ref_name }}"
+          if [[ "$VERSION" =~ - ]] || [ "$IS_PRERELEASE" = "true" ]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
           fi
 
-          echo "Evaluated release gate: release_enabled=$ENABLED, target_version=$VERSION, is_prerelease=$PRERELEASE"
-          echo "release_enabled=$ENABLED" >> $GITHUB_OUTPUT
-          echo "tag_name=$VERSION" >> $GITHUB_OUTPUT
-          echo "is_prerelease=$PRERELEASE" >> $GITHUB_OUTPUT
+          # Require persistent Android signing on all stable (non-prerelease) releases,
+          # unless explicitly overridden on a manual workflow_dispatch dry-run.
+          if [ "$PRERELEASE" = "true" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$ALLOW_UNSIGNED" = "true" ]; }; then
+            REQUIRE_SIGNING="false"
+          else
+            REQUIRE_SIGNING="true"
+          fi
+
+          echo "Evaluated release gate: release_enabled=$ENABLED, target_version=$VERSION, is_prerelease=$PRERELEASE, require_android_signing=$REQUIRE_SIGNING"
+          echo "release_enabled=$ENABLED" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "require_android_signing=$REQUIRE_SIGNING" >> "$GITHUB_OUTPUT"
 
           if [ "$ENABLED" != "true" ]; then
             echo "=========================================================================="
@@ -147,23 +181,40 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x apps/android/gradlew
 
-      - name: Decode Android release keystore (if configured)
+      - name: Decode Android release keystore (fail-closed on stable releases)
         shell: bash
         env:
+          REQUIRE_RELEASE_SIGNING: ${{ needs.check-gate.outputs.require_android_signing }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+              if [ "$REQUIRE_RELEASE_SIGNING" = "true" ]; then
+                echo "::error::Incomplete Android signing secrets (ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, or ANDROID_KEY_PASSWORD missing). Run 'powershell -ExecutionPolicy Bypass -File scripts/setup-android-signing.ps1 -ApplyGitHubSecrets' to configure all four secrets."
+                exit 1
+              else
+                echo "::warning::Incomplete Android signing secrets; falling back to debug signing for unsigned dry-run/prerelease."
+                exit 0
+              fi
+            fi
             KEYSTORE_PATH="${{ runner.temp }}/phonecam-release.keystore"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
             echo "PHONECAM_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
             echo "Decoded persistent Android release keystore to $KEYSTORE_PATH"
+          elif [ "$REQUIRE_RELEASE_SIGNING" = "true" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 secret is missing for a stable Android release build. Persistent signing is required so users can upgrade APKs in-place without uninstalling. Run 'powershell -ExecutionPolicy Bypass -File scripts/setup-android-signing.ps1 -ApplyGitHubSecrets' to configure persistent signing secrets, or trigger workflow_dispatch with allow_unsigned=true for an unsigned dry-run."
+            exit 1
           else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; falling back to local debug signing."
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; continuing with unsigned/debug-signed dry-run because require_android_signing=false (prerelease or workflow_dispatch allow_unsigned=true)."
           fi
 
       - name: Build Android Release APKs
         working-directory: apps/android
         env:
+          PHONECAM_REQUIRE_RELEASE_SIGNING: ${{ needs.check-gate.outputs.require_android_signing }}
           PHONECAM_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           PHONECAM_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           PHONECAM_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -239,9 +290,41 @@ jobs:
       - name: Build PhoneCam Windows binary
         run: cargo build --release -p phonecam-app
 
-      - name: Build Windows Virtual Camera C++ binaries
+      - name: Build Windows Virtual Camera C++ binaries (Win11 MF + Win10 DirectShow)
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File scripts/build-vcam.ps1
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File scripts/build-vcam.ps1 -Configuration Release
+
+          # Explicitly verify both Windows 11 MF and Windows 10 DirectShow DLLs plus registrar are staged
+          $requiredVcamBinaries = @(
+            "PhoneCamVirtualCamera.dll",
+            "PhoneCamDirectShowCam.dll",
+            "phonecam-vcam-register.exe"
+          )
+          $fallbackDirs = @(
+            "target/vcam-build/bin/Release",
+            "target/vcam-build/virtual-camera/Release",
+            "target/vcam-build/directshow-camera/Release"
+          )
+          New-Item -ItemType Directory -Force -Path dist/unpacked | Out-Null
+          foreach ($bin in $requiredVcamBinaries) {
+            $staged = Join-Path "dist/unpacked" $bin
+            if (-not (Test-Path $staged -PathType Leaf)) {
+              foreach ($dir in $fallbackDirs) {
+                $candidate = Join-Path $dir $bin
+                if (Test-Path $candidate -PathType Leaf) {
+                  Copy-Item -Path $candidate -Destination $staged -Force
+                  break
+                }
+              }
+            }
+            if (-not (Test-Path $staged -PathType Leaf)) {
+              throw "Required Virtual Camera release binary '$bin' was not built/staged in dist/unpacked/."
+            }
+            $item = Get-Item $staged
+            Write-Host "    Verified staged VCam binary: $bin ($($item.Length) bytes)"
+          }
 
       - name: Fetch official Android platform-tools (adb.exe)
         shell: pwsh
@@ -258,10 +341,87 @@ jobs:
             New-Item -ItemType File -Force -Path "dist/unpacked/PhoneCam.apk"
           }
 
+      - name: Check optional Windows code signing configuration (SignPath.io / Authenticode)
+        id: win-signing
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        run: |
+          $signpath = (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID))
+          $pfx = (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_BASE64)) -and (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_PASSWORD))
+          if ($signpath) {
+            Write-Host "SignPath.io OSS code signing secrets detected; Windows binaries & installer will be signed."
+            "signpath_enabled=true" >> $env:GITHUB_OUTPUT
+            "pfx_enabled=false" >> $env:GITHUB_OUTPUT
+          } elseif ($pfx) {
+            Write-Host "Authenticode PFX signing secrets detected; Windows binaries & installer will be signed via signtool."
+            "signpath_enabled=false" >> $env:GITHUB_OUTPUT
+            "pfx_enabled=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "No Windows code signing secrets configured (SignPath.io / Authenticode); shipping unsigned Windows artifacts. See docs/DISTRIBUTION.md to enable free OSS signing via SignPath.io."
+            "signpath_enabled=false" >> $env:GITHUB_OUTPUT
+            "pfx_enabled=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Bundle Windows binaries for SignPath.io signing (optional)
+        if: steps.win-signing.outputs.signpath_enabled == 'true'
+        shell: pwsh
+        run: |
+          $bundleDir = "${{ runner.temp }}\signpath-binaries-in"
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+          foreach ($file in @("phonecam.exe", "PhoneCamVirtualCamera.dll", "PhoneCamDirectShowCam.dll", "phonecam-vcam-register.exe")) {
+            Copy-Item (Join-Path "dist/unpacked" $file) -Destination $bundleDir -Force
+          }
+          Compress-Archive -Path "$bundleDir\*" -DestinationPath "${{ runner.temp }}\signpath-binaries-in.zip" -Force
+
+      - name: Sign Windows binaries via SignPath.io (optional)
+        if: steps.win-signing.outputs.signpath_enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'phonecam' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_BINARIES_ARTIFACT_SLUG || 'windows-binaries-zip' }}
+          input-artifact-path: ${{ runner.temp }}\signpath-binaries-in.zip
+          output-artifact-path: ${{ runner.temp }}\signpath-binaries-signed.zip
+          wait-for-completion: true
+
+      - name: Unpack SignPath-signed Windows binaries (optional)
+        if: steps.win-signing.outputs.signpath_enabled == 'true'
+        shell: pwsh
+        run: |
+          Expand-Archive -Path "${{ runner.temp }}\signpath-binaries-signed.zip" -DestinationPath "dist/unpacked" -Force
+
+      - name: Sign Windows binaries via Authenticode PFX (optional)
+        if: steps.win-signing.outputs.pfx_enabled == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pfxPath = "${{ runner.temp }}\phonecam-codesign.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGNING_CERT_BASE64))
+          $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found in Windows SDK." }
+          foreach ($file in @("phonecam.exe", "PhoneCamVirtualCamera.dll", "PhoneCamDirectShowCam.dll", "phonecam-vcam-register.exe")) {
+            $target = Join-Path "dist/unpacked" $file
+            & $signtool sign /f $pfxPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $target
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed on $target ($LASTEXITCODE)" }
+          }
+
       - name: Set up NSIS
         uses: nsis-dev/setup-nsis@v1
 
       - name: Compile NSIS Installer
+        id: build-installer
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/installer
@@ -284,7 +444,49 @@ jobs:
             if ($installer.Name -ne $targetName) {
               Move-Item $installer.FullName -Destination "dist/installer/$targetName" -Force
             }
+            "installer_path=dist/installer/$targetName" >> $env:GITHUB_OUTPUT
+          } elseif ($installer) {
+            "installer_path=$($installer.FullName)" >> $env:GITHUB_OUTPUT
           }
+
+      - name: Sign NSIS Installer via SignPath.io (optional)
+        if: steps.win-signing.outputs.signpath_enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'phonecam' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_SLUG || 'windows-installer-exe' }}
+          input-artifact-path: ${{ steps.build-installer.outputs.installer_path }}
+          output-artifact-path: ${{ steps.build-installer.outputs.installer_path }}
+          wait-for-completion: true
+
+      - name: Sign NSIS Installer via Authenticode PFX (optional)
+        if: steps.win-signing.outputs.pfx_enabled == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pfxPath = "${{ runner.temp }}\phonecam-codesign.pfx"
+          $installerPath = "${{ steps.build-installer.outputs.installer_path }}"
+          $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found in Windows SDK." }
+          & $signtool sign /f $pfxPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $installerPath
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed on $installerPath ($LASTEXITCODE)" }
+
+      - name: Clean up temporary Windows signing material
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -Path "${{ runner.temp }}\phonecam-codesign.pfx" -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "${{ runner.temp }}\signpath-binaries-in.zip" -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "${{ runner.temp }}\signpath-binaries-signed.zip" -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path "${{ runner.temp }}\signpath-binaries-in" -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Create portable zip archive
         shell: pwsh

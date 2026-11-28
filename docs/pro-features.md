@@ -75,13 +75,13 @@ flowchart LR
 
 All Labs visual features live in `crates/phonecam-media` (`face_detect.rs`, `gesture.rs`, `effects.rs`), execute 100% locally in pure Rust with pre-allocated scratch buffers (`EffectsScratch`) and no external ML runtimes (no ONNX/libtorch/OpenCV), and are **disabled by default**.
 
-### 4.1 Heuristic Face Detection & Auto-Framing (`phonecam-media::face_detect`)
-- **How it works**: Downsamples BGRA frames into a pre-allocated scratch grid (`MAX_GRID_W = 160`, `MAX_GRID_H = 120`), segments skin-tone regions in normalized YCbCr space, clusters connected components (`CandidateRegion`), filters by aspect ratio (`0.65..=1.35`), and checks upper-eye vs cheek luma contrast.
-- **PTZ Smoothing**: Applies a 1.5% spatial deadband, dt-compensated exponential temporal smoothing, bilinear crop scaling (`crop_bgra_with_scratch`), even-aligned crop bounds (`& !1`), and tracking lock/pause state.
+### 4.1 Heuristic Face Detection & One-Euro Auto-Framing (`phonecam-media::face_detect`, `effects.rs`)
+- **How it works**: Downsamples BGRA frames into a pre-allocated scratch grid (`MAX_GRID_W = 160`, `MAX_GRID_H = 120`), segments skin-tone regions in normalized YCbCr space, clusters connected components into fixed-capacity `CandidateRegion` storage, filters by aspect ratio, and scores upper-eye vs cheek luma contrast.
+- **One-Euro PTZ Smoothing**: Uses a `OneEuroFilter` (`min_cutoff = 0.6`, `beta = 0.04`, `d_cutoff = 1.0`) for rock-steady framing when stationary and fast response on movement, paired with floating-point sub-pixel bilinear crop scaling (`crop_bgra_with_scratch`), reset support, and tracking lock/pause state.
 - **Known limitations**: Because detection relies on YCbCr skin chrominance + contrast heuristics rather than a neural face detector, accuracy depends on lighting and background colors.
 
 ### 4.2 Hand Gesture Recognition (`phonecam-media::gesture`)
-- **How it works**: Evaluates candidate hand regions relative to the detected face using horizontal projection histograms (`proj_x`), finger peak prominence, valley depth, and solidity ratios, gated by a 7-frame debounce and cooldown window.
+- **How it works**: Evaluates candidate hand regions relative to the detected face using horizontal projection histograms (`proj_x`), finger peak prominence, interior border flood-fill hole detection, and solidity ratios, gated by wall-clock millisecond debounce (`500 ms`) and refractory cooldown (`1500 ms`).
 - **6 Gestures**:
   - **Open Palm**: Lock / unlock tracking
   - **Peace / V-Sign**: Toggle zoom (`1.0x <-> 2.0x`)
@@ -91,13 +91,13 @@ All Labs visual features live in `crates/phonecam-media` (`face_detect.rs`, `ges
   - **Thumbs Up**: Alternate zoom toggle / confirm
 - **Status**: Off by default in Labs; emits translucent HUD chips on the desktop preview stage when enabled.
 
-### 4.3 Portrait Bokeh Blur (`phonecam-media::effects`)
-- **How it works**: Zero-allocation separable sliding-window $O(W \cdot H)$ box blur masked around the detected face region (falling back to `(0.50, 0.45)`) with cubic Hermite feathering ($3t^2 - 2t^3$) — it is a geometric/face-centered mask rather than neural person segmentation.
-- **Presets**: `Soft`, `Studio`, and `Dreamy`, plus a blend slider (`0.0..=1.0`).
+### 4.3 Continuous Portrait Blur (`phonecam-media::effects`)
+- **How it works**: Zero-allocation downsampled `1/4x` multi-pass blur honoring continuous `blur_amount` (`0.0..=1.0`) masked around the detected face region (falling back to `(0.50, 0.45)`) with smooth Hermite feathering — a fast pure-Rust geometric blur rather than neural person segmentation.
 
-### 4.4 Color LUT Presets (`phonecam-media::effects`)
-- **How it works**: In-place per-pixel color transforms on premultiplied BGRA frames.
-- **Presets**: `None / Off`, `Natural`, `Warm Studio`, `Cool Corporate`, `Vibrant Streamer`, and `Monochrome`.
+### 4.4 Real 3D `.cube` Color LUTs (`phonecam-media::effects`)
+- **How it works**: Zero-allocation-on-hot-path `17×17×17` RGB 3D LUT engine with **tetrahedral interpolation** (`Lut3D`) and continuous strength blending (`0.0..=1.0`). Supports loading standard DaVinci Resolve / OBS `.cube` files (`Lut3D::from_cube_str`).
+- **Built-in Presets**: `None / Off`, `Natural` (subtle filmic S-curve + highlight roll-off), `Warm Studio` (warm midtones with neutral blacks/whites), `Cool Corporate` (clean cool shadows with skin-hue protection), `Vibrant Streamer` (perceptual vibrance preserving skin hues), and `Monochrome` (BT.709 primaries + filmic S-curve).
+- **SIMD Output Parity**: When any Labs effect or LUT is active, `bgra_to_nv12` converts the graded BGRA output back to NV12 using AVX2/SSE2 SIMD (with scalar fallback) so the virtual camera stays locked at 60 FPS and matches the preview frame-for-frame.
 
 ---
 

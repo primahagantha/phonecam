@@ -8,46 +8,45 @@ This document reflects the **verified current status** of each platform and outp
 
 | Platform | Minimum Version | Architecture | Video Output Pipeline | Transport | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Windows 11** | Build 22621 (22H2)+ | `x86_64` | Open-source C++ Media Foundation Virtual Camera (`MFCreateVirtualCamera`) | USB (ADB) & Wi-Fi | **Supported** |
+| **Windows 11** | Build 22621 (22H2)+ | `x86_64` | Open-source C++17 Media Foundation Virtual Camera (`PhoneCamVirtualCamera.dll`, `MFCreateVirtualCamera`) | USB (ADB) & Wi-Fi | **Supported** |
+| **Windows 10** | Build 17763 (1809)+ | `x86_64` | Open-source C++17 DirectShow User-Mode Virtual Camera (`PhoneCamDirectShowCam.dll`, YUY2/NV12/RGB24) | USB (ADB) & Wi-Fi | **Supported** |
 | **Android** | Android 8.0 (API 26)+ | `arm64-v8a`, `armeabi-v7a`, `x86_64` | Camera2 API + Hardware `MediaCodec` H.264 | USB (ADB) & Wi-Fi | **Supported** |
-| **Linux** | Ubuntu 20.04+ / Debian 11+ / Fedora 38+ / Arch | `x86_64` | `v4l2loopback` NV12 `FrameWriter` (`VIDIOC_S_FMT` + `write` to `/dev/video10` / `PHONECAM_V4L2_DEVICE`) | USB (ADB) & Wi-Fi | **Experimental** (CI-compiled; live Linux verification pending) |
-| **Windows 10** | Build 17763 (1809)+ | `x86_64` | DirectShow COM virtual camera (desktop preview runs on D3D11; no vcam yet) | USB (ADB) & Wi-Fi | **Roadmap** |
+| **Linux** | Ubuntu 20.04+ / Debian 11+ / Fedora 38+ / Arch | `x86_64` | `v4l2loopback` NV12 `FrameWriter` (`VIDIOC_S_FMT` + software mirror/rotation + `write` to `/dev/video10`) | USB (ADB) & Wi-Fi | **Experimental** (CI-compiled; live Linux hardware verification & audio/tray parity pending) |
 | **macOS** | macOS 12.3 (Monterey)+ | `arm64`, `x86_64` | CoreMediaIO camera extension (core crates compile; no vcam/app release) | USB (ADB) & Wi-Fi | **Roadmap** |
 | **iOS** | — | `arm64` | Native iOS capture client | — | **Roadmap** |
 
-> **100% Open-Source Virtual Camera:** The Windows Media Foundation C++ source code (`native/virtual-camera/` and `native/shared/`) is open source in this repository. No prebuilt `.dll` or `.exe` binaries are tracked in Git — run `.\scripts\build-vcam.ps1` to compile `PhoneCamVirtualCamera.dll` and `phonecam-vcam-register.exe`, and `.\scripts\fetch-adb.ps1` to stage official Google ADB tools into `dist/unpacked/`.
+> **100% Open-Source Virtual Cameras:** Both the Windows 11 Media Foundation DLL (`native/virtual-camera/`) and Windows 10 DirectShow COM DLL (`native/directshow-camera/`) plus the shared 68-byte seqlock reader (`native/shared/`) are 100% open source in this repository. No prebuilt `.dll` or `.exe` binaries are tracked in Git — run `.\scripts\build-vcam.ps1` to compile `PhoneCamVirtualCamera.dll`, `PhoneCamDirectShowCam.dll`, and `phonecam-vcam-register.exe`, and `.\scripts\fetch-adb.ps1` to stage official Google ADB tools into `dist/unpacked/`.
 
 ---
 
-## 2. Windows 11 (`x86_64`) — Supported
+## 2. Windows 10 & Windows 11 (`x86_64`) — Supported
 
 ### Requirements
-- **OS**: Windows 11 Build `22621` (22H2) or newer (`x86_64`). Required for `MFCreateVirtualCamera` used by `PhoneCamVirtualCamera.dll`.
+- **OS**:
+  - **Windows 11 Build `22621` (22H2)+ (`x86_64`)**: Uses `PhoneCamVirtualCamera.dll` (`MFCreateVirtualCamera`, user-mode, up to `4K@30` and `1080p@60` exposed on `KSCAMERAPROFILE_Legacy`).
+  - **Windows 10 Build `17763` (1809)+ (`x86_64`)**: Uses `PhoneCamDirectShowCam.dll` (user-mode DirectShow COM filter supporting YUY2, NV12, and RGB24 — zero kernel driver).
 - **GPU**: DirectX 11 / Direct3D 11 compatible GPU for GPUI hardware-accelerated preview rendering.
 - **USB Mode**: Official Google `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbApi.dll` (staged via `scripts/fetch-adb.ps1` for releases and portable zips). USB Debugging must be enabled on the Android device.
 - **Firewall**: Inbound TCP `48721` and UDP `48720` are needed for Wi-Fi pairing/streaming (configured automatically by the NSIS installer).
 
-### Building Native Virtual Camera & Staging ADB
+### Building Native Virtual Cameras & Staging ADB
 ```powershell
-# Compile PhoneCamVirtualCamera.dll & phonecam-vcam-register.exe from native/ via CMake
+# Compile PhoneCamVirtualCamera.dll, PhoneCamDirectShowCam.dll & phonecam-vcam-register.exe from native/ via CMake
 .\scripts\build-vcam.ps1
 
 # Stage adb.exe, AdbWinApi.dll, AdbWinUsbApi.dll from local Android SDK or Google platform-tools
 .\scripts\fetch-adb.ps1
 ```
 
-### Virtual Camera Registration
-The NSIS installer (`PhoneCam-Setup-<version>.exe`) registers the virtual camera automatically. For the portable zip (`PhoneCam-<version>-windows-x64.zip`):
-1. Right-click `install-virtual-camera.bat` and select **Run as administrator** (runs `phonecam-vcam-register.exe --register`).
+### Virtual Camera Registration (Auto-Detect Win11 / Win10)
+The NSIS installer (`PhoneCam-Setup-<version>.exe`) registers the appropriate backend automatically. For the portable zip (`PhoneCam-<version>-windows-x64.zip`):
+1. Run `phonecam-vcam-register.exe --register` from an **Administrator** terminal (or right-click `install-virtual-camera.bat` -> **Run as administrator**). On Windows 11 it registers Media Foundation (`PhoneCamVirtualCamera.dll`); on Windows 10 it automatically loads and registers DirectShow (`PhoneCamDirectShowCam.dll`). Pass `--directshow` to force DirectShow explicitly.
 2. Verify registration at any time with:
    ```cmd
    phonecam-vcam-register.exe --status
    ```
 3. Launch via `run-portable.bat` or `phonecam.exe`.
-4. To unregister later, run `uninstall-virtual-camera.bat` as administrator.
-
-### Windows 10 Note
-The GPUI desktop companion runs on Windows 10 (`1809` / Build `17763`+) with Direct3D 11 preview, **but virtual camera registration requires Windows 11 (`MFCreateVirtualCamera`)**. A DirectShow COM virtual camera driver for Windows 10 is on the Roadmap.
+4. To unregister later, run `phonecam-vcam-register.exe --unregister` (or `uninstall-virtual-camera.bat`) as administrator.
 
 ---
 
