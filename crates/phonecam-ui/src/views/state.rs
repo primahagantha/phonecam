@@ -1149,10 +1149,10 @@ mod tests {
         assert!(is_wireless_adb_serial("192.168.188.12:41451"));
         assert!(is_wireless_adb_serial("[::1]:5555"));
         assert!(is_wireless_adb_serial(
-            "adb-79134849-abc123._adb-tls-connect._tcp"
+            "adb-TESTSERIAL-abc123._adb-tls-connect._tcp"
         ));
         assert!(is_wireless_adb_serial("adb-phone._adb._tcp"));
-        assert!(!is_wireless_adb_serial("R5CX123456"));
+        assert!(!is_wireless_adb_serial("USB_TEST_DEVICE_01"));
         assert!(!is_wireless_adb_serial("emulator-5554"));
         assert!(!is_wireless_adb_serial(""));
     }
