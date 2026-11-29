@@ -1882,12 +1882,24 @@ pub struct AutoFramingTracker {
     pub face_detected: bool,
     #[serde(default)]
     pub last_face: Option<crate::face_detect::FaceRect>,
+    /// Elapsed milliseconds since the last confirmed face detection (for smooth 2.5s return).
+    #[serde(default)]
+    pub no_face_ms: u32,
+    /// True when the user explicitly overrode zoom via gesture (`toggle_zoom` / `set_zoom`).
+    #[serde(default)]
+    pub zoom_override: bool,
+    #[serde(skip)]
+    no_face_dt_accounted: bool,
     #[serde(default)]
     filter_x: OneEuroFilter,
     #[serde(default)]
     filter_y: OneEuroFilter,
-    #[serde(default)]
+    #[serde(default = "default_zoom_one_euro")]
     filter_zoom: OneEuroFilter,
+}
+
+fn default_zoom_one_euro() -> OneEuroFilter {
+    OneEuroFilter::with_initial(0.28, 0.02, 1.0, 1.0)
 }
 
 impl Default for AutoFramingTracker {
@@ -1895,6 +1907,11 @@ impl Default for AutoFramingTracker {
         Self::new(1.20, 0.12)
     }
 }
+
+/// Milliseconds without a detected face before auto-framing smoothly eases back to `1.0x @ (0.5, 0.5)`.
+const LOST_FACE_RETURN_MS: u32 = 2500;
+/// Minimum change in desired auto-zoom required to update `target_zoom` (prevents zoom breathing).
+const AUTO_ZOOM_DEADBAND: f32 = 0.06;
 
 impl AutoFramingTracker {
     pub fn new(zoom: f32, smoothing: f32) -> Self {
@@ -1910,9 +1927,12 @@ impl AutoFramingTracker {
             tracking_locked: false,
             face_detected: false,
             last_face: None,
+            no_face_ms: 0,
+            zoom_override: false,
+            no_face_dt_accounted: false,
             filter_x: OneEuroFilter::with_initial(0.6, 0.04, 1.0, 0.50),
             filter_y: OneEuroFilter::with_initial(0.6, 0.04, 1.0, 0.50),
-            filter_zoom: OneEuroFilter::with_initial(0.6, 0.04, 1.0, z),
+            filter_zoom: OneEuroFilter::with_initial(0.28, 0.02, 1.0, z),
         }
     }
 
@@ -1927,6 +1947,9 @@ impl AutoFramingTracker {
         self.tracking_locked = false;
         self.face_detected = false;
         self.last_face = None;
+        self.no_face_ms = 0;
+        self.zoom_override = false;
+        self.no_face_dt_accounted = false;
         self.filter_x.reset_to(0.50);
         self.filter_y.reset_to(0.50);
         self.filter_zoom.reset_to(1.0);
@@ -1941,26 +1964,95 @@ impl AutoFramingTracker {
         self.target_center_y = y.clamp(0.15, 0.85);
     }
 
-    /// Connects a detected face to the auto-framing target.
+    /// Computes NVIDIA-Broadcast-style head-and-shoulders target zoom from upright face height.
     ///
-    /// When tracking is unlocked and a face is detected, updates `target_center_x`
-    /// and `target_center_y` with deadband hysteresis. When `face` is `None`, clears
-    /// stale `last_face` so downstream effects do not freeze on outdated coordinates.
+    /// Aims for the face occupying ~38% of the cropped frame height, clamped to `[1.25, 2.35]`.
+    #[inline]
+    pub fn compute_desired_zoom(upright_face_h: f32) -> f32 {
+        (0.38 / upright_face_h.clamp(0.10, 0.55)).clamp(1.25, 2.35)
+    }
+
+    /// Updates the auto-framing target from an optional detected face, using explicit upright
+    /// face height (pre-`unrotate` height so 90°/270° rotated feeds compute true vertical scale)
+    /// and elapsed milliseconds `dt_ms` for lost-face smooth return.
+    pub fn update_face_with_dt(
+        &mut self,
+        face: Option<crate::face_detect::FaceRect>,
+        upright_face_h: Option<f32>,
+        dt_ms: u32,
+    ) {
+        self.update_face_internal(face, upright_face_h, Some(dt_ms));
+    }
+
+    /// Connects a detected face to the auto-framing target (compatibility wrapper).
+    ///
+    /// When tracking is unlocked and a face is detected, updates `target_zoom` (unless overridden
+    /// by a gesture), `target_center_x`, and headroom-biased `target_center_y` with deadband
+    /// hysteresis. When `face` is `None`, clears stale `last_face` so downstream effects do not
+    /// freeze on outdated coordinates.
     pub fn update_face(&mut self, face: Option<crate::face_detect::FaceRect>) {
+        self.update_face_internal(face, face.map(|f| f.height), None);
+    }
+
+    fn update_face_internal(
+        &mut self,
+        face: Option<crate::face_detect::FaceRect>,
+        upright_face_h: Option<f32>,
+        dt_ms: Option<u32>,
+    ) {
         if let Some(f) = face {
             self.face_detected = true;
             self.last_face = Some(f);
+            self.no_face_ms = 0;
+            self.no_face_dt_accounted = false;
+
             if !self.tracking_locked {
+                let face_h = upright_face_h.unwrap_or(f.height).clamp(0.05, 0.90);
+
+                // Dynamic NVIDIA-Broadcast-style auto-zoom unless user overrode zoom via gesture.
+                if !self.zoom_override {
+                    let desired_zoom = Self::compute_desired_zoom(face_h);
+                    if (desired_zoom - self.target_zoom).abs() > AUTO_ZOOM_DEADBAND {
+                        self.target_zoom = desired_zoom;
+                    }
+                }
+
+                // Head-and-shoulders headroom bias: shift framing center downward so eyes sit in
+                // the upper ~38-42% of the crop with shoulders visible, while clamping so the top
+                // of the head (`f.y - 0.12 * face_h`) is never clipped above the crop window.
+                let eff_zoom = self.target_zoom.max(1.0);
+                let head_top = (f.y - 0.12 * face_h).max(0.0);
+                let max_target_y = (head_top + 0.5 / eff_zoom).clamp(0.15, 0.85);
+                let desired_y = (f.center_y + face_h * 0.24).clamp(0.15, max_target_y);
+
                 // Apply 1.5% deadband to eliminate micro-jitter
                 let dx = (f.center_x - self.target_center_x).abs();
-                let dy = (f.center_y - self.target_center_y).abs();
+                let dy = (desired_y - self.target_center_y).abs();
                 if dx > 0.015 || dy > 0.015 {
-                    self.set_target(f.center_x, f.center_y);
+                    self.set_target(f.center_x, desired_y);
                 }
             }
         } else {
             self.face_detected = false;
             self.last_face = None;
+            if let Some(ms) = dt_ms {
+                self.no_face_ms = self.no_face_ms.saturating_add(ms);
+                self.no_face_dt_accounted = true;
+                self.maybe_apply_lost_face_return();
+            } else {
+                self.no_face_dt_accounted = false;
+            }
+        }
+    }
+
+    #[inline]
+    fn maybe_apply_lost_face_return(&mut self) {
+        if !self.tracking_locked && self.no_face_ms >= LOST_FACE_RETURN_MS {
+            self.target_center_x = 0.50;
+            self.target_center_y = 0.50;
+            if !self.zoom_override {
+                self.target_zoom = 1.0;
+            }
         }
     }
 
@@ -1980,12 +2072,23 @@ impl AutoFramingTracker {
         self.tracking_locked
     }
 
-    /// Sets the target zoom factor (1.0 to 2.5).
-    pub fn set_zoom(&mut self, zoom: f32) {
-        self.target_zoom = zoom.clamp(1.0, 2.5);
+    /// Returns true if a manual/gesture zoom override is active.
+    pub fn is_zoom_overridden(&self) -> bool {
+        self.zoom_override
     }
 
-    /// Toggles zoom between two levels (e.g. 1.0x and 2.0x).
+    /// Clears any manual/gesture zoom override so automatic face-size framing resumes.
+    pub fn clear_zoom_override(&mut self) {
+        self.zoom_override = false;
+    }
+
+    /// Sets the target zoom factor (1.0 to 2.5) and marks a manual/gesture zoom override.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.target_zoom = zoom.clamp(1.0, 2.5);
+        self.zoom_override = true;
+    }
+
+    /// Toggles zoom between two levels (e.g. 1.0x and 2.0x) and marks a gesture zoom override.
     pub fn toggle_zoom(&mut self, low: f32, high: f32) -> f32 {
         let low = low.clamp(1.0, 2.5);
         let high = high.clamp(1.0, 2.5);
@@ -1998,12 +2101,14 @@ impl AutoFramingTracker {
         }
     }
 
-    /// Resets framing target to uncropped center (0.50, 0.50) and zoom to 1.0x.
+    /// Resets framing target to uncropped center (0.50, 0.50), zoom to 1.0x, and clears overrides.
     pub fn reset_framing(&mut self) {
         self.target_center_x = 0.50;
         self.target_center_y = 0.50;
-        self.set_zoom(1.0);
+        self.target_zoom = 1.0;
+        self.zoom_override = false;
         self.tracking_locked = false;
+        self.no_face_ms = 0;
     }
 
     /// Handles a detected hand gesture event.
@@ -2066,11 +2171,19 @@ impl AutoFramingTracker {
     /// Frame-rate independent One-Euro filter step with optional fresh face target
     /// and elapsed delta time in seconds.
     pub fn step_with_dt(&mut self, face: Option<crate::face_detect::FaceRect>, dt_secs: f32) {
+        let dt = dt_secs.clamp(0.0, 1.0);
+        let dt_ms = (dt * 1000.0).round() as u32;
         if let Some(f) = face {
-            self.update_face(Some(f));
+            self.update_face_with_dt(Some(f), Some(f.height), dt_ms);
+        } else if !self.face_detected {
+            if self.no_face_dt_accounted {
+                self.no_face_dt_accounted = false;
+            } else if dt_ms > 0 {
+                self.no_face_ms = self.no_face_ms.saturating_add(dt_ms);
+                self.maybe_apply_lost_face_return();
+            }
         }
 
-        let dt = dt_secs.clamp(0.0, 1.0);
         if dt <= 0.0 {
             return;
         }
@@ -3230,6 +3343,102 @@ mod tests {
             t30.zoom,
             t60.zoom
         );
+    }
+
+    #[test]
+    fn auto_framing_dynamic_zoom_headroom_deadband_and_lost_face_return() {
+        let mut tracker = AutoFramingTracker::new(1.25, 0.12);
+        // Simulate enable toggle calling reset() -> rests at 1.0x.
+        tracker.reset();
+        assert_eq!(tracker.zoom, 1.0);
+        assert_eq!(tracker.target_zoom, 1.0);
+
+        // Small distant face (height = 0.20) -> desired_zoom = (0.38 / 0.20) = 1.90x.
+        let face = crate::face_detect::FaceRect::new(0.45, 0.30, 0.14, 0.20, 0.90);
+        tracker.update_face_with_dt(Some(face), Some(face.height), 33);
+        assert!(
+            (tracker.target_zoom - 1.90).abs() < 0.01,
+            "expected dynamic auto-zoom ~1.90 after reset, got {}",
+            tracker.target_zoom
+        );
+        // Headroom bias shifts center_y below face center while keeping head top unclipped.
+        assert!(
+            tracker.target_center_y > face.center_y,
+            "headroom bias should shift target_center_y downward: {} vs face.center_y {}",
+            tracker.target_center_y,
+            face.center_y
+        );
+        let crop_top = tracker.target_center_y - 0.5 / tracker.target_zoom;
+        let head_top = face.y - 0.12 * face.height;
+        assert!(
+            crop_top <= head_top + 1e-4,
+            "top of head must not be clipped: crop_top={crop_top}, head_top={head_top}"
+        );
+
+        // Advance 90 frames (~3s at 30fps) so One-Euro zoom filter converges smoothly.
+        for _ in 0..90 {
+            tracker.update_face_with_dt(Some(face), Some(face.height), 33);
+            tracker.step_with_dt(None, 1.0 / 30.0);
+        }
+        assert!(
+            (tracker.zoom - 1.90).abs() < 0.08,
+            "zoom should converge toward 1.90x, got {}",
+            tracker.zoom
+        );
+
+        // Minor bbox jitter (height +/- 0.005 -> desired_zoom within deadband 0.06) must not change target_zoom.
+        let prev_target_zoom = tracker.target_zoom;
+        let jitter_face = crate::face_detect::FaceRect::new(0.452, 0.302, 0.14, 0.204, 0.90);
+        tracker.update_face_with_dt(Some(jitter_face), Some(jitter_face.height), 33);
+        assert_eq!(
+            tracker.target_zoom, prev_target_zoom,
+            "minor bbox height jitter within deadband must not breathe target_zoom"
+        );
+
+        // Gesture toggle_zoom overrides dynamic auto-zoom until ShakaCall/reset().
+        let peace = crate::gesture::GestureEvent {
+            gesture: crate::gesture::HandGesture::PeaceV,
+            confidence: 0.95,
+            center_x: 0.2,
+            center_y: 0.5,
+            triggered: true,
+        };
+        tracker.handle_gesture(&peace);
+        assert!(tracker.is_zoom_overridden());
+        assert_eq!(tracker.target_zoom, 1.0);
+        // Subsequent face detection must respect the user's explicit gesture zoom override.
+        tracker.update_face_with_dt(Some(face), Some(face.height), 33);
+        assert_eq!(tracker.target_zoom, 1.0);
+
+        // ShakaCall clears the override so auto-framing resumes on subsequent detections.
+        let shaka = crate::gesture::GestureEvent {
+            gesture: crate::gesture::HandGesture::ShakaCall,
+            confidence: 0.95,
+            center_x: 0.2,
+            center_y: 0.5,
+            triggered: true,
+        };
+        tracker.handle_gesture(&shaka);
+        assert!(!tracker.is_zoom_overridden());
+        tracker.update_face_with_dt(Some(face), Some(face.height), 33);
+        assert!((tracker.target_zoom - 1.90).abs() < 0.01);
+
+        // Lost face for < 2500 ms holds current framing; after 2500 ms eases back to 1.0x @ (0.5, 0.5).
+        for _ in 0..20 {
+            tracker.update_face_with_dt(None, None, 100);
+            tracker.step_with_dt(None, 0.1);
+        }
+        assert!(tracker.no_face_ms >= 2000 && tracker.no_face_ms < 2500);
+        assert!(tracker.target_zoom > 1.5);
+
+        for _ in 0..6 {
+            tracker.update_face_with_dt(None, None, 100);
+            tracker.step_with_dt(None, 0.1);
+        }
+        assert!(tracker.no_face_ms >= 2500);
+        assert_eq!(tracker.target_zoom, 1.0);
+        assert_eq!(tracker.target_center_x, 0.50);
+        assert_eq!(tracker.target_center_y, 0.50);
     }
 
     #[test]

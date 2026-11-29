@@ -168,6 +168,10 @@ pub struct VisionSnapshot {
     pub matte: Option<SegmentationMatte>,
     /// Latest hand gesture event and hold-ring progress (present when `want_gesture` was requested).
     pub gesture: Option<GestureResult>,
+    /// Currently held gesture candidate being debounced (`None` if idle or in cooldown).
+    pub active_candidate: Option<HandGesture>,
+    /// Normalized hold progress in `[0.0, 1.0]` toward confirming [`Self::active_candidate`].
+    pub hold_progress: f32,
     /// Active ML backend (`OnnxDirectMl`, `OnnxCpu`, or `FastCpuFallback`).
     pub backend: MlBackendStatus,
     /// Static human-readable backend label (`"Local AI (ONNX DirectML)"`, etc.).
@@ -189,6 +193,8 @@ impl Default for VisionSnapshot {
             face: None,
             matte: None,
             gesture: None,
+            active_candidate: None,
+            hold_progress: 0.0,
             backend: MlBackendStatus::FastCpuFallback,
             status_label: MlBackendStatus::FastCpuFallback.status_label(),
             has_face_model: false,
@@ -1082,14 +1088,24 @@ pub(crate) fn downscale_upright_bgra(
         (src_w, src_h)
     };
 
-    // Fit cleanly inside the 320×180 pixel budget while preserving orientation.
+    // Fit cleanly inside the 320×180 pixel budget while preserving aspect ratio & orientation.
     let (dst_w, dst_h) = if up_w >= up_h {
-        let dw = VISION_MAILBOX_WIDTH.min(up_w);
-        let dh = ((up_h * dw) / up_w).clamp(1, VISION_MAILBOX_HEIGHT);
-        (dw, dh)
-    } else {
+        if up_w * VISION_MAILBOX_HEIGHT >= up_h * VISION_MAILBOX_WIDTH {
+            let dw = VISION_MAILBOX_WIDTH.min(up_w);
+            let dh = ((up_h * dw) / up_w).clamp(1, VISION_MAILBOX_HEIGHT);
+            (dw, dh)
+        } else {
+            let dh = VISION_MAILBOX_HEIGHT.min(up_h);
+            let dw = ((up_w * dh) / up_h).clamp(1, VISION_MAILBOX_WIDTH);
+            (dw, dh)
+        }
+    } else if up_h * VISION_MAILBOX_HEIGHT >= up_w * VISION_MAILBOX_WIDTH {
         let dh = VISION_MAILBOX_WIDTH.min(up_h);
         let dw = ((up_w * dh) / up_h).clamp(1, VISION_MAILBOX_HEIGHT);
+        (dw, dh)
+    } else {
+        let dw = VISION_MAILBOX_HEIGHT.min(up_w);
+        let dh = ((up_h * dw) / up_w).clamp(1, VISION_MAILBOX_WIDTH);
         (dw, dh)
     };
 
@@ -1369,6 +1385,11 @@ impl LocalVisionEngine {
             mode: self.gesture.mode(),
         }
     }
+
+    /// Returns the currently held gesture candidate being debounced (`None` if idle or in cooldown).
+    pub fn active_gesture_candidate(&self) -> Option<HandGesture> {
+        self.gesture.active_candidate()
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1582,6 +1603,8 @@ impl AsyncVisionPipeline {
             snap.face = None;
             snap.matte = None;
             snap.gesture = None;
+            snap.active_candidate = None;
+            snap.hold_progress = 0.0;
         }
     }
 }
@@ -1735,7 +1758,7 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
             None
         };
 
-        let gesture = if consumer.want_gesture {
+        let (gesture, active_candidate, hold_progress) = if consumer.want_gesture {
             let res = engine.detect_gesture_upright(
                 frame_slice,
                 consumer.width,
@@ -1743,13 +1766,13 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
                 face,
                 dt_ms,
             );
-            if res.event.gesture == HandGesture::None && !res.event.triggered {
-                Some(res)
-            } else {
-                Some(res)
-            }
+            (
+                Some(res),
+                engine.active_gesture_candidate(),
+                res.hold_progress,
+            )
         } else {
-            None
+            (None, None, 0.0)
         };
 
         frame_seq = frame_seq.wrapping_add(1);
@@ -1758,6 +1781,8 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
             snap.face = if consumer.want_face { face } else { None };
             snap.matte = matte;
             snap.gesture = gesture;
+            snap.active_candidate = active_candidate;
+            snap.hold_progress = hold_progress;
             snap.frame_seq = frame_seq;
             snap.source_rotation_deg = consumer.rotation_deg;
         }
@@ -1961,11 +1986,83 @@ mod tests {
             "matte must be None when no segmentation model is loaded"
         );
         assert!(snap.gesture.is_some());
+        assert_eq!(snap.active_candidate, None);
+        assert_eq!(snap.hold_progress, 0.0);
 
         pipeline.reset();
         let after_reset = pipeline.latest_results();
         assert!(after_reset.face.is_none());
+        assert_eq!(after_reset.active_candidate, None);
+        assert_eq!(after_reset.hold_progress, 0.0);
         // Dropping `pipeline` must join cleanly without hanging.
+        drop(pipeline);
+    }
+
+    #[test]
+    fn vision_snapshot_tracks_active_candidate_and_hold_progress() {
+        let cfg = VisionConfig {
+            disable_onnx: true,
+            max_fps: 60,
+            gesture_mode: GestureMode::CoreThree,
+            ..VisionConfig::default()
+        };
+        let pipeline = AsyncVisionPipeline::spawn(cfg);
+
+        // Draw a face on the left (with eye contrast) and an OpenPalm on the right in 16:9 (640x360)
+        // so downscale_upright_bgra (320x180) preserves exact 1:1 aspect ratio.
+        let (w, h) = (640usize, 360usize);
+        let mut bgra = vec![0u8; w * h * 4];
+        for px in bgra.chunks_exact_mut(4) {
+            px.copy_from_slice(&[50, 50, 50, 255]);
+        }
+        // Face oval centered at (160, 140), rx=56, ry=72
+        for y in 0..h {
+            let dy = (y as f32 - 140.0) / 72.0;
+            for x in 0..w {
+                let dx = (x as f32 - 160.0) / 56.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    let idx = (y * w + x) * 4;
+                    bgra[idx] = 120;
+                    bgra[idx + 1] = 150;
+                    bgra[idx + 2] = 210;
+                    bgra[idx + 3] = 255;
+                    if (118..=138).contains(&y)
+                        && ((126..=150).contains(&x) || (170..=194).contains(&x))
+                    {
+                        bgra[idx] = 70;
+                        bgra[idx + 1] = 90;
+                        bgra[idx + 2] = 140;
+                    }
+                }
+            }
+        }
+        let mut paint_rect = |x0: usize, x1: usize, y0: usize, y1: usize| {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let idx = (y * w + x) * 4;
+                    bgra[idx] = 120;
+                    bgra[idx + 1] = 150;
+                    bgra[idx + 2] = 210;
+                    bgra[idx + 3] = 255;
+                }
+            }
+        };
+        paint_rect(400, 540, 195, 285);
+        paint_rect(408, 426, 105, 195);
+        paint_rect(442, 460, 105, 195);
+        paint_rect(476, 494, 105, 195);
+        paint_rect(510, 528, 105, 195);
+
+        assert!(pipeline.submit_frame_bgra(&bgra, w as u32, h as u32, 0, true, false, true));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut snap = pipeline.latest_results();
+        while snap.frame_seq == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            snap = pipeline.latest_results();
+        }
+        assert!(snap.frame_seq >= 1);
+        assert_eq!(snap.active_candidate, Some(HandGesture::OpenPalm));
+        assert!(snap.hold_progress > 0.0 && snap.hold_progress <= 1.0);
         drop(pipeline);
     }
 }

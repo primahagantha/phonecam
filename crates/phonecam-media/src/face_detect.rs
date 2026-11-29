@@ -107,11 +107,16 @@ pub struct FaceDetector {
     skin_mask: Vec<u8>,
     filtered_mask: Vec<u8>,
     luma: Vec<u8>,
+    cb_buf: Vec<u8>,
+    cr_buf: Vec<u8>,
     visited: Vec<bool>,
     queue: Vec<usize>,
     candidates: Vec<CandidateRegion>,
     pub last_face: Option<FaceRect>,
     pub frames_since_detection: usize,
+    skin_cb_mean: f32,
+    skin_cr_mean: f32,
+    has_skin_model: bool,
 }
 
 impl Default for FaceDetector {
@@ -127,11 +132,16 @@ impl FaceDetector {
             skin_mask: vec![0u8; MAX_GRID_CELLS],
             filtered_mask: vec![0u8; MAX_GRID_CELLS],
             luma: vec![0u8; MAX_GRID_CELLS],
+            cb_buf: vec![0u8; MAX_GRID_CELLS],
+            cr_buf: vec![0u8; MAX_GRID_CELLS],
             visited: vec![false; MAX_GRID_CELLS],
             queue: Vec::with_capacity(MAX_GRID_CELLS),
             candidates: Vec::with_capacity(MAX_CANDIDATES),
             last_face: None,
             frames_since_detection: 100,
+            skin_cb_mean: 112.0,
+            skin_cr_mean: 152.0,
+            has_skin_model: false,
         }
     }
 
@@ -139,6 +149,9 @@ impl FaceDetector {
     pub fn reset(&mut self) {
         self.last_face = None;
         self.frames_since_detection = 100;
+        self.has_skin_model = false;
+        self.skin_cb_mean = 112.0;
+        self.skin_cr_mean = 152.0;
     }
 
     /// Detects the primary human face in an upright premultiplied BGRA image buffer.
@@ -226,10 +239,23 @@ impl FaceDetector {
                     )
                 };
 
-                let (is_skin, y) = is_skin_rgb(r, g, b);
+                let (base_skin, y, cb, cr) = is_skin_ycbcr(r, g, b);
+                let chroma_locked = !base_skin
+                    && self.has_skin_model
+                    && self.frames_since_detection <= 12
+                    && y >= 15
+                    && r > 22
+                    && r >= g
+                    && g >= b.saturating_sub(24)
+                    && (65..=142).contains(&cb)
+                    && (122..=186).contains(&cr)
+                    && (cb as f32 - self.skin_cb_mean).abs() <= 18.0
+                    && (cr as f32 - self.skin_cr_mean).abs() <= 18.0;
                 let cell_idx = grid_row + gx;
-                self.skin_mask[cell_idx] = if is_skin { 1 } else { 0 };
+                self.skin_mask[cell_idx] = if base_skin || chroma_locked { 1 } else { 0 };
                 self.luma[cell_idx] = y;
+                self.cb_buf[cell_idx] = cb;
+                self.cr_buf[cell_idx] = cr;
             }
         }
 
@@ -330,27 +356,90 @@ impl FaceDetector {
                 // Preliminary face candidate filter: minimum 4% of grid dimensions, at least 16 pixels
                 let min_dim = (grid_w.min(grid_h) / 25).max(4);
                 if bw >= min_dim && bh >= min_dim && pixel_count >= 16 {
-                    let aspect = bh as f32 / bw as f32;
-                    let fill = pixel_count as f32 / (bw * bh) as f32;
+                    let raw_aspect = bh as f32 / bw as f32;
+                    let raw_fill = pixel_count as f32 / (bw * bh) as f32;
 
-                    if (0.75..=2.3).contains(&aspect) && (0.28..=0.96).contains(&fill) {
-                        let cand = CandidateRegion {
-                            min_gx,
-                            max_gx,
-                            min_gy,
-                            max_gy,
-                            pixel_count,
-                        };
-                        if self.candidates.len() < MAX_CANDIDATES {
-                            self.candidates.push(cand);
-                        } else if let Some((min_idx, min_cand)) = self
-                            .candidates
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|(_, c)| c.pixel_count)
+                    if (0.70..=3.20).contains(&raw_aspect) && (0.24..=0.96).contains(&raw_fill) {
+                        // Split elongated torso/neck merge by cropping to the upper head box.
+                        let cand = if raw_aspect > 1.65 {
+                            let sample_rows = ((bh * 38) / 100).max(min_dim).min(bh);
+                            let mut top_min_gx = max_gx;
+                            let mut top_max_gx = min_gx;
+                            for gy in min_gy..(min_gy + sample_rows) {
+                                let row = gy * grid_w;
+                                for gx in min_gx..=max_gx {
+                                    if self.filtered_mask[row + gx] == 1 {
+                                        top_min_gx = top_min_gx.min(gx);
+                                        top_max_gx = top_max_gx.max(gx);
+                                    }
+                                }
+                            }
+                            let est_head_bw = top_max_gx.saturating_sub(top_min_gx) + 1;
+                            let head_bh = ((est_head_bw.max(min_dim) as f32 * 1.38).round()
+                                as usize)
+                                .clamp(min_dim, bh);
+                            let head_max_gy = min_gy + head_bh - 1;
+
+                            let mut h_min_gx = max_gx;
+                            let mut h_max_gx = min_gx;
+                            let mut h_pixels = 0usize;
+                            for gy in min_gy..=head_max_gy {
+                                let row = gy * grid_w;
+                                for gx in min_gx..=max_gx {
+                                    if self.filtered_mask[row + gx] == 1 {
+                                        h_min_gx = h_min_gx.min(gx);
+                                        h_max_gx = h_max_gx.max(gx);
+                                        h_pixels += 1;
+                                    }
+                                }
+                            }
+                            if h_pixels >= 16 && h_max_gx >= h_min_gx {
+                                let h_bw = h_max_gx - h_min_gx + 1;
+                                let h_aspect = head_bh as f32 / h_bw as f32;
+                                let h_fill = h_pixels as f32 / (h_bw * head_bh) as f32;
+                                if h_bw >= min_dim
+                                    && (0.70..=1.80).contains(&h_aspect)
+                                    && (0.28..=0.96).contains(&h_fill)
+                                {
+                                    Some(CandidateRegion {
+                                        min_gx: h_min_gx,
+                                        max_gx: h_max_gx,
+                                        min_gy,
+                                        max_gy: head_max_gy,
+                                        pixel_count: h_pixels,
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else if (0.75..=1.75).contains(&raw_aspect)
+                            && (0.28..=0.96).contains(&raw_fill)
                         {
-                            if cand.pixel_count > min_cand.pixel_count {
-                                self.candidates[min_idx] = cand;
+                            Some(CandidateRegion {
+                                min_gx,
+                                max_gx,
+                                min_gy,
+                                max_gy,
+                                pixel_count,
+                            })
+                        } else {
+                            None
+                        };
+
+                        if let Some(cand) = cand {
+                            if self.candidates.len() < MAX_CANDIDATES {
+                                self.candidates.push(cand);
+                            } else if let Some((min_idx, min_cand)) = self
+                                .candidates
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, c)| c.pixel_count)
+                            {
+                                if cand.pixel_count > min_cand.pixel_count {
+                                    self.candidates[min_idx] = cand;
+                                }
                             }
                         }
                     }
@@ -359,7 +448,7 @@ impl FaceDetector {
         }
 
         // 4. Facial Geometry & Haar-like Eye-Region Verification
-        let mut best_candidate: Option<(FaceRect, f32)> = None;
+        let mut best_candidate: Option<(FaceRect, f32, f32, f32)> = None;
 
         for cand in &self.candidates {
             let bw = cand.max_gx - cand.min_gx + 1;
@@ -375,13 +464,23 @@ impl FaceDetector {
             let y_ck_start = cand.min_gy + (bh * 60 / 100);
             let y_ck_end = cand.min_gy + (bh * 85 / 100);
 
-            let luma_fh = self.average_luma(cand.min_gx, cand.max_gx, y_fh_start, y_fh_end, grid_w);
-            let luma_eye =
-                self.average_luma(cand.min_gx, cand.max_gx, y_eye_start, y_eye_end, grid_w);
-            let luma_ck = self.average_luma(cand.min_gx, cand.max_gx, y_ck_start, y_ck_end, grid_w);
+            let luma_fh =
+                self.average_interior_luma(cand.min_gx, cand.max_gx, y_fh_start, y_fh_end, grid_w);
+            let luma_eye = self.average_interior_luma(
+                cand.min_gx,
+                cand.max_gx,
+                y_eye_start,
+                y_eye_end,
+                grid_w,
+            );
+            let luma_ck =
+                self.average_interior_luma(cand.min_gx, cand.max_gx, y_ck_start, y_ck_end, grid_w);
 
-            // Eye sockets are darker than forehead and cheeks (Haar-like vertical polarity).
-            let eye_contrast = ((luma_fh + luma_ck) * 0.5 - luma_eye).max(0.0);
+            // Eye sockets are darker than BOTH forehead and cheeks (true two-sided Haar polarity,
+            // preventing a vertical gradient like fingers-over-palm from faking eye contrast).
+            let d_fh = (luma_fh - luma_eye).max(0.0);
+            let d_ck = (luma_ck - luma_eye).max(0.0);
+            let eye_contrast = (d_fh * d_ck).sqrt();
 
             // Bilateral symmetry
             let mid_x = (cand.min_gx + cand.max_gx) / 2;
@@ -391,21 +490,49 @@ impl FaceDetector {
             let sym_diff = (luma_left - luma_right).abs();
             let sym_score = 1.0 - (sym_diff / 80.0).min(1.0);
 
-            let aspect_score = 1.0 - ((aspect - 1.35).abs() / 1.0).min(1.0);
-            let fill_score = 1.0 - ((fill - 0.60).abs() / 0.40).min(1.0);
+            let aspect_score = 1.0 - ((aspect - 1.32).abs() / 1.0).min(1.0);
+            let fill_score = 1.0 - ((fill - 0.62).abs() / 0.40).min(1.0);
             let size_score = (cand.pixel_count as f32 / grid_cells as f32 * 8.0).clamp(0.2, 1.0);
             let contrast_score = (eye_contrast / 14.0).clamp(0.0, 1.0);
 
-            let raw_confidence = aspect_score * 0.24
-                + fill_score * 0.22
-                + sym_score * 0.16
+            let raw_confidence = aspect_score * 0.25
+                + fill_score * 0.23
+                + sym_score * 0.17
                 + size_score * 0.10
-                + contrast_score * 0.28;
-            // Suppress flat uniform beige/wood surfaces with zero facial eye-band contrast.
-            let confidence = if eye_contrast < 1.5 {
-                (raw_confidence * 0.55).clamp(0.0, 1.0)
+                + contrast_score * 0.25;
+            // Soft penalty when eye-band contrast is low (e.g. glasses glare, ring lights, bangs)
+            // so real faces remain reliably tracked while still favoring strong eye contrast.
+            let eye_factor = if eye_contrast < 1.5 {
+                0.82 + 0.18 * (eye_contrast / 1.5).clamp(0.0, 1.0)
             } else {
-                raw_confidence.clamp(0.0, 1.0)
+                1.0
+            };
+            let confidence = (raw_confidence * eye_factor).clamp(0.0, 1.0);
+
+            // Compute mean skin (Cb, Cr) inside candidate for temporal chroma lock.
+            let mut cb_sum = 0u32;
+            let mut cr_sum = 0u32;
+            let mut chroma_cnt = 0u32;
+            for gy in cand.min_gy..=cand.max_gy {
+                let row = gy * grid_w;
+                for gx in cand.min_gx..=cand.max_gx {
+                    let idx = row + gx;
+                    if self.filtered_mask[idx] == 1 {
+                        cb_sum += self.cb_buf[idx] as u32;
+                        cr_sum += self.cr_buf[idx] as u32;
+                        chroma_cnt += 1;
+                    }
+                }
+            }
+            let cand_cb = if chroma_cnt > 0 {
+                cb_sum as f32 / chroma_cnt as f32
+            } else {
+                112.0
+            };
+            let cand_cr = if chroma_cnt > 0 {
+                cr_sum as f32 / chroma_cnt as f32
+            } else {
+                152.0
             };
 
             let norm_x = cand.min_gx as f32 / grid_w as f32;
@@ -415,7 +542,7 @@ impl FaceDetector {
             let norm_cx = (cand.min_gx as f32 + bw as f32 * 0.5) / grid_w as f32;
             let norm_cy = (cand.min_gy as f32 + bh as f32 * 0.5) / grid_h as f32;
 
-            // Proximity bonus to lock onto previous face location
+            // Proximity + skin-chroma lock bonuses to maintain steady lock onto tracked face.
             let mut total_score = confidence;
             if let Some(prev) = self.last_face {
                 let dx = norm_cx - prev.center_x;
@@ -425,17 +552,35 @@ impl FaceDetector {
                     total_score += 0.20 * (1.0 - dist / 0.25);
                 }
             }
+            if self.has_skin_model {
+                let c_dist = ((cand_cb - self.skin_cb_mean).abs()
+                    + (cand_cr - self.skin_cr_mean).abs())
+                    * 0.5;
+                if c_dist < 14.0 {
+                    total_score += 0.08 * (1.0 - c_dist / 14.0);
+                }
+            }
 
-            let is_better = best_candidate.is_none_or(|(_, best_score)| total_score > best_score);
+            let is_better =
+                best_candidate.is_none_or(|(_, _, _, best_score)| total_score > best_score);
             if confidence >= 0.30 && is_better {
                 let rect = FaceRect::new(norm_x, norm_y, norm_w, norm_h, confidence);
-                best_candidate = Some((rect, total_score));
+                best_candidate = Some((rect, cand_cb, cand_cr, total_score));
             }
         }
 
         // 5. Temporal smoothing & tracking hysteresis
-        if let Some((detected, _score)) = best_candidate {
+        if let Some((detected, cand_cb, cand_cr, _score)) = best_candidate {
             self.frames_since_detection = 0;
+            if self.has_skin_model {
+                self.skin_cb_mean = self.skin_cb_mean * 0.75 + cand_cb * 0.25;
+                self.skin_cr_mean = self.skin_cr_mean * 0.75 + cand_cr * 0.25;
+            } else {
+                self.skin_cb_mean = cand_cb;
+                self.skin_cr_mean = cand_cr;
+                self.has_skin_model = true;
+            }
+
             let smoothed = if let Some(prev) = self.last_face {
                 let alpha = 0.30f32;
                 let cx = prev.center_x * (1.0 - alpha) + detected.center_x * alpha;
@@ -450,10 +595,10 @@ impl FaceDetector {
             Some(smoothed)
         } else {
             self.frames_since_detection += 1;
-            // Hold previous face for up to 6 frames (~100-200ms) with decay
-            if self.frames_since_detection <= 6 {
+            // Hold previous face for up to 12 frames (~400ms @ 30fps) with gentle decay
+            if self.frames_since_detection <= 12 {
                 if let Some(mut prev) = self.last_face {
-                    prev.confidence *= 0.85;
+                    prev.confidence *= 0.92;
                     self.last_face = Some(prev);
                     Some(prev)
                 } else {
@@ -461,8 +606,50 @@ impl FaceDetector {
                 }
             } else {
                 self.last_face = None;
+                self.has_skin_model = false;
                 None
             }
+        }
+    }
+
+    /// Computes average luma inside the per-row horizontal skin span of a sub-rectangle
+    /// (excludes exterior background outside oval corners while retaining interior eye sockets).
+    fn average_interior_luma(
+        &self,
+        min_x: usize,
+        max_x: usize,
+        min_y: usize,
+        max_y: usize,
+        grid_w: usize,
+    ) -> f32 {
+        if min_x > max_x || min_y > max_y {
+            return 0.0;
+        }
+        let mut sum = 0u32;
+        let mut count = 0u32;
+        for gy in min_y..=max_y {
+            let row = gy * grid_w;
+            let mut row_l = None;
+            let mut row_r = 0usize;
+            for gx in min_x..=max_x {
+                if self.filtered_mask[row + gx] == 1 {
+                    if row_l.is_none() {
+                        row_l = Some(gx);
+                    }
+                    row_r = gx;
+                }
+            }
+            if let Some(l) = row_l {
+                for gx in l..=row_r {
+                    sum += self.luma[row + gx] as u32;
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            self.average_luma(min_x, max_x, min_y, max_y, grid_w)
+        } else {
+            sum as f32 / count as f32
         }
     }
 
@@ -539,9 +726,9 @@ pub fn detect_face_rotated(
     detector.detect_rotated(bgra, width, height, rotation_degrees)
 }
 
-/// Chrominance skin classification in YCbCr space using fixed-point BT.601 math.
+/// Luma-compensated YCbCr skin classification returning `(is_skin, y, cb, cr)`.
 #[inline(always)]
-pub fn is_skin_rgb(r: u8, g: u8, b: u8) -> (bool, u8) {
+pub(crate) fn is_skin_ycbcr(r: u8, g: u8, b: u8) -> (bool, u8, u8, u8) {
     let r_i = r as i32;
     let g_i = g as i32;
     let b_i = b as i32;
@@ -554,17 +741,35 @@ pub fn is_skin_rgb(r: u8, g: u8, b: u8) -> (bool, u8) {
     let cb = 128 + ((-43 * r_i - 85 * g_i + 128 * b_i) >> 8);
     let cr = 128 + ((128 * r_i - 107 * g_i - 21 * b_i) >> 8);
 
-    let is_skin = cb >= 75
-        && cb <= 132
-        && cr >= 130
-        && cr <= 178
-        && r > g
-        && g >= (b.saturating_sub(15))
-        && r > 40
-        && y >= 25
-        && (r_i - g_i).abs() >= 6;
+    // Luma-compensated chroma envelope: chroma naturally compresses toward neutral (128, 128)
+    // in dim rooms and under bright ring-light / cool-LED highlights.
+    let extreme_luma = y < 55 || y > 175;
+    let cb_max = if extreme_luma { 138 } else { 135 };
+    let cr_min = if extreme_luma { 126 } else { 128 };
+    let min_rg_diff = if y > 185 || y < 55 { 2 } else { 4 };
 
-    (is_skin, y.clamp(0, 255) as u8)
+    let is_skin = (70..=cb_max).contains(&cb)
+        && (cr_min..=182).contains(&cr)
+        && r > g
+        && (r_i - g_i) >= min_rg_diff
+        && (r_i - b_i) >= 2
+        && g_i >= b_i - 22
+        && r > 28
+        && y >= 18;
+
+    (
+        is_skin,
+        y.clamp(0, 255) as u8,
+        cb.clamp(0, 255) as u8,
+        cr.clamp(0, 255) as u8,
+    )
+}
+
+/// Chrominance skin classification in YCbCr space using fixed-point BT.601 math.
+#[inline(always)]
+pub fn is_skin_rgb(r: u8, g: u8, b: u8) -> (bool, u8) {
+    let (is_skin, y, _, _) = is_skin_ycbcr(r, g, b);
+    (is_skin, y)
 }
 
 #[cfg(test)]
@@ -746,5 +951,67 @@ mod tests {
         let raw_face = face.unrotate(90);
         assert!((raw_face.center_x - 0.50).abs() < 0.12);
         assert!((raw_face.center_y - 0.50).abs() < 0.12);
+    }
+
+    #[test]
+    fn face_detector_handles_cool_dim_skin_torso_merge_flat_eyes_and_12_frame_hold() {
+        // 1. Luma-compensated skin bounds cover cool LED & dim deep skin without false-accepting gray/blue.
+        assert!(is_skin_rgb(185, 165, 162).0, "cool daylight skin");
+        assert!(is_skin_rgb(65, 42, 32).0, "dim deep skin");
+        assert!(!is_skin_rgb(140, 140, 140).0, "neutral gray wall");
+
+        // 2. Elongated torso/neck merge (bh / bw > 1.65) crops to upper head box + flat eye contrast.
+        let mut detector = FaceDetector::new();
+        let (w, h) = (320, 240);
+        let mut bgra = vec![0u8; w * h * 4];
+        for chunk in bgra.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&[170, 115, 75, 255]);
+        }
+
+        // Head oval centered at (160, 75), rx=34, ry=42 (y=33..117) with ring-light flat eye luma
+        for y in 0..h {
+            let dy = (y as f32 - 75.0) / 42.0;
+            for x in 0..w {
+                let dx = (x as f32 - 160.0) / 34.0;
+                let in_head = dx * dx + dy * dy <= 1.0;
+                // Connected bare neck & V-neck chest extending down to y=215
+                let in_neck = (110..=215).contains(&y) && (142..=178).contains(&x);
+                if in_head || in_neck {
+                    let idx = (y * w + x) * 4;
+                    // Cool daylight skin tone (R=190, G=162, B=155), no strong dark eye band
+                    bgra[idx] = 155;
+                    bgra[idx + 1] = 162;
+                    bgra[idx + 2] = 190;
+                    bgra[idx + 3] = 255;
+                }
+            }
+        }
+
+        let face = detector
+            .detect(&bgra, w, h)
+            .expect("head merged with neck under flat ring light should still detect");
+        assert!(
+            face.center_y < 0.42,
+            "cropped upper head center_y should stay near head (~0.32), not torso: {}",
+            face.center_y
+        );
+        assert!(
+            face.height < 0.55,
+            "cropped head height should not include full torso: {}",
+            face.height
+        );
+
+        // 3. 12-frame hold hysteresis prevents rapid drop-out on transient occlusion.
+        let blank = vec![80u8; w * h * 4];
+        for frame in 1..=12 {
+            assert!(
+                detector.detect(&blank, w, h).is_some(),
+                "face should hold on frame {frame} of 12-frame hysteresis"
+            );
+        }
+        assert!(
+            detector.detect(&blank, w, h).is_none(),
+            "face should clear after >12 frames without detection"
+        );
     }
 }
