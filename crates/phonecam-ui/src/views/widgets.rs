@@ -172,11 +172,15 @@ impl IntoElement for Panel {
 /// right: the rule made every group heading look like a stamped divider.
 pub fn section(label: impl Into<SharedString>, children: Vec<AnyElement>) -> AnyElement {
     div()
+        .w_full()
+        .min_w(px(0.0))
         .flex()
         .flex_col()
         .mt(px(Space::SECTION))
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .mb(px(Space::LG))
                 .font(Fonts::sans())
                 .text_size(px(Type::XS))
@@ -199,11 +203,15 @@ pub fn field(
     description: Option<SharedString>,
 ) -> AnyElement {
     div()
+        .w_full()
+        .min_w(px(0.0))
         .flex()
         .flex_col()
         .mb(px(Space::FIELD_GAP))
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .items_baseline()
@@ -212,6 +220,7 @@ pub fn field(
                 .mb(px(Space::SM))
                 .child(
                     div()
+                        .flex_1()
                         .min_w(px(0.0))
                         .font(Fonts::sans())
                         .text_size(px(Type::TWO_SM))
@@ -221,6 +230,8 @@ pub fn field(
                 .children(hint.map(|hint| {
                     div()
                         .flex_shrink_0()
+                        .max_w(px(140.0))
+                        .truncate()
                         .font(numeric_font(Fonts::SANS))
                         .text_size(px(Type::XS))
                         .text_color(Text::MUTED)
@@ -230,6 +241,8 @@ pub fn field(
         .child(control)
         .children(description.map(|text| {
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .mt(px(Space::SM))
                 .font(Fonts::sans())
                 .text_size(px(Type::XS))
@@ -547,6 +560,35 @@ pub fn chip(label: impl Into<SharedString>, tone: Tone) -> AnyElement {
         .into_any_element()
 }
 
+/// A compact status badge/chip whose label truncates cleanly within `max_w` pixels.
+pub fn chip_truncated(label: impl Into<SharedString>, tone: Tone, max_w: f32) -> AnyElement {
+    div()
+        .flex()
+        .flex_shrink()
+        .min_w(px(0.0))
+        .max_w(px(max_w))
+        .items_center()
+        .gap(px(Space::SM))
+        .rounded(px(Radius::SM))
+        .border_1()
+        .border_color(tone.border())
+        .bg(tone.fill())
+        .px(px(Space::LG))
+        .py(px(3.0))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .truncate()
+                .font(Fonts::sans())
+                .text_size(px(Type::TWO_XS))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(tone.fg())
+                .child(label.into()),
+        )
+        .into_any_element()
+}
+
 /// A status dot. `rounded-full` territory.
 pub fn status_dot(tone: Tone) -> AnyElement {
     div()
@@ -638,6 +680,7 @@ pub struct Toggle {
     checked: bool,
     detail: Option<SharedString>,
     disabled: bool,
+    inline: bool,
     on_change: Option<Rc<dyn Fn(bool, &mut gpui::Window, &mut gpui::App) + 'static>>,
     focus_handle: Option<gpui::FocusHandle>,
     tab_index: Option<isize>,
@@ -651,6 +694,7 @@ impl Toggle {
             checked,
             detail: None,
             disabled: false,
+            inline: false,
             on_change: None,
             focus_handle: None,
             tab_index: None,
@@ -669,6 +713,13 @@ impl Toggle {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Sizes the toggle with `flex_1()` instead of `w_full()` so it can sit
+    /// cleanly beside sibling elements in a horizontal row without overlapping.
+    pub fn inline(mut self) -> Self {
+        self.inline = true;
         self
     }
 
@@ -717,15 +768,18 @@ impl IntoElement for Toggle {
         };
 
         let elem_id = self.id.unwrap_or_else(|| self.label.clone());
-        let mut row = div()
-            .id(gpui::ElementId::Name(elem_id))
-            .w_full()
+        let mut row = div().id(gpui::ElementId::Name(elem_id)).min_w(px(0.0));
+        row = if self.inline {
+            row.flex_1()
+        } else {
+            row.w_full().mb(px(Space::SM))
+        };
+        row = row
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(Space::PAD))
-            .mb(px(Space::SM))
             .rounded(px(Radius::SM))
             .border_1()
             .border_color(gpui::transparent_black())
@@ -1020,13 +1074,14 @@ impl IntoElement for Slider {
         let mut container = div()
             .id(gpui::ElementId::Name(slider_id.clone()))
             .w_full()
+            .min_w(px(0.0))
             .h(px(26.0))
             .flex()
             .items_center()
             .rounded(px(Radius::SM))
             .border_1()
             .border_color(gpui::transparent_black())
-            .px(px(Space::MD))
+            .px(px(8.0))
             .child(track);
 
         if self.disabled {
@@ -1320,6 +1375,19 @@ mod interaction_tests {
         let tgl = Toggle::new("Test", false).id("tgl-test").tab_index(2);
         assert_eq!(tgl.id.as_ref().map(|s| s.as_ref()), Some("tgl-test"));
         assert_eq!(tgl.tab_index, Some(2));
+        assert!(!tgl.inline);
+
+        let inline_tgl = Toggle::new("Inline", true).inline();
+        assert!(inline_tgl.inline);
+    }
+
+    #[test]
+    fn chip_truncated_renders_with_max_width() {
+        let _el = chip_truncated(
+            "VeryLongCustomCinemaLutProfileName2026.cube",
+            Tone::Accent,
+            168.0,
+        );
     }
 
     #[test]

@@ -20,6 +20,14 @@ pub enum SideEffect {
     ConnectUsb(Option<String>),
     DisconnectUsb,
     RestartAdb,
+    ReconnectAdb,
+    DisconnectAdbDevice(String),
+    PairAndConnectWirelessAdb {
+        pair_addr: String,
+        pair_code: String,
+        connect_addr: String,
+    },
+    ConnectWirelessAdb(String),
     OpenPlatformToolsUrl,
     ForgetDevice(Option<String>),
     ResolvePair(bool),
@@ -33,7 +41,10 @@ pub enum SideEffect {
     SetOutputFollowsStream(bool),
     SetCamera(String),
     SetResolution(String),
-    SetVideo { fps: Option<u32>, bitrate: u64 },
+    SetVideo {
+        fps: Option<u32>,
+        bitrate: u64,
+    },
     SetQualityMode(bool),
     SetScreenMode(phonecam_protocol::ScreenMode),
     SetTorch(bool),
@@ -56,6 +67,7 @@ pub enum SideEffect {
     SetAudioOutputDevice(Option<String>),
     SetAutoStartStream(bool),
     SetAutoRotate(bool),
+    SetDebugConsole(bool),
     SetLogLevel(phonecam_protocol::LogLevel),
     SetLogFilterLevel(Option<phonecam_protocol::LogLevel>),
     SetLogFilterSource(Option<crate::views::state::LogSource>),
@@ -70,6 +82,7 @@ pub enum SideEffect {
     CopyPairingPayload,
     CheckForUpdates,
     OpenUpdateUrl(String),
+    OpenExternalUrl(String),
 }
 
 /// The four destinations in the rail, in the order the job happens.
@@ -222,6 +235,38 @@ mod tests {
                 SideEffect::LoadCustomLut,
                 SideEffect::ClearCustomLut,
                 SideEffect::ResetAutoFraming,
+            ]
+        );
+    }
+
+    #[test]
+    fn debug_console_external_url_and_wireless_adb_effects_queue_and_drain() {
+        drain_effects();
+        push_effect(SideEffect::SetDebugConsole(true));
+        push_effect(SideEffect::OpenExternalUrl(
+            "https://example.com/docs".into(),
+        ));
+        push_effect(SideEffect::ReconnectAdb);
+        push_effect(SideEffect::DisconnectAdbDevice("192.168.1.50:41451".into()));
+        push_effect(SideEffect::ConnectWirelessAdb("192.168.1.50:5555".into()));
+        push_effect(SideEffect::PairAndConnectWirelessAdb {
+            pair_addr: "192.168.1.50:37123".into(),
+            pair_code: "123456".into(),
+            connect_addr: "192.168.1.50:41451".into(),
+        });
+        assert_eq!(
+            drain_effects(),
+            vec![
+                SideEffect::SetDebugConsole(true),
+                SideEffect::OpenExternalUrl("https://example.com/docs".into()),
+                SideEffect::ReconnectAdb,
+                SideEffect::DisconnectAdbDevice("192.168.1.50:41451".into()),
+                SideEffect::ConnectWirelessAdb("192.168.1.50:5555".into()),
+                SideEffect::PairAndConnectWirelessAdb {
+                    pair_addr: "192.168.1.50:37123".into(),
+                    pair_code: "123456".into(),
+                    connect_addr: "192.168.1.50:41451".into(),
+                },
             ]
         );
     }

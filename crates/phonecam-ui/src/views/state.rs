@@ -43,6 +43,7 @@ pub enum FailureCode {
     Generic,
     UsbMissing,
     UsbUnauthorized,
+    AdbOffline,
     VcamUnavailable,
     ResolutionDowngraded,
     QualityChanged,
@@ -69,6 +70,7 @@ impl FailureCode {
             Self::Generic => "Something went wrong",
             Self::UsbMissing => "Cable tools missing",
             Self::UsbUnauthorized => "Approve USB debugging on your phone",
+            Self::AdbOffline => "ADB device is offline",
             Self::VcamUnavailable => "The virtual camera is not working",
             Self::ResolutionDowngraded => "Using a lower resolution",
             Self::QualityChanged => "Quality changed",
@@ -112,6 +114,9 @@ impl FailureCode {
             Self::UsbUnauthorized => {
                 "USB connected. Approve \"USB debugging\" on your phone.".into()
             }
+            Self::AdbOffline => {
+                "An ADB device went offline. Reconnect your USB cable, or reconnect or remove stale wireless ADB entries.".into()
+            }
             Self::VcamUnavailable => get("message"),
             Self::ResolutionDowngraded => format!(
                 "{} is not available on this phone. Using {} instead.",
@@ -145,6 +150,7 @@ impl FailureCode {
             Self::Denied | Self::TokenExpired | Self::NoDevice => NoticeAction::ArmPairing,
             Self::StreamEnded => NoticeAction::StartStream,
             Self::UsbMissing | Self::UsbUnauthorized => NoticeAction::ConnectUsb,
+            Self::AdbOffline => NoticeAction::ReconnectAdb,
             Self::PhoneAppMissing => NoticeAction::InstallPhoneApp,
             Self::VersionMismatch | Self::BadRequest | Self::Busy => NoticeAction::RefreshState,
             Self::VcamUnavailable => NoticeAction::RestartVcam,
@@ -182,6 +188,7 @@ impl FailureCode {
             Self::CoreReconnecting
             | Self::TokenExpired
             | Self::UsbUnauthorized
+            | Self::AdbOffline
             | Self::ResolutionDowngraded
             | Self::DecoderFailed
             | Self::DecoderUnsupported => Tone::Warn,
@@ -200,6 +207,7 @@ pub enum NoticeAction {
     ArmPairing,
     StartStream,
     ConnectUsb,
+    ReconnectAdb,
     RestartVcam,
     Dismiss,
     InstallPhoneApp,
@@ -298,6 +306,8 @@ pub struct Settings {
     pub audio_output_device: Option<String>,
     pub auto_start_stream: bool,
     pub auto_rotate: bool,
+    /// Show the Windows debug console (`CMD`) window; logs always write to `desktop.log`.
+    pub show_debug_console: bool,
 }
 
 impl Default for Settings {
@@ -341,6 +351,7 @@ impl Default for Settings {
             audio_output_device: None,
             auto_start_stream: true,
             auto_rotate: false,
+            show_debug_console: false,
         }
     }
 }
@@ -429,10 +440,16 @@ pub struct AppState {
     pub available_audio_devices: Vec<String>,
     /// Currently detected hand gesture, if any.
     pub active_gesture: Option<phonecam_media::HandGesture>,
+    /// Live hold progress (`0.0..=1.0`) while a candidate gesture is held before confirmation.
+    pub gesture_hold_progress: f32,
+    /// Human-readable label of the gesture candidate currently being held (e.g. `"Peace / V-Sign"`).
+    pub gesture_candidate: Option<String>,
     /// Last triggered gesture action description for toast/chip feedback.
     pub gesture_action: Option<String>,
     /// Whether auto-framing tracking is currently locked via Open Palm gesture.
     pub tracking_locked: bool,
+    /// Serial of the specific ADB device currently holding the `adb reverse` tunnel, if any.
+    pub active_forwarding_serial: Option<String>,
     /// Status of user-initiated software update check.
     pub update_status: UpdateStatus,
     /// Running desktop app SemVer string.
@@ -465,8 +482,11 @@ impl Default for AppState {
             audio_level: 0.0,
             available_audio_devices: Vec::new(),
             active_gesture: None,
+            gesture_hold_progress: 0.0,
+            gesture_candidate: None,
             gesture_action: None,
             tracking_locked: false,
+            active_forwarding_serial: None,
             update_status: UpdateStatus::Idle,
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             vcam: VcamState::default(),
@@ -801,6 +821,28 @@ pub fn bitrate_for(resolution: &str, fps: u32, current: u64) -> u64 {
     }
 }
 
+/// Returns `true` when an ADB serial identifies a Wireless Debugging (`ip:port` or mDNS TLS)
+/// endpoint rather than a physical USB cable connection.
+pub fn is_wireless_adb_serial(serial: &str) -> bool {
+    let trimmed = serial.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("._adb-tls-connect._tcp")
+        || trimmed.contains("._adb-tls-pairing._tcp")
+        || trimmed.contains("._adb._tcp")
+    {
+        return true;
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':') {
+        return !host.is_empty()
+            && !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|p| p > 0);
+    }
+    false
+}
+
 /// Human-readable label for a phone camera facing direction.
 pub fn camera_facing_label(facing: phonecam_protocol::CameraFacing) -> &'static str {
     match facing {
@@ -973,6 +1015,7 @@ mod tests {
             FailureCode::Generic,
             FailureCode::UsbMissing,
             FailureCode::UsbUnauthorized,
+            FailureCode::AdbOffline,
             FailureCode::VcamUnavailable,
             FailureCode::ResolutionDowngraded,
             FailureCode::QualityChanged,
@@ -1090,8 +1133,27 @@ mod tests {
         assert!(!s.stream_audio);
         assert!(s.auto_start_stream);
         assert!(!s.auto_rotate);
+        assert!(!s.show_debug_console);
         assert_eq!(s.window_height, 720.0);
         assert!((s.lut_strength - 1.0).abs() < 1e-6);
         assert!(s.custom_lut_name.is_none());
+
+        let app = AppState::default();
+        assert_eq!(app.gesture_hold_progress, 0.0);
+        assert!(app.gesture_candidate.is_none());
+        assert!(app.active_forwarding_serial.is_none());
+    }
+
+    #[test]
+    fn wireless_adb_serial_detection_distinguishes_usb_and_tcp_mdns() {
+        assert!(is_wireless_adb_serial("192.168.188.12:41451"));
+        assert!(is_wireless_adb_serial("[::1]:5555"));
+        assert!(is_wireless_adb_serial(
+            "adb-79134849-abc123._adb-tls-connect._tcp"
+        ));
+        assert!(is_wireless_adb_serial("adb-phone._adb._tcp"));
+        assert!(!is_wireless_adb_serial("R5CX123456"));
+        assert!(!is_wireless_adb_serial("emulator-5554"));
+        assert!(!is_wireless_adb_serial(""));
     }
 }

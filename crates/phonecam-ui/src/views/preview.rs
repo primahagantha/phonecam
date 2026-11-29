@@ -619,20 +619,72 @@ pub(crate) fn resolved_gesture_chip_label(state: &AppState) -> Option<String> {
     })
 }
 
-/// Renders visual feedback toast/chip on the stage when gestures are detected
-/// or face tracking is locked.
+/// Renders visual feedback toast/chip and live hold-progress HUD on the stage
+/// when gestures are detected, held, or face tracking is locked.
 pub fn stage_gesture_feedback(state: &AppState) -> AnyElement {
-    let mut chips = Vec::new();
+    let mut items: Vec<AnyElement> = Vec::new();
 
     if state.settings.auto_framing && state.tracking_locked {
-        chips.push(chip("Tracking locked", Tone::Warn));
+        items.push(chip("Tracking locked", Tone::Warn));
+    }
+
+    let progress = state.gesture_hold_progress;
+    if progress.is_finite() && progress > 0.0 && progress < 1.0 {
+        if let Some(candidate) = state
+            .gesture_candidate
+            .as_deref()
+            .map(clean_gesture_text)
+            .filter(|s| !s.is_empty())
+        {
+            let clamped = progress.clamp(0.0, 1.0);
+            let held_secs = clamped * 0.5;
+            items.push(
+                div()
+                    .id("stage-gesture-hold-hud")
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .min_w(px(164.0))
+                    .max_w(px(260.0))
+                    .rounded(px(Radius::MD))
+                    .border_1()
+                    .border_color(crate::theme::Accent::DEFAULT.alpha(0.65))
+                    .bg(SHELL.stage.alpha(0.90))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .child(
+                        div()
+                            .font(numeric_font(Fonts::SANS))
+                            .text_size(px(Type::TWO_XS))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(Text::PRIMARY)
+                            .child(format!("Hold {candidate} — {held_secs:.1}s / 0.5s")),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.0))
+                            .rounded(px(Radius::PILL))
+                            .bg(SHELL.control)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(clamped))
+                                    .rounded(px(Radius::PILL))
+                                    .bg(crate::theme::Accent::DEFAULT),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
     }
 
     if let Some(label) = resolved_gesture_chip_label(state) {
-        chips.push(chip(label, Tone::Ok));
+        items.push(chip(label, Tone::Ok));
     }
 
-    if chips.is_empty() {
+    if items.is_empty() {
         return div().into_any_element();
     }
 
@@ -643,9 +695,12 @@ pub fn stage_gesture_feedback(state: &AppState) -> AnyElement {
         .right(px(0.0))
         .flex()
         .flex_row()
+        .flex_wrap()
+        .items_center()
         .justify_center()
         .gap(px(Space::SM))
-        .children(chips)
+        .px(px(Space::MD))
+        .children(items)
         .into_any_element()
 }
 
@@ -1312,6 +1367,23 @@ mod tests {
             clean_gesture_text("✌ V-Sign: 2.0x Zoom"),
             "V-Sign: 2.0x Zoom"
         );
+    }
+
+    #[test]
+    fn stage_gesture_feedback_renders_live_hold_progress_hud() {
+        let mut state = AppState::default();
+        state.settings.hand_gestures = true;
+        state.gesture_candidate = Some("Peace / V-Sign".into());
+        state.gesture_hold_progress = 0.6;
+        let _holding = stage_gesture_feedback(&state);
+
+        // Boundary and non-finite hold values should not panic or show stale HUD
+        state.gesture_hold_progress = 0.0;
+        let _zero = stage_gesture_feedback(&state);
+        state.gesture_hold_progress = 1.0;
+        let _full = stage_gesture_feedback(&state);
+        state.gesture_hold_progress = f32::NAN;
+        let _nan = stage_gesture_feedback(&state);
     }
 
     #[test]

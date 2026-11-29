@@ -15,13 +15,31 @@ use crate::theme::rules;
 use crate::theme::{hsla_from_hex, Accent, Fonts, Radius, Space, Status, Text, Tone, Type, SHELL};
 use crate::views::effects::{push_effect, SideEffect, Tab};
 use crate::views::state::{
-    camera_facing_label, format_battery, format_log_time, resolution_label_of, thermal_label,
-    AppState, FailureCode, LogSource, NoticeAction, UpdateStatus,
+    camera_facing_label, format_battery, format_log_time, is_wireless_adb_serial,
+    resolution_label_of, thermal_label, AppState, FailureCode, LogSource, NoticeAction,
+    UpdateStatus,
 };
 use crate::views::widgets::{
-    chip, key_value, numeric_font, prose, section, status_dot, tinted_box, well, Button,
-    FocusContext, Panel, Slider, Toggle, TooltipText,
+    chip, chip_truncated, key_value, numeric_font, prose, section, status_dot, tinted_box, well,
+    Button, FocusContext, Panel, Slider, Toggle, TooltipText,
 };
+
+/// Input field focus identifiers for the optional Wireless ADB helper in Setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WirelessAdbField {
+    PairAddr,
+    PairCode,
+    ConnectAddr,
+}
+
+/// Pure snapshot of the Wireless ADB helper input buffers passed into Setup panels.
+#[derive(Debug, Clone, Default)]
+pub struct WirelessAdbInputs {
+    pub pair_addr: String,
+    pub pair_code: String,
+    pub connect_addr: String,
+    pub active_field: Option<WirelessAdbField>,
+}
 
 /// UI-only flags owned by `AppView` and passed into the pure panel builders.
 #[derive(Debug, Clone, Copy, Default)]
@@ -29,6 +47,7 @@ pub struct RailUiState {
     pub show_preferences: bool,
     pub show_updates: bool,
     pub usb_help_expanded: bool,
+    pub wireless_adb_expanded: bool,
     pub labs_expanded: bool,
     pub gesture_ref_expanded: bool,
     pub pending_zoom: Option<f32>,
@@ -41,6 +60,18 @@ pub struct PanelCallbacks {
     pub on_toggle_updates: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
     pub on_open_updates: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
     pub on_toggle_usb_help: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
+    pub on_toggle_wireless_adb: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
+    pub on_select_wireless_field:
+        Option<Rc<dyn Fn(Option<WirelessAdbField>, &mut gpui::Window, &mut gpui::App) + 'static>>,
+    pub on_key_wireless_field: Option<
+        Rc<
+            dyn Fn(WirelessAdbField, &gpui::KeyDownEvent, &mut gpui::Window, &mut gpui::App)
+                + 'static,
+        >,
+    >,
+    pub on_paste_wireless_field:
+        Option<Rc<dyn Fn(WirelessAdbField, &mut gpui::Window, &mut gpui::App) + 'static>>,
+    pub wireless_inputs: WirelessAdbInputs,
     pub on_toggle_labs: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
     pub on_toggle_gesture_ref: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
     pub on_set_zoom: Option<Rc<dyn Fn(f32, &mut gpui::Window, &mut gpui::App) + 'static>>,
@@ -513,6 +544,7 @@ fn action_button(
         NoticeAction::ArmPairing => "Show a pairing code",
         NoticeAction::StartStream => "Start streaming",
         NoticeAction::ConnectUsb => "Use the cable",
+        NoticeAction::ReconnectAdb => "Reconnect ADB",
         NoticeAction::RestartVcam => "Turn the camera off and on",
         NoticeAction::Dismiss => "Dismiss",
         NoticeAction::InstallPhoneApp => "Install app on phone",
@@ -533,6 +565,7 @@ fn action_button(
                 NoticeAction::ArmPairing => SideEffect::ArmPairing,
                 NoticeAction::StartStream => SideEffect::StartStream,
                 NoticeAction::ConnectUsb => SideEffect::ConnectUsb(None),
+                NoticeAction::ReconnectAdb => SideEffect::ReconnectAdb,
                 NoticeAction::RestartVcam => SideEffect::RestartVcam,
                 NoticeAction::Dismiss => SideEffect::DismissNotice(notice_id),
                 NoticeAction::InstallPhoneApp => SideEffect::InstallPhoneApp,
@@ -1105,15 +1138,19 @@ pub fn connect_panel_with_ui(
                     "Scan the QR code on the left, or enter the address above in PhoneCam Android.",
                 )),
         )
+        .child(prose(
+            "Works directly over Wi-Fi - no USB cable or ADB debugging needed.",
+        ))
         .into_any_element();
 
     children.push(wifi_card);
 
-    // Compact USB Cable card with collapsible "USB Debugging Help" accordion
+    // Compact USB Cable / ADB Devices card with collapsible guides
     children.push(usb_list_with_ui(
         state,
         ui.usb_help_expanded,
-        callbacks.on_toggle_usb_help.clone(),
+        ui.wireless_adb_expanded,
+        callbacks,
         focus.as_deref_mut(),
     ));
 
@@ -1246,44 +1283,309 @@ pub fn usb_device_action(state: &str) -> UsbDeviceAction {
     }
 }
 
-/// Summary sentence above the USB device list.
+/// Summary sentence above the USB / ADB device list.
 pub fn usb_list_summary(
     devices: &[phonecam_protocol::AdbDevice],
     forwarding: bool,
 ) -> &'static str {
+    let has_wireless = devices.iter().any(|d| is_wireless_adb_serial(&d.serial));
+    let has_usb = devices.iter().any(|d| !is_wireless_adb_serial(&d.serial));
     if forwarding {
-        return "The cable tunnel is open. Open PhoneCam on the phone to connect.";
+        return if has_wireless && !has_usb {
+            "ADB tunnel is open. Open PhoneCam on the phone to connect."
+        } else {
+            "The cable tunnel is open. Open PhoneCam on the phone to connect."
+        };
     }
     let ready_count = devices
         .iter()
         .filter(|d| usb_device_action(&d.state) == UsbDeviceAction::UsePhone)
         .count();
     if ready_count == 1 {
-        "A phone is on the cable, not connected yet."
+        if has_wireless && !has_usb {
+            "A wireless ADB phone is ready, not connected yet."
+        } else {
+            "A phone is on the cable, not connected yet."
+        }
     } else if ready_count > 1 {
-        "Phones on the cable, none connected yet."
+        if has_wireless {
+            "ADB phones detected, none connected yet."
+        } else {
+            "Phones on the cable, none connected yet."
+        }
     } else if devices
         .iter()
         .any(|d| usb_device_action(&d.state) == UsbDeviceAction::AuthorizeHint)
     {
         "Unlock your phone and tap Allow on the USB debugging prompt."
+    } else if has_wireless {
+        "ADB device is offline. Reconnect or remove stale wireless entries."
     } else {
         "Phone on the cable is offline. Reconnect the cable or restart ADB."
     }
 }
 
-/// The cable list, which has four disjoint states.
+/// Returns whether `device` currently owns the active `adb reverse` tunnel.
+pub fn is_device_actively_forwarded(
+    state: &AppState,
+    devices: &[phonecam_protocol::AdbDevice],
+    forwarding: bool,
+    device: &phonecam_protocol::AdbDevice,
+) -> bool {
+    if !forwarding || usb_device_action(&device.state) != UsbDeviceAction::UsePhone {
+        return false;
+    }
+    match state.active_forwarding_serial.as_deref() {
+        Some(active_serial) => active_serial == device.serial,
+        None => {
+            devices
+                .iter()
+                .filter(|d| usb_device_action(&d.state) == UsbDeviceAction::UsePhone)
+                .count()
+                == 1
+        }
+    }
+}
+
+/// The cable / ADB list, which has four disjoint states.
 #[allow(dead_code)]
 fn usb_list(state: &AppState) -> AnyElement {
-    usb_list_with_ui(state, false, None, None)
+    usb_list_with_ui(state, false, false, &PanelCallbacks::default(), None)
+}
+
+fn wireless_adb_text_input(
+    id: &'static str,
+    field: WirelessAdbField,
+    value: &str,
+    placeholder: &'static str,
+    callbacks: &PanelCallbacks,
+    mut focus: Option<&mut FocusContext<'_>>,
+) -> AnyElement {
+    let is_active = callbacks.wireless_inputs.active_field == Some(field);
+    let display_text = if value.is_empty() {
+        placeholder.to_string()
+    } else {
+        value.to_string()
+    };
+    let on_select = callbacks.on_select_wireless_field.clone();
+    let on_key = callbacks.on_key_wireless_field.clone();
+    let on_paste = callbacks.on_paste_wireless_field.clone();
+
+    let mut input_box = div()
+        .id(id)
+        .key_context("TextInput")
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(32.0))
+        .flex()
+        .items_center()
+        .rounded(px(Radius::SM))
+        .border_1()
+        .border_color(if is_active {
+            Accent::DEFAULT
+        } else {
+            SHELL.control_border
+        })
+        .bg(SHELL.stage)
+        .px(px(10.0))
+        .py(px(6.0))
+        .cursor_text()
+        .hover(|s| s.border_color(SHELL.control_border_hover))
+        .focus(|s| s.border_color(Accent::HOVER))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .truncate()
+                .font(numeric_font(Fonts::MONO))
+                .text_size(px(Type::XS))
+                .text_color(if value.is_empty() {
+                    Text::MUTED
+                } else {
+                    Text::PRIMARY
+                })
+                .child(display_text),
+        )
+        .on_click(move |_ev, window, cx| {
+            if let Some(ref cb) = on_select {
+                cb(Some(field), window, cx);
+            }
+        })
+        .on_key_down(move |ev, window, cx| {
+            if let Some(ref cb) = on_key {
+                cb(field, ev, window, cx);
+                cx.stop_propagation();
+            }
+        });
+
+    if let Some(ctx) = focus.as_deref_mut() {
+        let (handle, tab_idx) = ctx.acquire(id);
+        input_box = input_box.track_focus(&handle).tab_index(tab_idx);
+    }
+
+    let paste_id = format!("{id}-paste");
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(Space::SM))
+        .child(input_box)
+        .child(
+            Button::new("Paste")
+                .id(paste_id.clone())
+                .focus_with(focus, &paste_id)
+                .on_click(move |window, cx| {
+                    if let Some(ref cb) = on_paste {
+                        cb(field, window, cx);
+                    }
+                }),
+        )
+        .into_any_element()
+}
+
+fn wireless_adb_optional_drawer(
+    expanded: bool,
+    callbacks: &PanelCallbacks,
+    mut focus: Option<&mut FocusContext<'_>>,
+) -> AnyElement {
+    let toggle_cb = callbacks.on_toggle_wireless_adb.clone();
+    let mut section_col = div()
+        .w_full()
+        .min_w(px(0.0))
+        .pt(px(6.0))
+        .border_t_1()
+        .border_color(SHELL.border)
+        .flex()
+        .flex_col()
+        .gap(px(Space::SM))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .font(Fonts::sans())
+                        .text_size(px(Type::XS))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(Text::BODY)
+                        .child("Wireless Debugging (Optional)"),
+                )
+                .child(
+                    Button::ghost(if expanded { "Hide" } else { "Show" })
+                        .id("setup-wireless-adb-toggle")
+                        .focus_with(focus.as_deref_mut(), "setup-wireless-adb-toggle")
+                        .on_click(move |window, cx| {
+                            if let Some(ref cb) = toggle_cb {
+                                cb(window, cx);
+                            }
+                        }),
+                ),
+        );
+
+    if expanded {
+        let pair_addr = callbacks.wireless_inputs.pair_addr.trim().to_string();
+        let pair_code = callbacks.wireless_inputs.pair_code.trim().to_string();
+        let connect_addr = callbacks.wireless_inputs.connect_addr.trim().to_string();
+        let connect_addr_for_pair = connect_addr.clone();
+        let can_pair = !pair_addr.is_empty() && !pair_code.is_empty();
+        let can_connect = !connect_addr.is_empty();
+
+        section_col = section_col
+            .child(prose(
+                "Optional: pair or connect Android 11+ Wireless Debugging over ADB. Standard PhoneCam Wi-Fi above works without ADB.",
+            ))
+            .child(crate::views::widgets::field(
+                "Pair address (ip:port)",
+                None,
+                wireless_adb_text_input(
+                    "wireless-adb-pair-addr",
+                    WirelessAdbField::PairAddr,
+                    &callbacks.wireless_inputs.pair_addr,
+                    "192.168.1.50:37123",
+                    callbacks,
+                    focus.as_deref_mut(),
+                ),
+                None,
+            ))
+            .child(crate::views::widgets::field(
+                "6-digit pairing code",
+                None,
+                wireless_adb_text_input(
+                    "wireless-adb-pair-code",
+                    WirelessAdbField::PairCode,
+                    &callbacks.wireless_inputs.pair_code,
+                    "123456",
+                    callbacks,
+                    focus.as_deref_mut(),
+                ),
+                None,
+            ))
+            .child(crate::views::widgets::field(
+                "Connect address (ip:port)",
+                None,
+                wireless_adb_text_input(
+                    "wireless-adb-connect-addr",
+                    WirelessAdbField::ConnectAddr,
+                    &callbacks.wireless_inputs.connect_addr,
+                    "192.168.1.50:41451",
+                    callbacks,
+                    focus.as_deref_mut(),
+                ),
+                None,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(Space::SM))
+                    .child(
+                        Button::primary("Pair & Connect")
+                            .id("setup-wireless-adb-pair")
+                            .disabled(!can_pair)
+                            .focus_with(focus.as_deref_mut(), "setup-wireless-adb-pair")
+                            .on_click(move |_window, _cx| {
+                                push_effect(SideEffect::PairAndConnectWirelessAdb {
+                                    pair_addr: pair_addr.clone(),
+                                    pair_code: pair_code.clone(),
+                                    connect_addr: connect_addr_for_pair.clone(),
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("Connect")
+                            .id("setup-wireless-adb-connect")
+                            .disabled(!can_connect)
+                            .focus_with(focus, "setup-wireless-adb-connect")
+                            .on_click(move |_window, _cx| {
+                                push_effect(SideEffect::ConnectWirelessAdb(connect_addr.clone()));
+                            }),
+                    ),
+            );
+    }
+
+    section_col.into_any_element()
 }
 
 fn usb_list_with_ui(
     state: &AppState,
     help_expanded: bool,
-    on_toggle_help: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
+    wireless_adb_expanded: bool,
+    callbacks: &PanelCallbacks,
     mut focus: Option<&mut FocusContext<'_>>,
 ) -> AnyElement {
+    let on_toggle_help = callbacks.on_toggle_usb_help.clone();
     let usb = state.core.as_ref().map(|c| &c.usb);
     let adb = usb.map(|u| u.adb_available);
     let device_count = usb.map(|u| u.devices.len()).unwrap_or(0);
@@ -1292,6 +1594,15 @@ fn usb_list_with_ui(
     if let rules::UsbReadiness::Device = readiness {
         let forwarding = usb.map(|u| u.forwarding).unwrap_or(false);
         let devices = usb.map(|u| u.devices.clone()).unwrap_or_default();
+        let has_wireless = devices.iter().any(|d| is_wireless_adb_serial(&d.serial));
+        let has_offline = devices
+            .iter()
+            .any(|d| usb_device_action(&d.state) == UsbDeviceAction::OfflineHint);
+        let card_title = if has_wireless {
+            "USB & ADB Devices"
+        } else {
+            "USB Cable"
+        };
         let mut column = div()
             .w_full()
             .min_w(px(0.0))
@@ -1305,6 +1616,8 @@ fn usb_list_with_ui(
             .p(px(16.0))
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1312,11 +1625,13 @@ fn usb_list_with_ui(
                     .gap(px(10.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .font(Fonts::sans())
                             .text_size(px(Type::TWO_SM))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(Text::PRIMARY)
-                            .child("USB Cable"),
+                            .child(card_title),
                     )
                     .child(chip(
                         if forwarding {
@@ -1329,7 +1644,7 @@ fn usb_list_with_ui(
             )
             .child(prose(usb_list_summary(&devices, forwarding)));
 
-        for device in devices {
+        for device in &devices {
             let model_clean = clean_device_model(&device.model);
             let model_label = if model_clean.is_empty() {
                 format!("Android Device ({})", device.serial)
@@ -1337,18 +1652,32 @@ fn usb_list_with_ui(
                 model_clean
             };
             let serial_for_connect = device.serial.clone();
+            let serial_for_disconnect = device.serial.clone();
             let serial_id = device.serial.clone();
             let action = usb_device_action(&device.state);
-            let mode_label = if forwarding {
-                "USB link active"
+            let is_wireless = is_wireless_adb_serial(&device.serial);
+            let is_forwarded = is_device_actively_forwarded(state, &devices, forwarding, device);
+            let mode_label = if is_forwarded {
+                if is_wireless {
+                    "ADB tunnel active"
+                } else {
+                    "USB link active"
+                }
             } else {
                 match action {
-                    UsbDeviceAction::UsePhone => "Cable ready",
+                    UsbDeviceAction::UsePhone => {
+                        if is_wireless {
+                            "Wireless ADB ready"
+                        } else {
+                            "Cable ready"
+                        }
+                    }
                     UsbDeviceAction::AuthorizeHint => "Authorize on phone",
                     UsbDeviceAction::OfflineHint => "Offline",
                 }
             };
-            let serial_detail = format!("{} · {}", device.serial, mode_label);
+            let transport_label = if is_wireless { "Wireless ADB" } else { "USB" };
+            let serial_detail = format!("{} · {} · {}", device.serial, transport_label, mode_label);
 
             column = column.child(
                 div()
@@ -1375,6 +1704,8 @@ fn usb_list_with_ui(
                             .child(
                                 div()
                                     .w_full()
+                                    .min_w(px(0.0))
+                                    .truncate()
                                     .font(Fonts::sans())
                                     .text_size(px(Type::TWO_SM))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1384,6 +1715,8 @@ fn usb_list_with_ui(
                             .child(
                                 div()
                                     .w_full()
+                                    .min_w(px(0.0))
+                                    .truncate()
                                     .font(Fonts::mono())
                                     .text_size(px(Type::TWO_XS))
                                     .text_color(Text::MUTED)
@@ -1394,61 +1727,84 @@ fn usb_list_with_ui(
                         div()
                             .flex_shrink_0()
                             .flex()
+                            .flex_row()
                             .items_center()
                             .justify_end()
-                            .child(match (forwarding, action) {
-                                (true, _) => {
-                                    let btn_id = format!("usb-close-{serial_id}");
-                                    Button::danger("Close tunnel")
-                                        .id(btn_id.clone())
-                                        .focus_with(focus.as_deref_mut(), &btn_id)
-                                        .on_click(|_window, _cx| {
-                                            push_effect(SideEffect::DisconnectUsb)
-                                        })
-                                        .into_any_element()
-                                }
-                                (false, UsbDeviceAction::UsePhone) => {
-                                    let btn_id = format!("usb-use-{serial_id}");
-                                    Button::primary("Connect")
-                                        .id(btn_id.clone())
-                                        .focus_with(focus.as_deref_mut(), &btn_id)
-                                        .on_click(move |_window, _cx| {
-                                            push_effect(SideEffect::ConnectUsb(Some(
-                                                serial_for_connect.clone(),
-                                            )))
-                                        })
-                                        .into_any_element()
-                                }
-                                (false, UsbDeviceAction::AuthorizeHint) => {
-                                    chip("Approve on phone", Tone::Warn)
-                                }
-                                (false, UsbDeviceAction::OfflineHint) => {
-                                    chip("Offline", Tone::Neutral)
+                            .gap(px(Space::SM))
+                            .child(if is_forwarded {
+                                let btn_id = format!("usb-close-{serial_id}");
+                                Button::danger("Close tunnel")
+                                    .id(btn_id.clone())
+                                    .focus_with(focus.as_deref_mut(), &btn_id)
+                                    .on_click(|_window, _cx| push_effect(SideEffect::DisconnectUsb))
+                                    .into_any_element()
+                            } else {
+                                match action {
+                                    UsbDeviceAction::UsePhone => {
+                                        let btn_id = format!("usb-use-{serial_id}");
+                                        Button::primary("Connect")
+                                            .id(btn_id.clone())
+                                            .focus_with(focus.as_deref_mut(), &btn_id)
+                                            .on_click(move |_window, _cx| {
+                                                push_effect(SideEffect::ConnectUsb(Some(
+                                                    serial_for_connect.clone(),
+                                                )))
+                                            })
+                                            .into_any_element()
+                                    }
+                                    UsbDeviceAction::AuthorizeHint => {
+                                        chip("Approve on phone", Tone::Warn)
+                                    }
+                                    UsbDeviceAction::OfflineHint => {
+                                        if is_wireless {
+                                            let btn_id = format!("adb-disconnect-{serial_id}");
+                                            Button::new("Disconnect")
+                                                .id(btn_id.clone())
+                                                .focus_with(focus.as_deref_mut(), &btn_id)
+                                                .on_click(move |_window, _cx| {
+                                                    push_effect(SideEffect::DisconnectAdbDevice(
+                                                        serial_for_disconnect.clone(),
+                                                    ))
+                                                })
+                                                .into_any_element()
+                                        } else {
+                                            chip("Offline", Tone::Neutral)
+                                        }
+                                    }
                                 }
                             }),
                     ),
             );
         }
 
-        column = column.child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(10.0))
-                .child(
-                    Button::new("Check again")
-                        .id("usb-check-again-list")
-                        .focus_with(focus.as_deref_mut(), "usb-check-again-list")
-                        .on_click(|_window, _cx| push_effect(SideEffect::RefreshUsb)),
-                )
-                .child(
-                    Button::new("Restart ADB")
-                        .id("usb-restart-adb-list")
-                        .focus_with(focus.as_deref_mut(), "usb-restart-adb-list")
-                        .on_click(|_window, _cx| push_effect(SideEffect::RestartAdb)),
-                ),
+        let mut footer_actions = div().flex().flex_row().flex_wrap().gap(px(10.0)).child(
+            Button::new("Check again")
+                .id("usb-check-again-list")
+                .focus_with(focus.as_deref_mut(), "usb-check-again-list")
+                .on_click(|_window, _cx| push_effect(SideEffect::RefreshUsb)),
         );
+        if has_offline {
+            footer_actions = footer_actions.child(
+                Button::new("Reconnect offline")
+                    .id("adb-reconnect-offline-list")
+                    .focus_with(focus.as_deref_mut(), "adb-reconnect-offline-list")
+                    .on_click(|_window, _cx| push_effect(SideEffect::ReconnectAdb)),
+            );
+        }
+        footer_actions = footer_actions.child(
+            Button::new("Restart ADB")
+                .id("usb-restart-adb-list")
+                .focus_with(focus.as_deref_mut(), "usb-restart-adb-list")
+                .on_click(|_window, _cx| push_effect(SideEffect::RestartAdb)),
+        );
+
+        column = column
+            .child(footer_actions)
+            .child(wireless_adb_optional_drawer(
+                wireless_adb_expanded,
+                callbacks,
+                focus,
+            ));
 
         return column.into_any_element();
     }
@@ -1548,7 +1904,7 @@ fn usb_list_with_ui(
             .child(
                 Button::ghost(if help_expanded { "Hide" } else { "Show steps" })
                     .id("setup-usb-help-toggle")
-                    .focus_with(focus, "setup-usb-help-toggle")
+                    .focus_with(focus.as_deref_mut(), "setup-usb-help-toggle")
                     .on_click(move |window, cx| {
                         if let Some(ref cb) = on_toggle_help {
                             cb(window, cx);
@@ -1559,6 +1915,11 @@ fn usb_list_with_ui(
         if help_expanded {
             card = card.child(usb_debugging_guide());
         }
+        card = card.child(wireless_adb_optional_drawer(
+            wireless_adb_expanded,
+            callbacks,
+            focus,
+        ));
     }
 
     card.into_any_element()
@@ -1781,18 +2142,24 @@ fn audio_vu_row(audio_level: f32, audio_enabled: bool, label: &'static str) -> A
     };
 
     div()
+        .w_full()
+        .min_w(px(0.0))
         .flex()
         .flex_col()
         .gap(px(3.0))
-        .w_full()
         .child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(Space::SM))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .font(Fonts::sans())
                         .text_size(px(Type::TWO_XS))
                         .text_color(Text::MUTED)
@@ -1800,6 +2167,7 @@ fn audio_vu_row(audio_level: f32, audio_enabled: bool, label: &'static str) -> A
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .font(numeric_font(Fonts::MONO))
                         .text_size(px(Type::TWO_XS))
                         .text_color(if audio_enabled && audio_level > 0.02 {
@@ -1814,7 +2182,171 @@ fn audio_vu_row(audio_level: f32, audio_enabled: bool, label: &'static str) -> A
         .into_any_element()
 }
 
-/// Hand gesture toggle and collapsible 3-gesture reference inside Labs.
+#[derive(Clone, Copy)]
+enum GesturePoseDiagram {
+    OpenPalm,
+    PeaceV,
+    ThumbsUp,
+    ShakaCall,
+}
+
+/// Renders a crisp 44x44 pure-GPUI vector hand-pose silhouette (zero Unicode/emoji font issues).
+fn gesture_pose_diagram(kind: GesturePoseDiagram, highlighted: bool) -> AnyElement {
+    let fg = if highlighted {
+        Status::OK
+    } else {
+        Accent::HOVER
+    };
+    let curled = SHELL.control_border.alpha(0.55);
+    let palm_bg = if highlighted {
+        Status::OK.alpha(0.28)
+    } else {
+        Accent::DEFAULT.alpha(0.22)
+    };
+    let tile_bg = if highlighted {
+        Status::OK.alpha(0.12)
+    } else {
+        SHELL.control
+    };
+    let tile_border = if highlighted {
+        Status::OK.alpha(0.6)
+    } else {
+        SHELL.border.alpha(0.7)
+    };
+
+    let bar =
+        |w: f32, h: f32, color: Hsla| div().w(px(w)).h(px(h)).rounded(px(Radius::PILL)).bg(color);
+
+    let glyph = match kind {
+        GesturePoseDiagram::OpenPalm => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(px(2.5))
+                    .child(bar(3.5, 10.0, fg))
+                    .child(bar(3.5, 15.0, fg))
+                    .child(bar(3.5, 17.0, fg))
+                    .child(bar(3.5, 15.0, fg))
+                    .child(bar(3.5, 12.0, fg)),
+            )
+            .child(
+                div()
+                    .w(px(24.0))
+                    .h(px(12.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(fg)
+                    .bg(palm_bg),
+            )
+            .into_any_element(),
+        GesturePoseDiagram::PeaceV => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(px(2.5))
+                    .child(bar(3.5, 5.0, curled))
+                    .child(bar(4.0, 17.0, fg))
+                    .child(div().w(px(3.0)))
+                    .child(bar(4.0, 17.0, fg))
+                    .child(bar(3.5, 5.0, curled)),
+            )
+            .child(
+                div()
+                    .w(px(22.0))
+                    .h(px(11.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(fg)
+                    .bg(palm_bg),
+            )
+            .into_any_element(),
+        GesturePoseDiagram::ThumbsUp => div()
+            .flex()
+            .flex_row()
+            .items_end()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(bar(4.5, 16.0, fg))
+                    .child(div().h(px(8.0))),
+            )
+            .child(
+                div()
+                    .w(px(17.0))
+                    .h(px(15.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(fg)
+                    .bg(palm_bg)
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(3.0))
+                    .px(px(3.0))
+                    .child(div().w_full().h(px(1.5)).bg(curled))
+                    .child(div().w_full().h(px(1.5)).bg(curled)),
+            )
+            .into_any_element(),
+        GesturePoseDiagram::ShakaCall => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(px(2.0))
+                    .child(bar(4.5, 14.0, fg))
+                    .child(bar(3.0, 4.0, curled))
+                    .child(bar(3.0, 4.0, curled))
+                    .child(bar(3.0, 4.0, curled))
+                    .child(bar(4.0, 14.0, fg)),
+            )
+            .child(
+                div()
+                    .w(px(24.0))
+                    .h(px(11.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(fg)
+                    .bg(palm_bg),
+            )
+            .into_any_element(),
+    };
+
+    div()
+        .flex_shrink_0()
+        .w(px(44.0))
+        .h(px(44.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(Radius::SM))
+        .border_1()
+        .border_color(tile_border)
+        .bg(tile_bg)
+        .child(glyph)
+        .into_any_element()
+}
+
+/// Hand gesture toggle and collapsible 4-pose visual reference inside Labs.
 pub fn hand_gesture_guide_card(state: &AppState) -> AnyElement {
     hand_gesture_guide_card_with_ui(state, true, None, None)
 }
@@ -1832,65 +2364,74 @@ fn hand_gesture_guide_card_with_ui(
             match gesture {
                 phonecam_media::HandGesture::OpenPalm => chip("Open Palm detected", Tone::Ok),
                 phonecam_media::HandGesture::PeaceV => chip("V-Sign detected", Tone::Ok),
-                phonecam_media::HandGesture::ShakaCall | phonecam_media::HandGesture::ThumbsUp => {
-                    chip("Reset detected", Tone::Ok)
-                }
-                _ => chip("Active (3 gestures)", Tone::Ok),
+                phonecam_media::HandGesture::ThumbsUp => chip("Thumbs Up detected", Tone::Ok),
+                phonecam_media::HandGesture::ShakaCall => chip("Shaka detected", Tone::Ok),
+                _ => chip("Active (4 poses)", Tone::Ok),
             }
         } else {
-            chip("Active (3 gestures)", Tone::Ok)
+            chip("Active (4 poses)", Tone::Ok)
         }
     } else {
         chip("Experimental", Tone::Neutral)
     };
 
-    let master_toggle = Toggle::new("Hand Gestures (Experimental)", gestures_enabled)
+    let master_toggle = Toggle::new("Enable Hand Gestures", gestures_enabled)
         .id("labs-hand-gestures")
         .focus_with(focus.as_deref_mut(), "labs-hand-gestures")
         .detail(Some(if gestures_enabled {
-            "0.5s hold · Palm Lock | Peace 2.0x | Shaka/Thumbs Reset"
+            "Hold 0.5s · 1.5s cooldown · Palm Lock | Peace 2.0x | Thumbs/Shaka Reset"
         } else {
-            "Off · Hold gesture clearly for 0.5s when enabled"
+            "Off · Hold a clear pose for 0.5s when enabled"
         }))
         .on_change(|enabled, _window, _cx| push_effect(SideEffect::SetHandGestures(enabled)))
         .into_element();
 
     struct GestureInfo {
-        badge: &'static str,
+        diagram: GesturePoseDiagram,
         name: &'static str,
+        pose_instruction: &'static str,
+        pose_detail: &'static str,
         action: &'static str,
-        how_to: &'static str,
-        camera_effect: &'static str,
-        gestures: &'static [phonecam_media::HandGesture],
+        requires_auto_framing: bool,
+        gesture: phonecam_media::HandGesture,
     }
 
     let gesture_catalog = [
         GestureInfo {
-            badge: "5F",
+            diagram: GesturePoseDiagram::OpenPalm,
             name: "Open Palm",
-            action: "Lock / Unlock Tracking",
-            how_to: "Hold an open palm facing camera for 0.5s with all 5 fingers spread.",
-            camera_effect: "Pauses or resumes face tracking. When locked, framing stays fixed even if you move.",
-            gestures: &[phonecam_media::HandGesture::OpenPalm],
+            pose_instruction: "Open 5 fingers upright away from face",
+            pose_detail: "Spread all 5 fingers facing the lens at chest or shoulder height.",
+            action: "Lock / Unlock Auto-Framing",
+            requires_auto_framing: true,
+            gesture: phonecam_media::HandGesture::OpenPalm,
         },
         GestureInfo {
-            badge: "V",
+            diagram: GesturePoseDiagram::PeaceV,
             name: "Peace / V-Sign",
-            action: "Toggle 2.0x Zoom",
-            how_to: "Hold index and middle fingers in a clear V-sign for 0.5s.",
-            camera_effect: "Smoothly switches framing zoom between 1.0x wide-angle and 2.0x zoomed punch-in.",
-            gestures: &[phonecam_media::HandGesture::PeaceV],
+            pose_instruction: "2-finger V-sign with clear gap",
+            pose_detail: "Raise index and middle fingers apart; curl thumb, ring, and pinky.",
+            action: "Toggle Zoom (1.0x <-> 2.0x)",
+            requires_auto_framing: false,
+            gesture: phonecam_media::HandGesture::PeaceV,
         },
         GestureInfo {
-            badge: "RST",
-            name: "Shaka / Thumbs Up",
+            diagram: GesturePoseDiagram::ThumbsUp,
+            name: "Thumbs Up",
+            pose_instruction: "Closed fist with thumb straight up",
+            pose_detail: "Keep fingers curled into a compact fist with thumb upright on the side.",
             action: "Reset Framing & Zoom (1.0x)",
-            how_to: "Hold a Shaka or Thumbs Up gesture clearly for 0.5s.",
-            camera_effect: "Resets digital zoom to 1.0x and recenters Auto-Framing to the default center.",
-            gestures: &[
-                phonecam_media::HandGesture::ShakaCall,
-                phonecam_media::HandGesture::ThumbsUp,
-            ],
+            requires_auto_framing: false,
+            gesture: phonecam_media::HandGesture::ThumbsUp,
+        },
+        GestureInfo {
+            diagram: GesturePoseDiagram::ShakaCall,
+            name: "Shaka / Hang Loose",
+            pose_instruction: "Thumb + pinky extended",
+            pose_detail: "Extend thumb and pinky outward on opposite sides; curl middle 3 fingers.",
+            action: "Reset Framing & Zoom (1.0x)",
+            requires_auto_framing: false,
+            gesture: phonecam_media::HandGesture::ShakaCall,
         },
     ];
 
@@ -1902,16 +2443,8 @@ fn hand_gesture_guide_card_with_ui(
         .gap(px(Space::SM))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(Space::SM))
-                .child(master_toggle)
-                .child(active_status_chip),
-        )
-        .child(
-            div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1919,11 +2452,35 @@ fn hand_gesture_guide_card_with_ui(
                 .gap(px(Space::SM))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .font(Fonts::sans())
+                        .text_size(px(Type::TWO_SM))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(Text::BODY)
+                        .child("Hand Gestures"),
+                )
+                .child(active_status_chip),
+        )
+        .child(master_toggle)
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(Space::SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .font(Fonts::sans())
                         .text_size(px(Type::XS))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(Text::BODY)
-                        .child("Supported gestures (3)"),
+                        .child("Supported gestures (4)"),
                 )
                 .child(
                     Button::ghost(if ref_expanded {
@@ -1946,19 +2503,20 @@ fn hand_gesture_guide_card_with_ui(
             let is_detected = gestures_enabled
                 && state
                     .active_gesture
-                    .is_some_and(|active| item.gestures.contains(&active));
+                    .is_some_and(|active| active == item.gesture);
             let border_color = if is_detected {
                 Tone::Ok.border()
             } else {
-                SHELL.border.alpha(0.35)
+                SHELL.border.alpha(0.45)
             };
             let bg_color = if is_detected {
                 Tone::Ok.fill()
             } else {
                 SHELL.recessed
             };
+            let framing_off_note = item.requires_auto_framing && !state.settings.auto_framing;
 
-            div()
+            let mut card = div()
                 .w_full()
                 .min_w(px(0.0))
                 .flex()
@@ -1968,98 +2526,111 @@ fn hand_gesture_guide_card_with_ui(
                 .border_color(border_color)
                 .bg(bg_color)
                 .p(px(Space::MD))
-                .gap(px(Space::XS))
+                .gap(px(Space::SM))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
                         .w_full()
                         .min_w(px(0.0))
-                        .gap(px(Space::SM))
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(Space::MD))
+                        .child(gesture_pose_diagram(item.diagram, is_detected))
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(Space::SM))
-                                .min_w(px(0.0))
                                 .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
                                 .child(
                                     div()
-                                        .flex_shrink_0()
-                                        .w(px(30.0))
-                                        .h(px(24.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(Radius::SM))
-                                        .border_1()
-                                        .border_color(SHELL.border.alpha(0.6))
-                                        .bg(SHELL.control)
-                                        .font(numeric_font(Fonts::MONO))
-                                        .text_size(px(Type::TWO_XS))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(Accent::HOVER)
-                                        .child(item.badge),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
+                                        .w_full()
                                         .min_w(px(0.0))
-                                        .flex_1()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(Space::SM))
                                         .child(
                                             div()
-                                                .w_full()
+                                                .flex_1()
+                                                .min_w(px(0.0))
                                                 .font(Fonts::sans())
                                                 .text_size(px(Type::TWO_SM))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(Text::HEADING)
                                                 .child(item.name),
                                         )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .font(Fonts::sans())
-                                                .text_size(px(Type::XS))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(Accent::HOVER)
-                                                .child(item.action),
-                                        ),
+                                        .child(if is_detected {
+                                            chip("Detected", Tone::Ok)
+                                        } else if gestures_enabled {
+                                            chip("Ready", Tone::Neutral)
+                                        } else {
+                                            chip("Off", Tone::Neutral)
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .font(Fonts::sans())
+                                        .text_size(px(Type::XS))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(Accent::HOVER)
+                                        .child(item.action),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .font(Fonts::mono())
+                                        .text_size(px(Type::TWO_XS))
+                                        .text_color(Text::MUTED)
+                                        .child("Hold 0.5s · Cooldown 1.5s"),
                                 ),
-                        )
-                        .child(div().flex_shrink_0().child(if is_detected {
-                            chip("Detected", Tone::Ok)
-                        } else if gestures_enabled {
-                            chip("Ready", Tone::Neutral)
-                        } else {
-                            chip("Off", Tone::Neutral)
-                        })),
+                        ),
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .font(Fonts::sans())
                         .text_size(px(Type::XS))
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .line_height(px(Type::LINE_XS))
-                        .text_color(Text::BODY)
-                        .child(format!("How: {}", item.how_to)),
+                        .text_color(Text::PRIMARY)
+                        .child(item.pose_instruction),
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .font(Fonts::sans())
                         .text_size(px(Type::XS))
                         .line_height(px(Type::LINE_XS))
                         .text_color(Text::MUTED)
-                        .child(format!("Effect: {}", item.camera_effect)),
-                )
-                .into_any_element()
+                        .child(item.pose_detail),
+                );
+
+            if framing_off_note {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .font(Fonts::sans())
+                        .text_size(px(Type::TWO_XS))
+                        .text_color(Status::WARN)
+                        .child("Note: Turn Auto-Framing ON above to lock/unlock face tracking."),
+                );
+            }
+
+            card.into_any_element()
         });
 
         container = container
             .child(prose(
-                "Hold a gesture clearly in front of the camera for 0.5s to trigger (1.5s cooldown between triggers).",
+                "Hold any pose steady in frame for 0.5s until the stage progress bar fills (1.5s cooldown between triggers).",
             ))
             .child(
                 div()
@@ -2069,7 +2640,10 @@ fn hand_gesture_guide_card_with_ui(
                     .w_full()
                     .min_w(px(0.0))
                     .children(gesture_cards),
-            );
+            )
+            .child(prose(
+                "Tips: Use good front lighting, stay 0.4-1.2m from the camera, and keep your hand clear of your face.",
+            ));
     }
 
     container.into_any_element()
@@ -2288,13 +2862,27 @@ pub fn capture_panel_with_ui(
             }
         });
 
+    let selected_res_fps_cap =
+        selected_cam.and_then(|cam| selected_res_max_fps(cam, &state.settings.resolution));
+    let camera_supports_60 = selected_cam
+        .map(|cam| {
+            if !cam.resolution_max_fps.is_empty() {
+                highest_60fps_resolution_label(cam).is_some()
+            } else {
+                cam.fps.iter().any(|&f| f >= 60)
+            }
+        })
+        .unwrap_or(true);
+    let allow_60_for_selection = match selected_res_fps_cap {
+        Some(cap) => cap >= 60,
+        None => camera_supports_60,
+    };
     let fps_options = fps_presets(
         selected_cam.map(|c| c.fps.as_slice()).unwrap_or(&[]),
         current_fps_opt,
+        allow_60_for_selection,
     );
-    let selected_res_fps_cap =
-        selected_cam.and_then(|cam| selected_res_max_fps(cam, &state.settings.resolution));
-    let fps_60_unsupported = selected_res_fps_cap.is_some_and(|cap| cap < 60);
+    let fps_60_unsupported = !allow_60_for_selection;
     let fps_mismatch = phone.and_then(|p| {
         if p.actual_fps > 0 {
             if let Some(req) = current_fps_opt {
@@ -2326,12 +2914,30 @@ pub fn capture_panel_with_ui(
         let max_at_60 = selected_cam.and_then(highest_60fps_resolution_label);
         Some(SharedString::from(match max_at_60 {
             Some(tier) => format!("60 fps requires {tier} or lower on this lens."),
-            None => format!(
-                "This lens supports up to {} fps at {}.",
-                selected_res_fps_cap.unwrap_or(30),
-                resolution_label_of(&state.settings.resolution)
-            ),
+            None => {
+                let cap = selected_res_fps_cap.unwrap_or_else(|| {
+                    selected_cam
+                        .and_then(|c| c.fps.iter().copied().max())
+                        .unwrap_or(30)
+                });
+                if state.settings.resolution == "auto" {
+                    format!("This lens supports up to {cap} fps.")
+                } else {
+                    format!(
+                        "This lens supports up to {cap} fps at {}.",
+                        resolution_label_of(&state.settings.resolution)
+                    )
+                }
+            }
         }))
+    } else if state.settings.resolution == "auto" && current_fps_opt == Some(60) {
+        selected_cam
+            .and_then(highest_60fps_resolution_label)
+            .map(|tier| {
+                SharedString::from(format!(
+                    "With Auto resolution and 60 fps, PhoneCam targets {tier} or lower when needed."
+                ))
+            })
     } else {
         None
     };
@@ -2445,6 +3051,11 @@ pub fn capture_panel_with_ui(
     if let Some((req, actual)) = fps_mismatch {
         fps_control = fps_control.child(div().flex().flex_row().child(chip(
             format!("Requested {req} · Active {actual}"),
+            Tone::Warn,
+        )));
+    } else if fps_60_unsupported && current_fps_opt == Some(60) {
+        fps_control = fps_control.child(div().flex().flex_row().child(chip(
+            "60 fps unsupported at current resolution · select 30 fps",
             Tone::Warn,
         )));
     }
@@ -3081,6 +3692,8 @@ pub fn capture_panel_with_ui(
 
     let toggle_labs_cb = callbacks.on_toggle_labs.clone();
     let labs_header = div()
+        .w_full()
+        .min_w(px(0.0))
         .flex()
         .flex_row()
         .items_center()
@@ -3088,6 +3701,8 @@ pub fn capture_panel_with_ui(
         .gap(px(Space::SM))
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .flex_wrap()
@@ -3105,18 +3720,20 @@ pub fn capture_panel_with_ui(
                 .children(ml_status_badge),
         )
         .child(
-            Button::ghost(if ui.labs_expanded {
-                "Collapse"
-            } else {
-                "Expand"
-            })
-            .id("labs-expand-toggle")
-            .focus_with(focus.as_deref_mut(), "labs-expand-toggle")
-            .on_click(move |window, cx| {
-                if let Some(ref cb) = toggle_labs_cb {
-                    cb(window, cx);
-                }
-            }),
+            div().flex_shrink_0().child(
+                Button::ghost(if ui.labs_expanded {
+                    "Collapse"
+                } else {
+                    "Expand"
+                })
+                .id("labs-expand-toggle")
+                .focus_with(focus.as_deref_mut(), "labs-expand-toggle")
+                .on_click(move |window, cx| {
+                    if let Some(ref cb) = toggle_labs_cb {
+                        cb(window, cx);
+                    }
+                }),
+            ),
         );
 
     let mut labs_children: Vec<AnyElement> = vec![labs_header.into_any_element()];
@@ -3140,6 +3757,8 @@ pub fn capture_panel_with_ui(
         };
 
         let mut lut_actions = div()
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_row()
             .flex_wrap()
@@ -3153,7 +3772,7 @@ pub fn capture_panel_with_ui(
             );
         if let Some(name) = custom_lut {
             lut_actions = lut_actions
-                .child(chip(name.to_string(), Tone::Accent))
+                .child(chip_truncated(name.to_string(), Tone::Accent, 168.0))
                 .child(
                     Button::ghost("Clear")
                         .id("labs-clear-cube-lut")
@@ -3166,11 +3785,15 @@ pub fn capture_panel_with_ui(
             "Color LUT Filter",
             Some(lut_hint),
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_col()
                 .gap(px(Space::SM))
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .flex()
                         .flex_row()
                         .flex_wrap()
@@ -3189,12 +3812,17 @@ pub fn capture_panel_with_ui(
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(Space::SM))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .font(Fonts::sans())
                                 .text_size(px(Type::XS))
                                 .text_color(Text::MUTED)
@@ -3202,6 +3830,7 @@ pub fn capture_panel_with_ui(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .font(numeric_font(Fonts::MONO))
                                 .text_size(px(Type::XS))
                                 .text_color(if lut_active {
@@ -3240,6 +3869,8 @@ pub fn capture_panel_with_ui(
                 .into(),
             ),
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_col()
                 .gap(px(Space::SM))
@@ -3268,6 +3899,8 @@ pub fn capture_panel_with_ui(
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .flex()
                         .flex_row()
                         .flex_wrap()
@@ -3323,6 +3956,8 @@ pub fn capture_panel_with_ui(
                 .into(),
             ),
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_col()
                 .gap(px(Space::SM))
@@ -3374,51 +4009,67 @@ pub fn capture_panel_with_ui(
             Some(dev) => dev.to_string().into(),
         };
 
-        let mut audio_content = div().flex().flex_col().gap(px(Space::SM)).child(
-            Toggle::new("Audio Monitor & Output", audio_stream_enabled)
-                .id("labs-audio-monitor")
-                .focus_with(focus.as_deref_mut(), "labs-audio-monitor")
-                .detail(Some(if audio_stream_enabled {
-                    if selected_audio_out.is_some() {
-                        "Streaming & Playing"
+        let mut audio_content = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(Space::SM))
+            .child(
+                Toggle::new("Audio Monitor & Output", audio_stream_enabled)
+                    .id("labs-audio-monitor")
+                    .focus_with(focus.as_deref_mut(), "labs-audio-monitor")
+                    .detail(Some(if audio_stream_enabled {
+                        if selected_audio_out.is_some() {
+                            "Streaming & Playing"
+                        } else {
+                            "Monitoring (VU only)"
+                        }
                     } else {
-                        "Monitoring (VU only)"
-                    }
-                } else {
-                    "Off"
-                }))
-                .on_change(|enabled, _window, _cx| push_effect(SideEffect::SetAudioStream(enabled)))
-                .into_element(),
-        );
+                        "Off"
+                    }))
+                    .on_change(|enabled, _window, _cx| {
+                        push_effect(SideEffect::SetAudioStream(enabled))
+                    })
+                    .into_element(),
+            );
         if audio_stream_enabled {
             audio_content = audio_content.child(audio_vu_row(audio_level, true, "Input level"));
         }
 
-        let mut device_rows = div().flex().flex_col().gap(px(Space::XS)).child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(Space::XS))
-                .child(pill_button_compact(
-                    "audio-out-monitor-only",
-                    "Monitor only (VU meter)",
-                    selected_audio_out.is_none(),
-                    false,
-                    focus.as_deref_mut(),
-                    move |_window, _cx| push_effect(SideEffect::SetAudioOutputDevice(None)),
-                ))
-                .child(pill_button_compact(
-                    "audio-out-default",
-                    "Windows default",
-                    selected_audio_out == Some("default"),
-                    false,
-                    focus.as_deref_mut(),
-                    move |_window, _cx| {
-                        push_effect(SideEffect::SetAudioOutputDevice(Some("default".into())))
-                    },
-                )),
-        );
+        let mut device_rows = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(Space::XS))
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(Space::XS))
+                    .child(pill_button_compact(
+                        "audio-out-monitor-only",
+                        "Monitor only (VU meter)",
+                        selected_audio_out.is_none(),
+                        false,
+                        focus.as_deref_mut(),
+                        move |_window, _cx| push_effect(SideEffect::SetAudioOutputDevice(None)),
+                    ))
+                    .child(pill_button_compact(
+                        "audio-out-default",
+                        "Windows default",
+                        selected_audio_out == Some("default"),
+                        false,
+                        focus.as_deref_mut(),
+                        move |_window, _cx| {
+                            push_effect(SideEffect::SetAudioOutputDevice(Some("default".into())))
+                        },
+                    )),
+            );
 
         for (idx, dev_name) in state.available_audio_devices.iter().enumerate() {
             let is_selected = selected_audio_out == Some(dev_name.as_str());
@@ -3531,9 +4182,10 @@ pub fn capture_panel_with_ui(
     children.push(section("Labs", vec![well(labs_children)]));
 
     div()
+        .w_full()
+        .min_w(px(0.0))
         .flex()
         .flex_col()
-        .pb(px(Space::RAIL_BOTTOM))
         .child(panel.children(children))
         .into_any_element()
 }
@@ -4819,6 +5471,17 @@ pub fn software_updates_card(
 pub fn updates_modal(
     state: &AppState,
     on_close: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
+    focus: Option<&mut FocusContext<'_>>,
+) -> AnyElement {
+    updates_modal_with_scroll(state, None, on_close, focus)
+}
+
+/// Interactive Software Updates modal with optional `ScrollHandle` for the changelog
+/// viewport and top-aligned overflow scrolling on short windows.
+pub fn updates_modal_with_scroll(
+    state: &AppState,
+    changelog_scroll_handle: Option<&ScrollHandle>,
+    on_close: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
     mut focus: Option<&mut FocusContext<'_>>,
 ) -> AnyElement {
     let backdrop_close = on_close.clone();
@@ -4965,6 +5628,9 @@ pub fn updates_modal(
     let mut card = div()
         .w_full()
         .max_w(px(500.0))
+        .max_h_full()
+        .my_auto()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(14.0))
@@ -4975,6 +5641,7 @@ pub fn updates_modal(
         .p(px(20.0))
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -4989,8 +5656,8 @@ pub fn updates_modal(
                 )
                 .child(close_btn),
         )
-        .child(version_row)
-        .child(status_banner);
+        .child(div().flex_shrink_0().child(version_row))
+        .child(div().flex_shrink_0().child(status_banner));
 
     if let UpdateStatus::Available(info) = &state.update_status {
         let changelog_lines: Vec<AnyElement> = if info.changelog.trim().is_empty() {
@@ -4998,17 +5665,72 @@ pub fn updates_modal(
         } else {
             info.changelog
                 .lines()
-                .map(render_markdown_changelog_line)
+                .enumerate()
+                .map(|(idx, line)| render_markdown_changelog_line_indexed(idx, line))
                 .collect()
         };
 
+        let mut scroll_box = div()
+            .id("updates-changelog-scroll")
+            .w_full()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(96.0))
+            .max_h(px(260.0))
+            .gap(px(4.0))
+            .overflow_y_scroll()
+            .rounded(px(Radius::MD))
+            .border_1()
+            .border_color(SHELL.border)
+            .bg(SHELL.recessed)
+            .p(px(14.0))
+            .children(changelog_lines);
+
+        let mut changelog_scrollbar: Option<AnyElement> = None;
+        if let Some(handle) = changelog_scroll_handle {
+            scroll_box = scroll_box.track_scroll(handle);
+            let max_scroll_y = f32::from(handle.max_offset().height).max(0.0);
+            if max_scroll_y > 1.0 {
+                let scroll_y = (-f32::from(handle.offset().y)).clamp(0.0, max_scroll_y);
+                let thumb_ratio = (1.0 / (1.0 + max_scroll_y / 220.0)).clamp(0.16, 0.72);
+                let progress = (scroll_y / max_scroll_y).clamp(0.0, 1.0);
+                let top_ratio = progress * (1.0 - thumb_ratio);
+                changelog_scrollbar = Some(
+                    div()
+                        .absolute()
+                        .top(px(8.0))
+                        .bottom(px(8.0))
+                        .right(px(4.0))
+                        .w(px(4.0))
+                        .rounded(px(Radius::PILL))
+                        .bg(SHELL.border.alpha(0.35))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .right(px(0.0))
+                                .top(gpui::relative(top_ratio))
+                                .h(gpui::relative(thumb_ratio))
+                                .rounded(px(Radius::PILL))
+                                .bg(SHELL.control_border.alpha(0.85)),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
         card = card.child(
             div()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .font(Fonts::sans())
                         .text_size(px(Type::XS))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -5017,24 +5739,22 @@ pub fn updates_modal(
                 )
                 .child(
                     div()
-                        .id("updates-changelog-scroll")
+                        .relative()
+                        .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
-                        .max_h(px(220.0))
-                        .overflow_y_scroll()
-                        .rounded(px(Radius::MD))
-                        .border_1()
-                        .border_color(SHELL.border)
-                        .bg(SHELL.recessed)
-                        .p(px(14.0))
-                        .children(changelog_lines),
+                        .flex_1()
+                        .min_h(px(96.0))
+                        .max_h(px(260.0))
+                        .child(scroll_box)
+                        .children(changelog_scrollbar),
                 ),
         );
     }
 
     let is_checking = matches!(state.update_status, UpdateStatus::Checking);
     let mut footer = div()
+        .flex_shrink_0()
         .flex()
         .flex_row()
         .flex_wrap()
@@ -5077,8 +5797,9 @@ pub fn updates_modal(
         .absolute()
         .inset_0()
         .flex()
+        .flex_col()
         .items_center()
-        .justify_center()
+        .overflow_y_scroll()
         .bg(gpui::hsla(0.0, 0.0, 0.0, 0.68))
         .p(px(24.0))
         .on_mouse_down(gpui::MouseButton::Left, move |_ev, window, cx| {
@@ -5383,13 +6104,28 @@ fn preferences_panel_with_focus(
                 state.settings.minimize_to_tray,
             )
             .id("prefs-minimize-to-tray")
-            .focus_with(focus, "prefs-minimize-to-tray")
+            .focus_with(focus.as_deref_mut(), "prefs-minimize-to-tray")
             .detail(Some(if state.settings.minimize_to_tray {
                 "Keeps Virtual Camera in tray"
             } else {
                 "Tray background preference off"
             }))
             .on_change(|val, _window, _cx| push_effect(SideEffect::SetMinimizeToTray(val)))
+            .into_element(),
+        )
+        .child(
+            Toggle::new(
+                "Show debug console (CMD)",
+                state.settings.show_debug_console,
+            )
+            .id("prefs-debug-console")
+            .focus_with(focus, "prefs-debug-console")
+            .detail(Some(if state.settings.show_debug_console {
+                "Debug console window open (close via this toggle; logs also saved to desktop.log)"
+            } else {
+                "Hidden by default (logs still saved to desktop.log)"
+            }))
+            .on_change(|val, _window, _cx| push_effect(SideEffect::SetDebugConsole(val)))
             .into_element(),
         )
         .child(
@@ -5619,7 +6355,150 @@ fn pill_button_compact(
     el.into_any_element()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InlineMdKind {
+    Bold,
+    Code,
+    Link(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlineMdSpan {
+    pub range: std::ops::Range<usize>,
+    pub kind: InlineMdKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedInlineMarkdown {
+    pub plain: String,
+    pub spans: Vec<InlineMdSpan>,
+}
+
+fn open_markdown_url_effect(url: &str) -> SideEffect {
+    if url.starts_with("https://github.com/primahagantha/phonecam") {
+        SideEffect::OpenUpdateUrl(url.to_string())
+    } else {
+        SideEffect::OpenExternalUrl(url.to_string())
+    }
+}
+
+/// Parses inline Markdown (`**bold**`, `` `code` ``, `[text](url)`, and bare `https://...` URLs)
+/// into plain text plus sorted, non-overlapping byte-range spans compatible with GPUI `StyledText`.
+pub(crate) fn parse_inline_markdown(text: &str) -> ParsedInlineMarkdown {
+    let mut plain = String::with_capacity(text.len());
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+
+    while i < text.len() {
+        let rest = &text[i..];
+
+        // 1. Markdown link: [label](https://...)
+        if let Some(after_open_bracket) = rest.strip_prefix('[') {
+            if let Some(close_bracket) = after_open_bracket.find(']') {
+                let after_bracket = &after_open_bracket[close_bracket + 1..];
+                if let Some(after_open_paren) = after_bracket.strip_prefix('(') {
+                    if let Some(close_paren) = after_open_paren.find(')') {
+                        let label = &after_open_bracket[..close_bracket];
+                        let url = after_open_paren[..close_paren].trim();
+                        if !label.is_empty()
+                            && (url.starts_with("https://") || url.starts_with("http://"))
+                        {
+                            let start = plain.len();
+                            plain.push_str(label);
+                            let end = plain.len();
+                            spans.push(InlineMdSpan {
+                                range: start..end,
+                                kind: InlineMdKind::Link(url.to_string()),
+                            });
+                            i += 1 + close_bracket + 1 + 1 + close_paren + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Inline code: `code`
+        if let Some(after_open_tick) = rest.strip_prefix('`') {
+            if let Some(end_tick) = after_open_tick.find('`') {
+                let code_part = &after_open_tick[..end_tick];
+                if !code_part.is_empty() {
+                    let start = plain.len();
+                    plain.push_str(code_part);
+                    let end = plain.len();
+                    spans.push(InlineMdSpan {
+                        range: start..end,
+                        kind: InlineMdKind::Code,
+                    });
+                    i += 1 + end_tick + 1;
+                    continue;
+                }
+            }
+        }
+
+        // 3. Bold: **text**
+        if let Some(after_open_bold) = rest.strip_prefix("**") {
+            if let Some(end_bold) = after_open_bold.find("**") {
+                let bold_part = &after_open_bold[..end_bold];
+                if !bold_part.is_empty() {
+                    let start = plain.len();
+                    plain.push_str(bold_part);
+                    let end = plain.len();
+                    spans.push(InlineMdSpan {
+                        range: start..end,
+                        kind: InlineMdKind::Bold,
+                    });
+                    i += 2 + end_bold + 2;
+                    continue;
+                }
+            }
+        }
+
+        // 4. Bare URL: https://... or http://...
+        let prev_is_alnum = i > 0
+            && text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+        if !prev_is_alnum && (rest.starts_with("https://") || rest.starts_with("http://")) {
+            let raw_len = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')' | ']')
+                })
+                .unwrap_or(rest.len());
+            let raw_url = &rest[..raw_len];
+            let trimmed_url = raw_url.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            let min_len = if trimmed_url.starts_with("https://") {
+                "https://".len()
+            } else {
+                "http://".len()
+            };
+            if trimmed_url.len() > min_len {
+                let start = plain.len();
+                plain.push_str(trimmed_url);
+                let end = plain.len();
+                spans.push(InlineMdSpan {
+                    range: start..end,
+                    kind: InlineMdKind::Link(trimmed_url.to_string()),
+                });
+                i += trimmed_url.len();
+                continue;
+            }
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            plain.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    ParsedInlineMarkdown { plain, spans }
+}
+
 /// Parses inline `**bold**` spans into `(text, is_bold)` segments.
+#[allow(dead_code)]
 pub(crate) fn parse_inline_bold(text: &str) -> Vec<(String, bool)> {
     let mut spans = Vec::new();
     let mut rest = text;
@@ -5647,69 +6526,189 @@ pub(crate) fn parse_inline_bold(text: &str) -> Vec<(String, bool)> {
     spans
 }
 
-fn render_inline_markdown_runs(text: &str, base_color: Hsla) -> AnyElement {
-    let spans = parse_inline_bold(text);
-    if spans.len() <= 1 && spans.first().is_none_or(|(_, bold)| !bold) {
+fn render_inline_markdown_with_style(
+    text: &str,
+    base_color: Hsla,
+    text_size: f32,
+    line_height: f32,
+    base_weight: gpui::FontWeight,
+    elem_id: String,
+) -> AnyElement {
+    let parsed = parse_inline_markdown(text);
+    if parsed.spans.is_empty() {
         return div()
+            .w_full()
+            .min_w(px(0.0))
             .font(Fonts::sans())
-            .text_size(px(Type::XS))
-            .line_height(px(Type::LINE_XS))
+            .text_size(px(text_size))
+            .line_height(px(line_height))
+            .font_weight(base_weight)
             .text_color(base_color)
-            .child(text.to_string())
+            .child(parsed.plain)
             .into_any_element();
     }
+
+    let mut highlights: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> =
+        Vec::with_capacity(parsed.spans.len());
+    let mut link_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut link_urls: Vec<String> = Vec::new();
+
+    for span in parsed.spans {
+        let style = match span.kind {
+            InlineMdKind::Bold => gpui::HighlightStyle {
+                color: Some(Text::PRIMARY),
+                font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+            InlineMdKind::Code => gpui::HighlightStyle {
+                color: Some(Accent::HOVER),
+                font_weight: Some(gpui::FontWeight::MEDIUM),
+                background_color: Some(SHELL.panel_elevated),
+                ..Default::default()
+            },
+            InlineMdKind::Link(url) => {
+                link_ranges.push(span.range.clone());
+                link_urls.push(url);
+                gpui::HighlightStyle {
+                    color: Some(Accent::HOVER),
+                    underline: Some(gpui::UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(Accent::HOVER),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                }
+            }
+        };
+        highlights.push((span.range, style));
+    }
+
+    let styled = gpui::StyledText::new(parsed.plain).with_highlights(highlights);
+    let inner: AnyElement = if link_ranges.is_empty() {
+        styled.into_any_element()
+    } else {
+        gpui::InteractiveText::new(gpui::ElementId::Name(SharedString::from(elem_id)), styled)
+            .on_click(link_ranges, move |idx, _window, _cx| {
+                if let Some(url) = link_urls.get(idx) {
+                    push_effect(open_markdown_url_effect(url));
+                }
+            })
+            .into_any_element()
+    };
+
     div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_baseline()
-        .children(spans.into_iter().map(|(chunk, bold)| {
-            div()
-                .font(Fonts::sans())
-                .text_size(px(Type::XS))
-                .line_height(px(Type::LINE_XS))
-                .font_weight(if bold {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::NORMAL
-                })
-                .text_color(if bold { Text::PRIMARY } else { base_color })
-                .child(chunk)
-        }))
+        .w_full()
+        .min_w(px(0.0))
+        .font(Fonts::sans())
+        .text_size(px(text_size))
+        .line_height(px(line_height))
+        .font_weight(base_weight)
+        .text_color(base_color)
+        .child(inner)
         .into_any_element()
 }
 
-/// Renders one line of GitHub Release Markdown (`#`/`##`/`###`, `- `/`• `, `**bold**`).
+/// Renders one line of GitHub Release Markdown (`#`..`####`, indented `-`/`*`/`•`,
+/// numbered lists `1.`, `---` dividers, `**bold**`, `` `code` ``, and clickable links).
+#[allow(dead_code)]
 pub(crate) fn render_markdown_changelog_line(line: &str) -> AnyElement {
+    render_markdown_changelog_line_indexed(0, line)
+}
+
+pub(crate) fn render_markdown_changelog_line_indexed(line_idx: usize, line: &str) -> AnyElement {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return div().h(px(4.0)).into_any_element();
     }
-    if let Some(heading) = trimmed
-        .strip_prefix("### ")
-        .or_else(|| trimmed.strip_prefix("## "))
-        .or_else(|| trimmed.strip_prefix("# "))
+
+    // Horizontal rule (`---`, `***`, `___`)
+    let no_spaces: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if no_spaces.len() >= 3
+        && (no_spaces.chars().all(|c| c == '-')
+            || no_spaces.chars().all(|c| c == '*')
+            || no_spaces.chars().all(|c| c == '_'))
     {
         return div()
-            .pt(px(4.0))
-            .font(Fonts::sans())
-            .text_size(px(Type::TWO_SM))
-            .line_height(px(Type::LINE_TWO_SM))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(Text::PRIMARY)
-            .child(heading.trim().to_string())
+            .w_full()
+            .h(px(1.0))
+            .my(px(4.0))
+            .bg(SHELL.border.alpha(0.65))
             .into_any_element();
     }
+
+    // Headings (`#` .. `####`, with or without a space after `#`)
+    let hash_count = trimmed.chars().take_while(|&c| c == '#').count();
+    if (1..=4).contains(&hash_count) {
+        let heading_body = trimmed[hash_count..].trim();
+        if !heading_body.is_empty() {
+            let (text_size, line_height, weight, color, top_pad) = match hash_count {
+                1 => (
+                    Type::TITLE,
+                    Type::LINE_TITLE,
+                    gpui::FontWeight::BOLD,
+                    Text::PRIMARY,
+                    6.0,
+                ),
+                2 => (
+                    Type::TWO_SM,
+                    Type::LINE_TWO_SM,
+                    gpui::FontWeight::SEMIBOLD,
+                    Text::PRIMARY,
+                    5.0,
+                ),
+                3 => (
+                    Type::TWO_SM,
+                    Type::LINE_TWO_SM,
+                    gpui::FontWeight::SEMIBOLD,
+                    Text::HEADING,
+                    4.0,
+                ),
+                _ => (
+                    Type::XS,
+                    Type::LINE_XS,
+                    gpui::FontWeight::SEMIBOLD,
+                    Text::HEADING,
+                    3.0,
+                ),
+            };
+            return div()
+                .w_full()
+                .min_w(px(0.0))
+                .pt(px(top_pad))
+                .child(render_inline_markdown_with_style(
+                    heading_body,
+                    color,
+                    text_size,
+                    line_height,
+                    weight,
+                    format!("changelog-h-{line_idx}"),
+                ))
+                .into_any_element();
+        }
+    }
+
+    let leading_cols = line
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .map(|c| if c == '\t' { 2 } else { 1 })
+        .sum::<usize>();
+    let indent_level = (leading_cols / 2).min(3);
+    let indent_px = 4.0 + (indent_level as f32) * 14.0;
+
+    // Bulleted list (`- `, `* `, `• `)
     if let Some(bullet) = trimmed
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("• "))
     {
         return div()
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .flex_row()
             .items_start()
             .gap(px(Space::SM))
-            .pl(px(4.0))
+            .pl(px(indent_px))
             .child(
                 div()
                     .flex_shrink_0()
@@ -5717,17 +6716,71 @@ pub(crate) fn render_markdown_changelog_line(line: &str) -> AnyElement {
                     .text_size(px(Type::XS))
                     .line_height(px(Type::LINE_XS))
                     .text_color(Accent::HOVER)
-                    .child("•"),
+                    .child(if indent_level == 0 { "•" } else { "◦" }),
             )
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .child(render_inline_markdown_runs(bullet.trim(), Text::BODY)),
+                    .child(render_inline_markdown_with_style(
+                        bullet.trim(),
+                        Text::BODY,
+                        Type::XS,
+                        Type::LINE_XS,
+                        gpui::FontWeight::NORMAL,
+                        format!("changelog-li-{line_idx}"),
+                    )),
             )
             .into_any_element();
     }
-    render_inline_markdown_runs(trimmed, Text::BODY)
+
+    // Numbered list (`1. `, `2. `, ...)
+    let digit_len = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digit_len > 0 && trimmed[digit_len..].starts_with(". ") {
+        let num_marker = &trimmed[..digit_len + 1];
+        let item_body = trimmed[digit_len + 2..].trim();
+        return div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(Space::SM))
+            .pl(px(indent_px))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font(numeric_font(Fonts::SANS))
+                    .text_size(px(Type::XS))
+                    .line_height(px(Type::LINE_XS))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(Accent::HOVER)
+                    .child(num_marker.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(render_inline_markdown_with_style(
+                        item_body,
+                        Text::BODY,
+                        Type::XS,
+                        Type::LINE_XS,
+                        gpui::FontWeight::NORMAL,
+                        format!("changelog-ol-{line_idx}"),
+                    )),
+            )
+            .into_any_element();
+    }
+
+    render_inline_markdown_with_style(
+        trimmed,
+        Text::BODY,
+        Type::XS,
+        Type::LINE_XS,
+        gpui::FontWeight::NORMAL,
+        format!("changelog-p-{line_idx}"),
+    )
 }
 
 /// Standard resolution tiers ordered highest-to-lowest for capability summaries.
@@ -6013,14 +7066,21 @@ fn resolution_presets(camera_resolutions: &[String], current: &str) -> Vec<Strin
     out
 }
 
-fn fps_presets(camera_fps: &[u32], current: Option<u32>) -> Vec<Option<u32>> {
+fn fps_presets(camera_fps: &[u32], current: Option<u32>, allow_60: bool) -> Vec<Option<u32>> {
     let mut fixed: Vec<u32> = if camera_fps.is_empty() {
-        vec![15, 24, 30, 60]
+        if allow_60 {
+            vec![15, 24, 30, 60]
+        } else {
+            vec![15, 24, 30]
+        }
     } else {
-        camera_fps.to_vec()
+        camera_fps
+            .iter()
+            .copied()
+            .filter(|&f| allow_60 || f < 60)
+            .collect()
     };
-    // Always unlock 60 fps so the user can stream at high refresh rates
-    if !fixed.contains(&60) {
+    if allow_60 && !fixed.contains(&60) {
         fixed.push(60);
     }
     if let Some(f) = current {
@@ -6070,14 +7130,21 @@ mod tests {
 
     #[test]
     fn fps_presets_include_auto_and_sort_unique() {
-        let presets = fps_presets(&[60, 30, 15, 30], Some(24));
+        let presets = fps_presets(&[60, 30, 15, 30], Some(24), true);
         assert_eq!(presets, vec![None, Some(15), Some(24), Some(30), Some(60)]);
     }
 
     #[test]
-    fn fps_presets_always_unlocks_60_fps() {
-        let presets = fps_presets(&[30, 24], None);
-        assert_eq!(presets, vec![None, Some(24), Some(30), Some(60)]);
+    fn fps_presets_respects_allow_60_gate() {
+        let unlocked = fps_presets(&[30, 24], None, true);
+        assert_eq!(unlocked, vec![None, Some(24), Some(30), Some(60)]);
+
+        let gated = fps_presets(&[60, 30, 24], None, false);
+        assert_eq!(gated, vec![None, Some(24), Some(30)]);
+
+        // Current active 60 fps stays visible for feedback even if gated
+        let gated_active = fps_presets(&[60, 30, 24], Some(60), false);
+        assert_eq!(gated_active, vec![None, Some(24), Some(30), Some(60)]);
     }
 
     #[test]
@@ -6600,6 +7667,7 @@ mod tests {
                 show_preferences: false,
                 show_updates: false,
                 usb_help_expanded: false,
+                wireless_adb_expanded: false,
                 labs_expanded: false,
                 gesture_ref_expanded: false,
                 pending_zoom: None,
@@ -6613,6 +7681,7 @@ mod tests {
                 show_preferences: true,
                 show_updates: true,
                 usb_help_expanded: true,
+                wireless_adb_expanded: true,
                 labs_expanded: true,
                 gesture_ref_expanded: true,
                 pending_zoom: Some(2.0),
@@ -6778,7 +7847,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_changelog_parser_handles_headings_bullets_and_bold() {
+    fn markdown_changelog_parser_handles_headings_bullets_code_links_and_lists() {
         assert_eq!(
             parse_inline_bold("Added **3D LUTs** and **60 fps**"),
             vec![
@@ -6788,8 +7857,124 @@ mod tests {
                 ("60 fps".to_string(), true),
             ]
         );
-        let _h = render_markdown_changelog_line("### Highlights");
-        let _b = render_markdown_changelog_line("- **Fast** local AI bokeh");
+
+        let parsed = parse_inline_markdown(
+            "Added `openh264` **LUT** via [Release Notes](https://github.com/primahagantha/phonecam/releases) and https://example.com/docs.",
+        );
+        assert_eq!(
+            parsed.plain,
+            "Added openh264 LUT via Release Notes and https://example.com/docs."
+        );
+        assert_eq!(parsed.spans.len(), 4);
+        assert_eq!(parsed.spans[0].kind, InlineMdKind::Code);
+        assert_eq!(&parsed.plain[parsed.spans[0].range.clone()], "openh264");
+        assert_eq!(parsed.spans[1].kind, InlineMdKind::Bold);
+        assert_eq!(&parsed.plain[parsed.spans[1].range.clone()], "LUT");
+        assert_eq!(
+            parsed.spans[2].kind,
+            InlineMdKind::Link("https://github.com/primahagantha/phonecam/releases".into())
+        );
+        assert_eq!(
+            &parsed.plain[parsed.spans[2].range.clone()],
+            "Release Notes"
+        );
+        assert_eq!(
+            parsed.spans[3].kind,
+            InlineMdKind::Link("https://example.com/docs".into())
+        );
+        // Verify sorted, non-overlapping spans
+        for pair in parsed.spans.windows(2) {
+            assert!(pair[0].range.end <= pair[1].range.start);
+        }
+
+        let _h1 = render_markdown_changelog_line("# Major Release");
+        let _h3 = render_markdown_changelog_line("### Highlights with `code`");
+        let _h4 = render_markdown_changelog_line("####Subheading");
+        let _b = render_markdown_changelog_line("  - **Fast** local AI bokeh");
+        let _dot = render_markdown_changelog_line("• Bullet dot item");
+        let _ol = render_markdown_changelog_line("1. First numbered step");
+        let _hr = render_markdown_changelog_line("---");
         let _p = render_markdown_changelog_line("Plain text");
+    }
+
+    #[test]
+    fn wireless_adb_distinction_and_forwarding_isolation_work_correctly() {
+        let mut state = AppState::default();
+        let usb_ready = phonecam_protocol::AdbDevice {
+            serial: "R5CX12345".into(),
+            model: "SM_A346E".into(),
+            state: "device".into(),
+        };
+        let wireless_offline = phonecam_protocol::AdbDevice {
+            serial: "192.168.188.12:41451".into(),
+            model: "".into(),
+            state: "offline".into(),
+        };
+        let wireless_ready = phonecam_protocol::AdbDevice {
+            serial: "192.168.188.12:38911".into(),
+            model: "SM_A346E".into(),
+            state: "device".into(),
+        };
+        let devices = vec![
+            usb_ready.clone(),
+            wireless_offline.clone(),
+            wireless_ready.clone(),
+        ];
+
+        // Even with forwarding=true, an offline device is NEVER treated as forwarded,
+        // and when active_forwarding_serial is set, ONLY that serial shows Close tunnel.
+        state.active_forwarding_serial = Some("R5CX12345".into());
+        assert!(is_device_actively_forwarded(
+            &state, &devices, true, &usb_ready
+        ));
+        assert!(!is_device_actively_forwarded(
+            &state,
+            &devices,
+            true,
+            &wireless_offline
+        ));
+        assert!(!is_device_actively_forwarded(
+            &state,
+            &devices,
+            true,
+            &wireless_ready
+        ));
+
+        state.core = Some(phonecam_protocol::CoreState {
+            usb: phonecam_protocol::UsbStatus {
+                adb_available: true,
+                available: true,
+                authorized: true,
+                forwarding: true,
+                devices: devices.clone(),
+                error: None,
+            },
+            ..Default::default()
+        });
+        let _panel_expanded = connect_panel_with_ui(
+            &state,
+            RailUiState {
+                wireless_adb_expanded: true,
+                ..RailUiState::default()
+            },
+            &PanelCallbacks::default(),
+            None,
+        );
+    }
+
+    #[test]
+    fn updates_modal_with_scroll_and_preferences_debug_console_render() {
+        let mut state = AppState::default();
+        state.settings.show_debug_console = true;
+        state.update_status = UpdateStatus::Available(crate::views::state::ReleaseInfo {
+            version: "1.6.0".into(),
+            tag: "v1.6.0".into(),
+            url: "https://github.com/primahagantha/phonecam/releases/tag/v1.6.0".into(),
+            changelog: "# PhoneCam v1.6.0\n\n## Highlights\n1. Added `openh264` [docs](https://example.com)\n2. **Fixed** modal scroll\n\n---\n-   Indented sub-item".into(),
+            published_at: Some("2026-11-29".into()),
+        });
+        let handle = ScrollHandle::new();
+        let _modal = updates_modal_with_scroll(&state, Some(&handle), None, None);
+        let _prefs = preferences_panel(&state);
     }
 }

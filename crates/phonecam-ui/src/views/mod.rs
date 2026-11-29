@@ -11,9 +11,9 @@ pub use actions::*;
 pub use effects::{drain_effects, push_effect, SideEffect, Tab};
 pub use state::{
     bitrate_for, camera_facing_label, format_battery, format_bytes, format_duration,
-    format_log_time, now_ms, screen_mode_label, stream_phase_label, thermal_label, AppState,
-    CoreStatus, FailureCode, LogLine, LogSource, Notice, NoticeAction, PairingPrompt, ReleaseInfo,
-    Settings, UpdateStatus, VcamState,
+    format_log_time, is_wireless_adb_serial, now_ms, screen_mode_label, stream_phase_label,
+    thermal_label, AppState, CoreStatus, FailureCode, LogLine, LogSource, Notice, NoticeAction,
+    PairingPrompt, ReleaseInfo, Settings, UpdateStatus, VcamState,
 };
 
 use std::collections::HashMap;
@@ -38,6 +38,16 @@ pub struct AppView {
     pub show_updates: bool,
     /// Setup -> USB Debugging Help accordion expanded/collapsed state (default collapsed).
     pub usb_help_expanded: bool,
+    /// Setup -> Wireless Debugging (Optional) accordion expanded/collapsed state (default collapsed).
+    pub wireless_adb_expanded: bool,
+    /// Wireless ADB pair address input (`ip:port`).
+    pub wireless_pair_addr: String,
+    /// Wireless ADB 6-digit pairing code input.
+    pub wireless_pair_code: String,
+    /// Wireless ADB connect address input (`ip:port`).
+    pub wireless_connect_addr: String,
+    /// Currently focused Wireless ADB input field, if any.
+    pub active_wireless_field: Option<panels::WirelessAdbField>,
     /// Camera -> Experimental (Labs) card expanded/collapsed state (default collapsed).
     pub labs_expanded: bool,
     /// Labs -> Supported gestures reference collapsed/expanded state.
@@ -65,6 +75,7 @@ pub struct AppView {
     focus_handles: HashMap<String, gpui::FocusHandle>,
     pub scroll_handle: gpui::ScrollHandle,
     pub scroll_handles: [gpui::ScrollHandle; 4],
+    pub updates_changelog_scroll_handle: gpui::ScrollHandle,
 }
 
 impl AppView {
@@ -76,6 +87,11 @@ impl AppView {
             show_preferences: false,
             show_updates: false,
             usb_help_expanded: false,
+            wireless_adb_expanded: false,
+            wireless_pair_addr: String::new(),
+            wireless_pair_code: String::new(),
+            wireless_connect_addr: String::new(),
+            active_wireless_field: None,
             labs_expanded: false,
             gesture_ref_expanded: false,
             pending_zoom: None,
@@ -94,6 +110,7 @@ impl AppView {
                 gpui::ScrollHandle::new(),
                 gpui::ScrollHandle::new(),
             ],
+            updates_changelog_scroll_handle: gpui::ScrollHandle::new(),
         }
     }
 
@@ -162,6 +179,9 @@ impl AppView {
             if (live - target).abs() < 0.06 {
                 self.pending_zoom = None;
             }
+        }
+        if state.settings.hand_gestures && !self.state.settings.hand_gestures {
+            self.gesture_ref_expanded = true;
         }
         self.state = state;
     }
@@ -367,6 +387,128 @@ impl Render for AppView {
                 });
             })
         };
+        let on_toggle_wireless_adb: Rc<dyn Fn(&mut Window, &mut gpui::App) + 'static> = {
+            let view = view.clone();
+            Rc::new(move |_window, app| {
+                view.update(app, |this, cx| {
+                    this.wireless_adb_expanded = !this.wireless_adb_expanded;
+                    cx.notify();
+                });
+            })
+        };
+        let on_select_wireless_field: Rc<
+            dyn Fn(Option<panels::WirelessAdbField>, &mut Window, &mut gpui::App) + 'static,
+        > = {
+            let view = view.clone();
+            Rc::new(move |field, _window, app| {
+                view.update(app, |this, cx| {
+                    this.active_wireless_field = field;
+                    cx.notify();
+                });
+            })
+        };
+        let on_key_wireless_field: Rc<
+            dyn Fn(panels::WirelessAdbField, &gpui::KeyDownEvent, &mut Window, &mut gpui::App)
+                + 'static,
+        > = {
+            let view = view.clone();
+            Rc::new(move |field, ev, _window, app| {
+                let clipboard_text = if (ev.keystroke.modifiers.control
+                    || ev.keystroke.modifiers.platform)
+                    && ev.keystroke.key.eq_ignore_ascii_case("v")
+                {
+                    app.read_from_clipboard().and_then(|item| item.text())
+                } else {
+                    None
+                };
+                view.update(app, |this, cx| {
+                    let target = match field {
+                        panels::WirelessAdbField::PairAddr => &mut this.wireless_pair_addr,
+                        panels::WirelessAdbField::PairCode => &mut this.wireless_pair_code,
+                        panels::WirelessAdbField::ConnectAddr => &mut this.wireless_connect_addr,
+                    };
+                    if let Some(pasted) = clipboard_text {
+                        let filtered: String = pasted
+                            .trim()
+                            .chars()
+                            .filter(|c| !c.is_control() && !c.is_whitespace())
+                            .take(64)
+                            .collect();
+                        target.push_str(&filtered);
+                        cx.notify();
+                        return;
+                    }
+                    match ev.keystroke.key.as_str() {
+                        "backspace" => {
+                            target.pop();
+                            cx.notify();
+                        }
+                        "escape" => {
+                            this.active_wireless_field = None;
+                            cx.notify();
+                        }
+                        _ => {
+                            if !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt {
+                                if let Some(ch_str) = ev.keystroke.key_char.as_deref() {
+                                    for ch in ch_str.chars() {
+                                        if ch.is_ascii_graphic() && target.len() < 64 {
+                                            if field == panels::WirelessAdbField::PairCode
+                                                && !ch.is_ascii_digit()
+                                            {
+                                                continue;
+                                            }
+                                            target.push(ch);
+                                        }
+                                    }
+                                    cx.notify();
+                                } else if ev.keystroke.key.len() == 1 {
+                                    if let Some(ch) = ev.keystroke.key.chars().next() {
+                                        if ch.is_ascii_graphic() && target.len() < 64 {
+                                            if field != panels::WirelessAdbField::PairCode
+                                                || ch.is_ascii_digit()
+                                            {
+                                                target.push(ch);
+                                                cx.notify();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            })
+        };
+        let on_paste_wireless_field: Rc<
+            dyn Fn(panels::WirelessAdbField, &mut Window, &mut gpui::App) + 'static,
+        > = {
+            let view = view.clone();
+            Rc::new(move |field, _window, app| {
+                let Some(pasted) = app.read_from_clipboard().and_then(|item| item.text()) else {
+                    return;
+                };
+                let filtered: String = pasted
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control() && !c.is_whitespace())
+                    .take(64)
+                    .collect();
+                view.update(app, |this, cx| {
+                    let target = match field {
+                        panels::WirelessAdbField::PairAddr => &mut this.wireless_pair_addr,
+                        panels::WirelessAdbField::PairCode => &mut this.wireless_pair_code,
+                        panels::WirelessAdbField::ConnectAddr => &mut this.wireless_connect_addr,
+                    };
+                    *target = if field == panels::WirelessAdbField::PairCode {
+                        filtered.chars().filter(|c| c.is_ascii_digit()).collect()
+                    } else {
+                        filtered
+                    };
+                    this.active_wireless_field = Some(field);
+                    cx.notify();
+                });
+            })
+        };
         let on_toggle_labs: Rc<dyn Fn(&mut Window, &mut gpui::App) + 'static> = {
             let view = view.clone();
             Rc::new(move |_window, app| {
@@ -400,6 +542,7 @@ impl Render for AppView {
             show_preferences: self.show_preferences,
             show_updates: self.show_updates,
             usb_help_expanded: self.usb_help_expanded,
+            wireless_adb_expanded: self.wireless_adb_expanded,
             labs_expanded: self.labs_expanded,
             gesture_ref_expanded: self.gesture_ref_expanded,
             pending_zoom: self.pending_zoom,
@@ -409,6 +552,16 @@ impl Render for AppView {
             on_toggle_updates: Some(on_toggle_updates),
             on_open_updates: Some(on_open_updates),
             on_toggle_usb_help: Some(on_toggle_usb_help),
+            on_toggle_wireless_adb: Some(on_toggle_wireless_adb),
+            on_select_wireless_field: Some(on_select_wireless_field),
+            on_key_wireless_field: Some(on_key_wireless_field),
+            on_paste_wireless_field: Some(on_paste_wireless_field),
+            wireless_inputs: panels::WirelessAdbInputs {
+                pair_addr: self.wireless_pair_addr.clone(),
+                pair_code: self.wireless_pair_code.clone(),
+                connect_addr: self.wireless_connect_addr.clone(),
+                active_field: self.active_wireless_field,
+            },
             on_toggle_labs: Some(on_toggle_labs),
             on_toggle_gesture_ref: Some(on_toggle_gesture_ref),
             on_set_zoom: Some(on_set_zoom),
@@ -518,8 +671,9 @@ impl Render for AppView {
             };
 
             let updates_overlay_el = if self.show_updates {
-                Some(panels::updates_modal(
+                Some(panels::updates_modal_with_scroll(
                     &self.state,
+                    Some(&self.updates_changelog_scroll_handle),
                     Some(on_close_updates),
                     Some(&mut focus_ctx),
                 ))
@@ -799,8 +953,13 @@ mod tests {
         assert_eq!(drain_effects(), vec![SideEffect::ArmPairing]);
 
         // Subsequent state snapshots do not re-arm automatically.
-        view.set_state(state);
+        view.set_state(state.clone());
         assert!(drain_effects().is_empty());
+
+        // Enabling hand_gestures auto-expands the visual gesture guide.
+        state.settings.hand_gestures = true;
+        view.set_state(state);
+        assert!(view.gesture_ref_expanded);
     }
 
     #[test]
