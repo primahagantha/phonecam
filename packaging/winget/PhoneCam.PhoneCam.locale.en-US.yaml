@@ -2,7 +2,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 
 PackageIdentifier: PhoneCam.PhoneCam
-PackageVersion: 1.5.1
+PackageVersion: 1.5.2
 PackageLocale: en-US
 Publisher: PhoneCam
 PublisherUrl: https://github.com/primahagantha/phonecam
@@ -28,6 +28,6 @@ Tags:
   - streaming
   - virtual-camera
   - webcam
-ReleaseNotesUrl: https://github.com/primahagantha/phonecam/releases/tag/v1.5.1
+ReleaseNotesUrl: https://github.com/primahagantha/phonecam/releases/tag/v1.5.2
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

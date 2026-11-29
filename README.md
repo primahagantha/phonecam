@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://github.com/primahagantha/phonecam/actions/workflows/ci.yml"><img src="https://github.com/primahagantha/phonecam/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/primahagantha/phonecam/releases"><img src="https://img.shields.io/badge/release-v1.5.1-blue.svg" alt="Release v1.5.1" /></a>
+  <a href="https://github.com/primahagantha/phonecam/releases"><img src="https://img.shields.io/badge/release-v1.5.2-blue.svg" alt="Release v1.5.2" /></a>
   <a href="packaging/obtainium.json"><img src="https://img.shields.io/badge/Android-Obtainium-3DDC84.svg?logo=android&logoColor=white" alt="Get Android APK via Obtainium" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License" /></a>
   <img src="https://img.shields.io/badge/platform-Win%2010%20%7C%20Win%2011%20%7C%20Linux%20(exp)%20%7C%20Android%208%2B-lightgrey.svg" alt="Platforms" />

@@ -4,7 +4,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: PhoneCam.PhoneCam
-PackageVersion: 1.5.1
+PackageVersion: 1.5.2
 InstallerLocale: en-US
 Platform:
   - Windows.Desktop
@@ -19,11 +19,11 @@ ElevationRequirement: elevationRequired
 AppsAndFeaturesEntries:
   - DisplayName: PhoneCam
     Publisher: PhoneCam
-    DisplayVersion: 1.5.1
+    DisplayVersion: 1.5.2
     InstallerType: nullsoft
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/primahagantha/phonecam/releases/download/v1.5.1/PhoneCam-Setup-1.5.1.exe
+    InstallerUrl: https://github.com/primahagantha/phonecam/releases/download/v1.5.2/PhoneCam-Setup-1.5.2.exe
     # Placeholder 64-hex SHA256 — replace with the actual checksum from release SHA256SUMS.txt before PR submission
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: installer

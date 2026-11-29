@@ -11,6 +11,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.2] - 2026-11-29
+
+### Added
+- **Windows 10 User-Mode DirectShow Virtual Camera (`native/directshow-camera/`)** (`00824df`):
+  - Added 100% open-source C++17 DirectShow source filter (`PhoneCamDirectShowCam.dll`) supporting YUY2, NV12, and RGB24 (`1080p`/`720p`/`480p` @ 30/60 fps) over the 68-byte seqlock shared-memory framebus (`C:\ProgramData\PhoneCam\framebuffer-v2.bin`) with 3-second fail-safe slate.
+  - Updated `phonecam-vcam-register.exe` to load `mfsensorgroup.dll` dynamically (zero static Windows 11-only imports) and auto-select Media Foundation on Windows 11 or DirectShow on Windows 10 (1809+), surfacing the active backend in Desktop `Output` and `System` tabs.
+- **Decoupled Resolution & Frame Rate Controls (Desktop & Android)** (`af5e43a`, `631816d`, `66c8020`, `ee348a3`):
+  - Separated pure **Resolution** (`Auto`, `4K`, `1440p`, `1080p`, `720p`, `480p`) and **Frame Rate** (`Auto`, `24 fps`, `30 fps`, `60 fps`) selectors across Desktop GPUI and Android Compose, backed by per-size `resolutionMaxFps` and `highSpeedSizes` capability probing, FPS-scaled default bitrates, and an expanded 9-rung `AdaptiveQuality` ladder (`480p60`, `720p60`, `1440p30/60`, `4K30`).
+- **Local AI Vision & Studio Labs Upgrades** (`af5e43a`, `74ada46`, `ee348a3`):
+  - Added async `AsyncVisionPipeline` (`ort` `load-dynamic` with DirectML GPU / CPU EP / Fast CPU Fallback, telemetry disabled) supporting YuNet face detection and MediaPipe selfie segmentation, plus `scripts/fetch-ml-models.ps1`.
+  - Added foreground-excluded Dual-Kawase alpha-matte Portrait Bokeh with luma-guided upsampling, One-Euro filter + sub-pixel Auto-Framing with `Reset / Recenter`, real 17³ tetrahedral 3D `.cube` LUTs (with strength slider and custom `.cube` import), AVX2/SSE2 `bgra_to_nv12`, and scoped `CoreThree` hand gestures (`500 ms` hold, `1500 ms` cooldown).
+- **CI Hardening & Distribution Manifests** (`f86e52f`):
+  - Added fail-closed Android release signing guard (`PHONECAM_REQUIRE_RELEASE_SIGNING`), C++ Win10+Win11 CI verification, WinGet/Scoop/Obtainium manifests under `packaging/`, and `docs/DISTRIBUTION.md`.
+
+### Fixed
+- **End-to-End 60 FPS & Latency Telemetry** (`00824df`, `631816d`, `ee348a3`):
+  - Updated `KSCAMERAPROFILE_Legacy` in `PhoneCamVirtualCamera.dll` to `FRT<=60,1` and expanded descriptors to 9 modes (`1440p@60`, `4K@30`, `1080p@60`, `720p@60`, `480p@60`).
+  - Fixed Android Camera2 hot-switch restarts on FPS/session transitions, `FAST` ISP modes at `>=60 fps`, single-surface `[60, 60]` high-speed range selection, `H264Encoder` `KEY_LEVEL` + fallback order, and `Ping`/`Pong` control-loop blocking + socket-flush RTT timestamping.
+- **Desktop & Android UI / UX / HCI & Linux Parity** (`631816d`, `66c8020`, `ee348a3`):
+  - Fixed Android landscape preview 90° rotation double-counting and squishing (`CameraPreview.kt`, `DisplayManager.DisplayListener`).
+  - Bundled `JetBrainsMono-SemiBold.ttf` & `JetBrainsMono-Bold.ttf`, fixed WCAG AA contrast on Desktop & Android, fixed Slider scroll-wheel hijacking, lowered default window height to `720px`, wired `FocusContext` keyboard navigation, raised Android touch targets to `>=48dp`, fixed WinMM `WAVEHDR` preparation churn, and fixed Linux `adb` binary lookup & `v4l2loopback` NV12 software transforms.
+
+---
+
 ## [1.5.1] - 2026-11-27
 
 ### Changed
