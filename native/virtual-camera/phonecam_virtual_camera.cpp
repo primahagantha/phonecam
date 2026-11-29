@@ -245,8 +245,10 @@ STDMETHODIMP PhoneCamMediaStream::RequestSample(IUnknown* pToken) {
   // precision vs 15.6ms default sleep_for) and wake early as soon as a fresh
   // live frame lands in shared memory so new frames never sit waiting for an
   // arbitrary phase-misaligned slot.
-  constexpr LONGLONG kLivePollSlice100ns = 10000;  // 1 ms
-  constexpr LONGLONG kIdlePollSlice100ns = 40000;  // 4 ms
+  constexpr LONGLONG kLivePollSlice100ns = 10000;   // 1 ms
+  constexpr LONGLONG kIdlePollSlice100ns = 40000;   // 4 ms
+  constexpr LONGLONG kLiveGraceWait100ns = 20000;   // 2 ms max grace for jittery live frames
+  constexpr LONGLONG kGracePollSlice100ns = 5000;   // 0.5 ms high-res poll during grace wait
   for (;;) {
     LONGLONG sleep100ns = 0;
     {
@@ -257,11 +259,28 @@ STDMETHODIMP PhoneCamMediaStream::RequestSample(IUnknown* pToken) {
       const LONGLONG now = MFGetSystemTime();
       const LONGLONG remaining = nextSampleDue100ns_ - now;
       if (remaining <= 0) {
-        break;
-      }
-
-      if (!forceTestPattern_ && shmOpened_ &&
-          frameReader_.HasNewFrame(lastDeliveredFrameIndex_)) {
+        // When streaming live at 60 fps (`sampleDuration100ns_` = 166666), sub-ms
+        // phone/decode jitter (~17 ms) can make `remaining <= 0` just before the
+        // next SHM frame lands. Wait briefly (up to 2 ms) instead of emitting an
+        // unnecessary duplicate frame that nudges the sample timeline ahead.
+        if (!forceTestPattern_ && shmOpened_ && lastDeliveredLive_ &&
+            nextSampleDue100ns_ > 0 &&
+            !frameReader_.HasNewFrame(lastDeliveredFrameIndex_)) {
+          const LONGLONG maxGrace = std::min<LONGLONG>(
+              kLiveGraceWait100ns, static_cast<LONGLONG>(sampleDuration100ns_ / 4ull));
+          const LONGLONG graceRemaining = (nextSampleDue100ns_ + maxGrace) - now;
+          if (graceRemaining > 0) {
+            sleep100ns = (graceRemaining < kGracePollSlice100ns)
+                             ? graceRemaining
+                             : kGracePollSlice100ns;
+          } else {
+            break;
+          }
+        } else {
+          break;
+        }
+      } else if (!forceTestPattern_ && shmOpened_ &&
+                 frameReader_.HasNewFrame(lastDeliveredFrameIndex_)) {
         // Wake immediately when transitioning from placeholder to live; in
         // steady-state live mode guard at 7/8 of a frame interval so a faster
         // phone (e.g. 60 fps) never floods a slower negotiated consumer (30 fps)
@@ -569,9 +588,10 @@ HRESULT PhoneCamMediaStream::DeliverFrame(IUnknown* pToken) {
       now = frameDelta100ns > 0
                 ? candidate
                 : lastSampleTime100ns_ + sampleDur;
-      // Clamp forward jumps (encoder restarted at a larger base) and re-anchor
-      // if the PTS timeline drifted behind real time after a stall.
-      if (now > wallNow + sampleDur || now < wallNow - sampleDur * 2) {
+      // Keep the stream timeline strictly clamped to real time (never ahead of
+      // wallNow, which otherwise stalls Frame Server or triggers snap-backs) and
+      // re-anchor if the PTS timeline drifted behind real time after a stall.
+      if (now > wallNow || now < wallNow - sampleDur * 2) {
         now = wallNow;
       }
     } else {
@@ -585,7 +605,9 @@ HRESULT PhoneCamMediaStream::DeliverFrame(IUnknown* pToken) {
   }
   lastDeliveredPtsUs_ = deliveredPtsUs_;
   if (now <= lastSampleTime100ns_) {
-    now = lastSampleTime100ns_ + sampleDur;
+    // Preserve strict monotonicity without stepping a full sampleDur ahead of
+    // wallNow (which would create a runaway lead on rapid back-to-back calls).
+    now = lastSampleTime100ns_ + 1;
   }
   lastSampleTime100ns_ = now;
 

@@ -47,6 +47,11 @@ Section "PhoneCam Core (required)" SecCore
   File "..\dist\unpacked\icon.ico"
   File "..\dist\unpacked\PhoneCam.apk"
 
+  ; Install local offline AI vision models and ONNX Runtime DirectML (if staged)
+  SetOutPath "$INSTDIR\models"
+  File /nonfatal "..\dist\unpacked\models\*.*"
+  SetOutPath "$INSTDIR"
+
   ; Register Virtual Camera (auto-selects Media Foundation on Win11, DirectShow on Win10 1809+)
   DetailPrint "Registering PhoneCam virtual camera..."
   nsExec::ExecToLog '"$INSTDIR\phonecam-vcam-register.exe" --register'
@@ -97,6 +102,11 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\PhoneCam\PhoneCam.lnk"
   Delete "$SMPROGRAMS\PhoneCam\Uninstall PhoneCam.lnk"
   RMDir "$SMPROGRAMS\PhoneCam"
+
+  ; Remove optional local AI vision models & ONNX Runtime
+  Delete "$INSTDIR\models\*.onnx"
+  Delete "$INSTDIR\models\onnxruntime*.dll"
+  RMDir "$INSTDIR\models"
 
   ; Remove installed files
   Delete "$INSTDIR\phonecam.exe"

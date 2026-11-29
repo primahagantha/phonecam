@@ -330,6 +330,18 @@ jobs:
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts/fetch-adb.ps1
 
+      - name: Stage local AI vision models & ONNX Runtime DirectML
+        shell: pwsh
+        run: |
+          try {
+            powershell -ExecutionPolicy Bypass -File scripts/fetch-ml-models.ps1 -OutputDir dist/unpacked/models
+            if ($LASTEXITCODE -ne 0) {
+              throw "fetch-ml-models.ps1 exited with code $LASTEXITCODE"
+            }
+          } catch {
+            Write-Host "::warning::Failed to stage local AI vision models ($($_.Exception.Message)). Continuing with Fast CPU fallback."
+          }
+
       - name: Prepare unpacked distribution folder
         shell: pwsh
         run: |
@@ -493,8 +505,15 @@ jobs:
         run: |
           $tag = "${{ needs.check-gate.outputs.tag_name }}"
           $portableDir = "dist/portable_staging"
-          New-Item -ItemType Directory -Force -Path $portableDir
+          if (Test-Path $portableDir) {
+            Remove-Item -Path $portableDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
           Get-ChildItem -Path dist/unpacked | Copy-Item -Destination $portableDir -Recurse -Force
+          if (Test-Path (Join-Path $portableDir "models")) {
+            Write-Host "Portable zip includes local AI vision models:"
+            Get-ChildItem -Path (Join-Path $portableDir "models") | ForEach-Object { Write-Host "  - $($_.Name) ($($_.Length) bytes)" }
+          }
           Compress-Archive -Path "$portableDir/*" -DestinationPath "dist/PhoneCam-$tag-windows-x64.zip" -Force
 
       - name: Upload Windows Installer artifact
