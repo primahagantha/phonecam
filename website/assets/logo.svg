@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="PhoneCam Studio Optical Lens Logo">
+  <defs>
+    <!-- Studio obsidian squircle base -->
+    <linearGradient id="bgGrad" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#192336" />
+      <stop offset="48%" stop-color="#0E1524" />
+      <stop offset="100%" stop-color="#070B12" />
+    </linearGradient>
+    <!-- Subtle top-center studio key light -->
+    <radialGradient id="domeLight" cx="50%" cy="22%" r="60%">
+      <stop offset="0%" stop-color="#94A3B8" stop-opacity="0.11" />
+      <stop offset="100%" stop-color="#94A3B8" stop-opacity="0" />
+    </radialGradient>
+    <!-- Refined cool titanium squircle rim -->
+    <linearGradient id="rimGrad" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#7C8DA6" />
+      <stop offset="48%" stop-color="#475569" />
+      <stop offset="100%" stop-color="#1E293B" />
+    </linearGradient>
+    <!-- Outer brushed titanium barrel -->
+    <linearGradient id="outerBarrel" x1="18%" y1="12%" x2="82%" y2="88%">
+      <stop offset="0%" stop-color="#55657E" />
+      <stop offset="42%" stop-color="#2B3649" />
+      <stop offset="100%" stop-color="#161D2A" />
+    </linearGradient>
+    <!-- Outer titanium chamfer highlight -->
+    <linearGradient id="barrelLip" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#CBD5E1" stop-opacity="0.86" />
+      <stop offset="50%" stop-color="#475569" stop-opacity="0.62" />
+      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.82" />
+    </linearGradient>
+    <!-- Mid machined gunmetal collar -->
+    <linearGradient id="midCollar" x1="18%" y1="12%" x2="82%" y2="88%">
+      <stop offset="0%" stop-color="#43536B" />
+      <stop offset="48%" stop-color="#232D3F" />
+      <stop offset="100%" stop-color="#131924" />
+    </linearGradient>
+    <!-- Studio cobalt-sapphire optical glass -->
+    <radialGradient id="opticalGlass" cx="46%" cy="44%" r="56%">
+      <stop offset="0%" stop-color="#0F2A6B" />
+      <stop offset="52%" stop-color="#1D4ED8" />
+      <stop offset="84%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </radialGradient>
+    <!-- Anti-reflective cyan sweep on lower-right -->
+    <linearGradient id="arSweep" x1="18%" y1="18%" x2="86%" y2="86%">
+      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.22" />
+      <stop offset="52%" stop-color="#1D4ED8" stop-opacity="0" />
+      <stop offset="86%" stop-color="#38BDF8" stop-opacity="0.58" />
+      <stop offset="100%" stop-color="#7DD3FC" stop-opacity="0.84" />
+    </linearGradient>
+    <!-- Inner telephoto optical element -->
+    <linearGradient id="innerElement" x1="20%" y1="20%" x2="80%" y2="80%">
+      <stop offset="0%" stop-color="#0B1E4F" />
+      <stop offset="100%" stop-color="#1E40AF" />
+    </linearGradient>
+    <!-- Glossy obsidian sensor pupil -->
+    <radialGradient id="pupilGrad" cx="45%" cy="45%" r="55%">
+      <stop offset="0%" stop-color="#020409" />
+      <stop offset="78%" stop-color="#040914" />
+      <stop offset="100%" stop-color="#0A1730" />
+    </radialGradient>
+    <!-- Emerald live tally LED -->
+    <linearGradient id="tallyGrad" x1="20%" y1="15%" x2="85%" y2="85%">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="50%" stop-color="#22C55E" />
+      <stop offset="100%" stop-color="#16A34A" />
+    </linearGradient>
+    <radialGradient id="tallyGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#22C55E" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#22C55E" stop-opacity="0" />
+    </radialGradient>
+    <clipPath id="glassClip">
+      <circle cx="256" cy="256" r="108" />
+    </clipPath>
+  </defs>
+
+  <!-- Matte deep-obsidian studio squircle with refined cool titanium rim -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="3" />
+  <rect x="26" y="26" width="460" height="460" rx="106" fill="url(#domeLight)" />
+
+  <!-- Subtle barrel ambient occlusion -->
+  <circle cx="256" cy="263" r="164" fill="#020408" fill-opacity="0.55" />
+
+  <!-- Concentric machined titanium lens housing -->
+  <circle cx="256" cy="256" r="160.5" fill="url(#outerBarrel)" stroke="url(#barrelLip)" stroke-width="3.2" />
+  <circle cx="256" cy="256" r="142" fill="#05080F" />
+  <circle cx="256" cy="256" r="133" fill="url(#midCollar)" stroke="#64748B" stroke-opacity="0.34" stroke-width="1.8" />
+  <circle cx="256" cy="256" r="116" fill="#04070E" />
+
+  <!-- Studio cobalt-sapphire optical glass -->
+  <circle cx="256" cy="256" r="108" fill="url(#opticalGlass)" />
+  <circle cx="256" cy="256" r="108" fill="url(#arSweep)" />
+
+  <!-- Subtle upper-left coated glass dome reflection arc -->
+  <path d="M174,230 A86,86 0 0,1 236,172" fill="none" stroke="#E0F2FE" stroke-width="16" stroke-linecap="round" stroke-opacity="0.22" clip-path="url(#glassClip)" />
+  <path d="M148,256 A108,108 0 0,1 332,179 L179,332 A108,108 0 0,1 148,256 Z" fill="#E0F2FE" fill-opacity="0.08" clip-path="url(#glassClip)" />
+
+  <!-- Inner optical element step -->
+  <circle cx="256" cy="256" r="81" fill="url(#innerElement)" fill-opacity="0.60" stroke="#60A5FA" stroke-opacity="0.32" stroke-width="1.8" />
+
+  <!-- Deep glossy obsidian sensor pupil -->
+  <circle cx="256" cy="256" r="56" fill="#071433" />
+  <circle cx="256" cy="256" r="49.5" fill="url(#pupilGrad)" />
+
+  <!-- Precision optical specular crescent & secondary internal reflection -->
+  <path d="M224,239 A36,36 0 0,1 239,224" fill="none" stroke="#FFFFFF" stroke-width="6.5" stroke-linecap="round" stroke-opacity="0.95" />
+  <path d="M286,269 A35,35 0 0,1 269,286" fill="none" stroke="#7DD3FC" stroke-width="3.5" stroke-linecap="round" stroke-opacity="0.66" />
+
+  <!-- Crisp emerald live tally indicator -->
+  <circle cx="400" cy="112" r="27" fill="url(#tallyGlow)" />
+  <circle cx="400" cy="112" r="16.2" fill="#050911" fill-opacity="0.62" />
+  <circle cx="400" cy="112" r="14.2" fill="url(#tallyGrad)" />
+  <circle cx="396" cy="108" r="3.4" fill="#DCFCE7" fill-opacity="0.45" />
+</svg>
