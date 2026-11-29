@@ -1,11 +1,11 @@
 {
-    "version": "1.5.2",
+    "version": "1.5.3",
     "description": "Free, open-source native Rust + GPUI Android-to-PC webcam with user-mode Windows 10/11 virtual camera.",
     "homepage": "https://github.com/primahagantha/phonecam",
     "license": "MIT|Apache-2.0",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/primahagantha/phonecam/releases/download/v1.5.2/PhoneCam-v1.5.2-windows-x64.zip",
+            "url": "https://github.com/primahagantha/phonecam/releases/download/v1.5.3/PhoneCam-v1.5.3-windows-x64.zip",
             "hash": "0000000000000000000000000000000000000000000000000000000000000000"
         }
     },

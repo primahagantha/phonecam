@@ -3910,7 +3910,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "phonecam-android-core"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "hex",
  "jni",
@@ -3924,7 +3924,7 @@ dependencies = [
 
 [[package]]
 name = "phonecam-app"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -3946,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "phonecam-core"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -3967,7 +3967,7 @@ dependencies = [
 
 [[package]]
 name = "phonecam-framebus"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -3977,7 +3977,7 @@ dependencies = [
 
 [[package]]
 name = "phonecam-media"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "openh264",
  "ort",
@@ -3990,7 +3990,7 @@ dependencies = [
 
 [[package]]
 name = "phonecam-protocol"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "hex",
  "hmac 0.13.0",
@@ -4003,7 +4003,7 @@ dependencies = [
 
 [[package]]
 name = "phonecam-ui"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "gpui",
  "image",

@@ -1,5 +1,5 @@
 ========================================================================
-                     PHONECAM v1.5.2
+                     PHONECAM v1.5.3
   100% Open-Source Android-to-PC Webcam in Native Rust + GPUI + C++
 ========================================================================
 
@@ -8,18 +8,20 @@ CONTENTS OF THIS PACKAGE:
 1. phonecam.exe                  - Native Rust desktop app (GPUI + openh264)
 2. run-portable.bat              - Portable launcher (checks vcam + sets ADB PATH)
 3. PhoneCam.apk                  - Android Camera2 + MediaCodec H.264 client app
-4. PhoneCamVirtualCamera.dll     - Windows Media Foundation vcam DLL (built from native/ C++ source via scripts/build-vcam.ps1)
-5. phonecam-vcam-register.exe    - Virtual camera registration helper (built via scripts/build-vcam.ps1)
-6. install-virtual-camera.bat    - Register Virtual Camera (Run as Administrator)
-7. uninstall-virtual-camera.bat  - Unregister Virtual Camera (Run as Administrator)
-8. adb.exe / AdbWinApi*.dll      - Official Google ADB tools for USB cable mode (staged via scripts/fetch-adb.ps1)
+4. PhoneCamVirtualCamera.dll     - Windows 11 Media Foundation vcam DLL (built via scripts/build-vcam.ps1)
+5. PhoneCamDirectShowCam.dll     - Windows 10 DirectShow vcam DLL (built via scripts/build-vcam.ps1)
+6. phonecam-vcam-register.exe    - Virtual camera registration helper (auto-selects Win11 MF / Win10 DirectShow)
+7. install-virtual-camera.bat    - Register Virtual Camera (Run as Administrator)
+8. uninstall-virtual-camera.bat  - Unregister Virtual Camera (Run as Administrator)
+9. adb.exe / AdbWinApi*.dll      - Official Google ADB tools for USB cable mode (staged via scripts/fetch-adb.ps1)
 
 QUICK SETUP GUIDE:
 ------------------
 Step 1: Register the Windows Virtual Camera (One-Time Setup)
   - Right-click `install-virtual-camera.bat` and choose "Run as administrator".
-  - This registers "PhoneCam Camera" via Windows Media Foundation so OBS,
-    Zoom, Discord, Teams, and browsers can select it.
+  - This automatically selects Windows 11 Media Foundation (`PhoneCamVirtualCamera.dll`)
+    or Windows 10 DirectShow (`PhoneCamDirectShowCam.dll`) and registers
+    "PhoneCam Camera" so OBS, Zoom, Discord, Teams, and browsers can select it.
 
 Step 2: Install PhoneCam on your Android phone
   - Copy `PhoneCam.apk` to your phone and install it (allow "Install unknown apps"),
@@ -46,13 +48,12 @@ AUDIO ROUTING:
 SYSTEM REQUIREMENTS & CURRENT STATUS:
 -------------------------------------
 * Windows:
-  - Windows 11 (Build 22621 / 22H2 or newer, x64) is required for the
-    Windows Media Foundation Virtual Camera (`MFCreateVirtualCamera`).
-  - Windows 10 (Build 17763+, x64) can run the desktop preview window on
-    DirectX 11, but virtual camera output (DirectShow) is on the Roadmap.
+  - Windows 11 (Build 22621 / 22H2 or newer, x64): Supported with user-mode
+    Windows Media Foundation Virtual Camera (`PhoneCamVirtualCamera.dll`).
+  - Windows 10 (Build 17763 / 1809 or newer, x64): Supported with user-mode
+    DirectShow Virtual Camera (`PhoneCamDirectShowCam.dll`).
 * GPU: DirectX 11 / Direct3D 11 compatible graphics adapter.
 * Android: Android 8.0 (Oreo, API 26) or newer.
-* Roadmap: Windows 10 DirectShow, Linux v4l2loopback live hardware testing
-  (experimental writer implemented), macOS CoreMediaIO, native kernel virtual
-  microphone driver, and iOS.
+* Roadmap: Linux v4l2loopback live hardware testing (experimental writer
+  implemented), macOS CoreMediaIO, native kernel virtual microphone driver, and iOS.
 ========================================================================

@@ -11,6 +11,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.3] - 2026-11-29
+
+### Added
+- **Hidden Default CMD Console + Preferences Debug Toggle** (`8bea49c`, `40b4295`):
+  - Configured `windows_subsystem = "windows"` on release builds (with `--console` CLI override) so PhoneCam launches cleanly without a stray CMD window, paired with a dynamic Win32 `AllocConsole`/`ShowWindow` debug console toggle in Preferences, `SC_CLOSE` close-button protection, and `DynamicConsoleWriter` live log routing.
+- **Wireless Debugging (ADB Pair/Connect) & Offline Recovery** (`8bea49c`, `40b4295`, `ee673af`):
+  - Added USB vs Wireless ADB device classification, `FailureCode::AdbOffline`, full `adb pair` / `adb connect` / `adb disconnect` / `adb reconnect offline` / `adb mdns` workflows, port `5037` version mismatch guarding, and desktop Wireless ADB UI controls while restricting auto-connect strictly to physical USB devices.
+- **NVIDIA-Broadcast-Style Auto-Framing Auto-Zoom, Experimental UI Polish & Calibrated Hand Gestures** (`dc948b2`, `8bea49c`, `40b4295`, `cf2ee6e`):
+  - Added dynamic face auto-zoom (`1.25x–2.35x`) with headroom framing and a 2.5s lost-face smooth return alongside a more robust `FaceDetector`.
+  - Upgraded the hand gesture engine with Chamfer forearm-severed segmentation and a calibrated L2 gesture classifier validated across 158 stratified samples, plus 4 visual pose cards and a live hold-progress HUD bar in the Studio UI.
+  - Bundled local AI vision models and ONNX Runtime (`ort`) staging in the Windows release pipeline and NSIS installer.
+
+### Fixed
+- **Updates Modal Scroll Fix & Full Markdown Changelogs** (`8bea49c`, `9949d57`):
+  - Fixed Desktop `#updates-modal-overlay` clipping, centering, and scroll behavior, and upgraded both Desktop GPUI and Android Compose `UpdateCard` renderers to parse full Markdown (headings, nested bullets, numbered lists, bold text, inline code, and links).
+- **Remaining 60 FPS, 1080p & Virtual Camera Pacing Fixes** (`9949d57`, `cf2ee6e`):
+  - Added 59.94 fps HAL tolerance, MediaTek/Samsung minimal high-speed `CaptureRequest` setup with API 28 `SessionConfiguration`, 4-strategy 1080p `H264Encoder` fallback, separated `isKeyframe`/`isCodecConfig` signaling, `QueueCapacity=5` 60 fps video channel buffering, and 2 ms Media Foundation virtual camera grace pacing.
+  - Resolved Experimental Labs UI layout overlaps (`8bea49c`).
+
+---
+
 ## [1.5.2] - 2026-11-29
 
 ### Added
