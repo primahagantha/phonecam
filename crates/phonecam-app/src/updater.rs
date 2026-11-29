@@ -195,6 +195,26 @@ pub fn is_safe_update_url(url: &str) -> bool {
     {
         return false;
     }
+    has_no_unsafe_url_chars(url)
+}
+
+/// Validates that an external link uses strictly `https://` or `http://`, has a
+/// non-empty authority, and contains no control, whitespace, or shell metacharacters.
+pub fn is_safe_external_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    has_no_unsafe_url_chars(url)
+}
+
+fn has_no_unsafe_url_chars(url: &str) -> bool {
     !url.chars().any(|c| {
         c.is_control()
             || c.is_whitespace()
@@ -284,7 +304,19 @@ pub fn open_update_url(url: &str) -> Result<(), String> {
     if !is_safe_update_url(url) {
         return Err(format!("Refused to open untrusted update URL: {url}"));
     }
+    open_validated_url(url)
+}
 
+/// Opens a validated `https://` or `http://` external URL in the user's default browser.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !is_safe_external_url(trimmed) {
+        return Err(format!("Refused to open unsafe external URL: {url}"));
+    }
+    open_validated_url(trimmed)
+}
+
+fn open_validated_url(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
@@ -687,5 +719,16 @@ mod tests {
         assert!(!is_safe_update_url(
             "https://github.com/primahagantha/phonecam/releases\"calc"
         ));
+    }
+
+    #[test]
+    fn safe_external_url_allows_http_https_and_blocks_unsafe_schemes() {
+        assert!(is_safe_external_url("https://example.com/docs?a=1#sec"));
+        assert!(is_safe_external_url("http://localhost:8080/status"));
+        assert!(!is_safe_external_url("javascript:alert(1)"));
+        assert!(!is_safe_external_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_safe_external_url("https://"));
+        assert!(!is_safe_external_url("https://example.com/a & calc.exe"));
+        assert!(!is_safe_external_url("https://example.com/\"bad\""));
     }
 }

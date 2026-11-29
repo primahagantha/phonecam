@@ -56,6 +56,36 @@ pub fn is_initialized() -> bool {
     INITIALIZED.get().is_some()
 }
 
+/// Routes `tracing_subscriber::fmt` output to [`crate::console::write_line`] only
+/// while the debug console is visible, avoiding cached CRT `stderr` issues when
+/// `AllocConsole()` runs dynamically on Windows.
+#[derive(Clone, Copy, Default)]
+pub struct DynamicConsoleWriter;
+
+/// Per-event writer created by [`DynamicConsoleWriter`].
+pub struct ConsoleLineGuard;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DynamicConsoleWriter {
+    type Writer = ConsoleLineGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        ConsoleLineGuard
+    }
+}
+
+impl Write for ConsoleLineGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if crate::console::is_visible() {
+            crate::console::write_line(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Initializes the global `tracing` subscriber with stderr formatting,
 /// rotating file logging, and runtime UI sink forwarding.
 pub fn init(level: LogLevel) {
@@ -67,7 +97,7 @@ pub fn init(level: LogLevel) {
 
         let subscriber = tracing_subscriber::registry()
             .with(filter_layer)
-            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(tracing_subscriber::fmt::layer().with_writer(DynamicConsoleWriter))
             .with(DesktopTracingLayer);
 
         let _ = subscriber.try_init();

@@ -16,6 +16,7 @@
 
 pub mod adb;
 pub mod audio_out;
+pub mod console;
 pub mod logging;
 pub mod runtime;
 pub mod settings;

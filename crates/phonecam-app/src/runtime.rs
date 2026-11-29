@@ -101,6 +101,45 @@ fn latest_keyframe_index(pending: &VecDeque<IngestPacket>) -> Option<usize> {
     pending.iter().rposition(|pkt| pkt.flags.is_keyframe())
 }
 
+/// Applies an H.264 `codecConfig` (SPS/PPS) packet to `decoder` and resets keyframe
+/// gating whenever stream dimensions change (e.g., 720p -> 1080p switch) so delta
+/// frames from before/during the transition are never fed into stale decoder state.
+fn apply_codec_config_packet(
+    decoder: &mut H264Decoder,
+    payload: &[u8],
+    saw_keyframe: &mut bool,
+    consecutive_decode_errors: &mut u32,
+) {
+    let prev_dims = decoder.dimensions();
+    if !decoder.set_parameter_sets(payload) {
+        tracing::warn!("ignored a codec-config packet with no readable parameter sets");
+        return;
+    }
+    if prev_dims.is_some() && decoder.dimensions() != prev_dims {
+        tracing::info!(
+            "stream dimensions changed ({:?} -> {:?}); resetting decoder until next keyframe",
+            prev_dims,
+            decoder.dimensions()
+        );
+        *saw_keyframe = false;
+        *consecutive_decode_errors = 0;
+        decoder.reset();
+    }
+}
+
+/// Maps a [`phonecam_media::HandGesture`] candidate to a clean UI label without emojis.
+fn gesture_candidate_label(gesture: phonecam_media::HandGesture) -> Option<&'static str> {
+    match gesture {
+        phonecam_media::HandGesture::None => None,
+        phonecam_media::HandGesture::OpenPalm => Some("Open Palm"),
+        phonecam_media::HandGesture::PeaceV => Some("Peace / V-Sign"),
+        phonecam_media::HandGesture::IndexPoint => Some("Pointing Up"),
+        phonecam_media::HandGesture::ShakaCall => Some("Shaka / Call"),
+        phonecam_media::HandGesture::PinchOk => Some("Pinch / OK"),
+        phonecam_media::HandGesture::ThumbsUp => Some("Thumbs Up"),
+    }
+}
+
 /// The size the shared buffer should publish at.
 ///
 /// Follows the stream unless the user has pinned a size. Upscaling costs real
@@ -148,6 +187,12 @@ pub struct PublishScratch {
     pub was_auto_framing: bool,
     /// Pre-allocated scratch buffer for unrotating the 256×144 person matte when rotated.
     pub matte_unrotated: Vec<u8>,
+    /// Timestamp (ms) of the last gesture hold-progress UI sync (throttled ~20 Hz).
+    pub last_gesture_hud_sync_ms: i64,
+    /// Last published hold progress value so small changes are throttled cleanly.
+    pub last_published_hold_progress: f32,
+    /// Last published gesture candidate label.
+    pub last_published_candidate: Option<&'static str>,
 }
 
 impl Default for PublishScratch {
@@ -166,6 +211,9 @@ impl Default for PublishScratch {
             last_reset_gen: 0,
             was_auto_framing: false,
             matte_unrotated: Vec::new(),
+            last_gesture_hud_sync_ms: 0,
+            last_published_hold_progress: 0.0,
+            last_published_candidate: None,
         }
     }
 }
@@ -1450,11 +1498,12 @@ impl Runtime {
                                 if stale.flags.is_codec_config() {
                                     let cfg_payload =
                                         &stale.buf[VIDEO_HEADER_SIZE..stale.total_len];
-                                    if !decoder.set_parameter_sets(cfg_payload) {
-                                        tracing::warn!(
-                                            "ignored a codec-config packet with no readable parameter sets"
-                                        );
-                                    }
+                                    apply_codec_config_packet(
+                                        &mut decoder,
+                                        cfg_payload,
+                                        &mut saw_keyframe,
+                                        &mut consecutive_decode_errors,
+                                    );
                                 } else {
                                     self.skipped_frames.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -1475,9 +1524,12 @@ impl Runtime {
             let payload = &packet.buf[VIDEO_HEADER_SIZE..packet.total_len];
 
             if packet.flags.is_codec_config() {
-                if !decoder.set_parameter_sets(payload) {
-                    tracing::warn!("ignored a codec-config packet with no readable parameter sets");
-                }
+                apply_codec_config_packet(
+                    &mut decoder,
+                    payload,
+                    &mut saw_keyframe,
+                    &mut consecutive_decode_errors,
+                );
                 let mut buf = packet.buf;
                 buf.clear();
                 let _ = buf_return_tx.try_send(buf);
@@ -1929,11 +1981,15 @@ impl Runtime {
                 let expires = now_ms().saturating_add(2_500);
                 self.gesture_action_expires_at_ms
                     .store(expires, Ordering::Relaxed);
+                scratch.last_published_candidate = None;
+                scratch.last_published_hold_progress = 0.0;
                 {
                     let mut state = self.state.lock();
                     state.set_toast(msg, 2_500);
                     state.active_gesture = Some(gesture_event.gesture);
                     state.gesture_action = Some(msg.to_string());
+                    state.gesture_hold_progress = 0.0;
+                    state.gesture_candidate = None;
                     state.tracking_locked = scratch.tracker.is_tracking_locked();
                 }
                 self.bump_state_version();
@@ -1965,6 +2021,44 @@ impl Runtime {
                 self.bump_state_version();
             }
         }
+    }
+
+    /// Propagates live gesture hold-progress and candidate label into `AppState` for the
+    /// stage hold HUD, throttling intermediate progress updates (~45 ms / 5% step) so
+    /// 60 FPS video never triggers unnecessary UI state clones.
+    fn sync_gesture_hold_hud(
+        &self,
+        scratch: &mut PublishScratch,
+        active_candidate: Option<phonecam_media::HandGesture>,
+        hold_progress: f32,
+    ) {
+        let candidate_label = active_candidate.and_then(gesture_candidate_label);
+        let progress = if candidate_label.is_some() && hold_progress.is_finite() {
+            hold_progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let candidate_changed = candidate_label != scratch.last_published_candidate;
+        let cleared = progress == 0.0 && scratch.last_published_hold_progress > 0.0;
+        let now = now_ms();
+        let progress_step = (progress - scratch.last_published_hold_progress).abs() >= 0.04
+            && now.saturating_sub(scratch.last_gesture_hud_sync_ms) >= 45;
+
+        if !candidate_changed && !cleared && !progress_step {
+            return;
+        }
+
+        scratch.last_gesture_hud_sync_ms = now;
+        scratch.last_published_hold_progress = progress;
+        scratch.last_published_candidate = candidate_label;
+
+        {
+            let mut state = self.state.lock();
+            state.gesture_hold_progress = progress;
+            state.gesture_candidate = candidate_label.map(str::to_string);
+        }
+        self.bump_state_version();
     }
 
     /// Publishes one decoded planar YUV frame to the camera bus and to the window.
@@ -2092,6 +2186,7 @@ impl Runtime {
                 );
                 let snap = vision.latest_results();
                 let is_new_frame = snap.frame_seq != 0 && snap.frame_seq != scratch.last_vision_seq;
+                self.sync_gesture_hold_hud(scratch, snap.active_candidate, snap.hold_progress);
                 if let Some(gesture_res) = snap.gesture {
                     self.process_async_gesture(scratch, gesture_res, is_new_frame, false);
                 }
@@ -2115,6 +2210,7 @@ impl Runtime {
             }
 
             let mut snap_face: Option<phonecam_media::FaceRect> = None;
+            let mut upright_face_h: Option<f32> = None;
             let mut snap_matte: Option<phonecam_media::SegmentationMatte> = None;
             let mut snap_rot: u32 = 0;
             let mut is_new_vision_frame = false;
@@ -2134,11 +2230,13 @@ impl Runtime {
                 let snap = vision.latest_results();
                 is_new_vision_frame =
                     snap.frame_seq != 0 && snap.frame_seq != scratch.last_vision_seq;
+                upright_face_h = snap.face.map(|f| f.height);
                 snap_rot = snap.source_rotation_deg;
                 snap_face = snap.face.map(|f| f.unrotate(snap_rot));
                 snap_matte = snap.matte;
 
                 if hand_gestures {
+                    self.sync_gesture_hold_hud(scratch, snap.active_candidate, snap.hold_progress);
                     if let Some(gesture_res) = snap.gesture {
                         self.process_async_gesture(
                             scratch,
@@ -2200,15 +2298,18 @@ impl Runtime {
             }
 
             if auto_framing {
-                if is_new_vision_frame {
-                    scratch.tracker.update_face(snap_face);
-                }
                 let dt_secs = if scratch.last_fx_us == 0 {
                     1.0 / 30.0
                 } else {
                     ((now - scratch.last_fx_us).max(1) as f32 / 1_000_000.0).clamp(0.001, 0.25)
                 };
                 scratch.last_fx_us = now;
+                let dt_ms = (dt_secs * 1000.0).round().clamp(1.0, 250.0) as u32;
+                if is_new_vision_frame {
+                    scratch
+                        .tracker
+                        .update_face_with_dt(snap_face, upright_face_h, dt_ms);
+                }
                 scratch.tracker.step_with_dt(None, dt_secs);
                 let crop = scratch
                     .tracker
@@ -2950,6 +3051,8 @@ impl Runtime {
             if !enabled {
                 state.active_gesture = None;
                 state.gesture_action = None;
+                state.gesture_hold_progress = 0.0;
+                state.gesture_candidate = None;
             }
             let _ = crate::settings::save(&state.settings);
         }
@@ -4135,26 +4238,39 @@ impl Runtime {
         };
 
         let target_serial = {
-            let selected = self.active_usb_serial.lock().clone();
-            selected
-                .filter(|s| devices.iter().any(|d| &d.serial == s))
-                .or_else(|| {
-                    devices
-                        .iter()
-                        .find(|d| d.is_ready())
-                        .map(|d| d.serial.clone())
-                })
+            let mut active = self.active_usb_serial.lock();
+            if let Some(selected) = active.as_ref() {
+                if !devices
+                    .iter()
+                    .any(|d| &d.serial == selected && d.is_ready())
+                {
+                    *active = None;
+                }
+            }
+            active.clone().or_else(|| {
+                devices
+                    .iter()
+                    .find(|d| {
+                        d.is_ready() && !phonecam_ui::views::is_wireless_adb_serial(&d.serial)
+                    })
+                    .or_else(|| devices.iter().find(|d| d.is_ready()))
+                    .map(|d| d.serial.clone())
+            })
         };
 
         let port = self.service_port();
-        let forwarding = adb
-            .as_ref()
-            .map(|adb| adb.is_reverse_active(port, target_serial.as_deref()))
+        let forwarding = target_serial
+            .as_deref()
+            .and_then(|serial| {
+                adb.as_ref()
+                    .map(|adb| adb.is_reverse_active(port, Some(serial)))
+            })
             .unwrap_or(false);
 
-        let ready_serial = target_serial
-            .clone()
-            .filter(|s| devices.iter().any(|d| &d.serial == s && d.is_ready()));
+        let auto_usb_serial = devices
+            .iter()
+            .find(|d| d.is_ready() && !phonecam_ui::views::is_wireless_adb_serial(&d.serial))
+            .map(|d| d.serial.clone());
 
         {
             let mut last = self.last_auto_usb_serial.lock();
@@ -4171,7 +4287,7 @@ impl Runtime {
         let is_idle_and_unpaired = self.session.device_id.lock().is_empty()
             && *self.session.phase.lock() == StreamPhase::Idle;
         if auto_connect && self.running.load(Ordering::Relaxed) && is_idle_and_unpaired {
-            if let Some(serial) = ready_serial {
+            if let Some(serial) = auto_usb_serial {
                 let already_tried = self.last_auto_usb_serial.lock().as_deref() == Some(&serial);
                 if !already_tried
                     && self
@@ -4206,7 +4322,14 @@ impl Runtime {
         // checked yet".
         let adb_available = self.adb.lock().is_some();
         let authorized = devices.iter().any(|d| d.is_ready());
+        let has_unauthorized = devices.iter().any(|d| d.state == "unauthorized");
+        let has_offline = devices.iter().any(|d| d.state == "offline");
         let error = self.adb_error.lock().clone();
+        let active_forwarding_serial = if forwarding {
+            self.active_usb_serial.lock().clone()
+        } else {
+            None
+        };
 
         let usb_status = phonecam_protocol::UsbStatus {
             adb_available,
@@ -4228,15 +4351,17 @@ impl Runtime {
 
         {
             let mut state = self.state.lock();
+            state.active_forwarding_serial = active_forwarding_serial;
             if let Some(core) = &mut state.core {
                 core.usb = usb_status;
             }
 
-            // A phone on the cable that has not been approved needs saying,
-            // because the fix is on the phone and nothing on this screen can do
-            // it for the user.
-            let notice = if !devices.is_empty() && !authorized {
+            // Emit UsbUnauthorized ONLY when an unauthorized device is present, and
+            // AdbOffline when offline devices are present without any ready device.
+            let notice = if has_unauthorized && !authorized {
                 Some((FailureCode::UsbUnauthorized, "usb"))
+            } else if has_offline && !authorized {
+                Some((FailureCode::AdbOffline, "usb"))
             } else if self.adb_checked.load(Ordering::Relaxed) && error.is_some() && !adb_available
             {
                 // Only a recorded failure counts. Absence of evidence is not
@@ -4631,32 +4756,31 @@ impl Runtime {
         }
     }
 
+    fn ensure_adb(&self) -> Option<crate::adb::Adb> {
+        let existing = self.adb.lock().clone();
+        if existing.is_some() {
+            return existing;
+        }
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()));
+        self.adb_checked.store(true, Ordering::Relaxed);
+        match crate::adb::Adb::locate(exe_dir.as_deref()) {
+            Ok(found) => {
+                *self.adb_error.lock() = None;
+                *self.adb.lock() = Some(found.clone());
+                Some(found)
+            }
+            Err(error) => {
+                *self.adb_error.lock() = Some(error);
+                None
+            }
+        }
+    }
+
     /// Restarts the ADB server (or re-locates ADB if missing) and refreshes USB state.
     pub fn restart_adb(&self) {
-        let adb = {
-            let existing = self.adb.lock().clone();
-            if let Some(adb) = existing {
-                Some(adb)
-            } else {
-                let exe_dir = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|p| p.to_path_buf()));
-                self.adb_checked.store(true, Ordering::Relaxed);
-                match crate::adb::Adb::locate(exe_dir.as_deref()) {
-                    Ok(found) => {
-                        *self.adb_error.lock() = None;
-                        *self.adb.lock() = Some(found.clone());
-                        Some(found)
-                    }
-                    Err(error) => {
-                        *self.adb_error.lock() = Some(error);
-                        None
-                    }
-                }
-            }
-        };
-
-        if let Some(adb) = adb {
+        if let Some(adb) = self.ensure_adb() {
             match adb.restart_server() {
                 Ok(()) => {
                     *self.adb_error.lock() = None;
@@ -4666,6 +4790,174 @@ impl Runtime {
                     *self.adb_error.lock() = Some(error.clone());
                     self.log_error("usb_restart_failed", &error);
                 }
+            }
+        }
+
+        self.poll_usb();
+        self.broadcast_state();
+    }
+
+    /// Runs `adb reconnect offline` to recover stale USB or Wireless ADB entries without
+    /// killing the ADB server daemon.
+    pub fn reconnect_adb_offline(&self) {
+        let Some(adb) = self.ensure_adb() else {
+            self.poll_usb();
+            self.broadcast_state();
+            return;
+        };
+
+        match adb.reconnect_offline() {
+            Ok(output) => {
+                *self.adb_error.lock() = None;
+                let msg = if output.is_empty() {
+                    "Reconnected offline ADB devices".to_string()
+                } else {
+                    format!("ADB reconnect: {output}")
+                };
+                self.log_info(&msg);
+                self.state
+                    .lock()
+                    .set_toast(msg, phonecam_ui::theme::Timing::TOAST_MS as i64);
+            }
+            Err(error) => {
+                self.log_error("adb_reconnect_failed", &error);
+                self.state
+                    .lock()
+                    .set_toast(error, phonecam_ui::theme::Timing::TOAST_MS as i64);
+            }
+        }
+
+        self.poll_usb();
+        self.broadcast_state();
+    }
+
+    /// Disconnects a wireless/network ADB device (`adb disconnect <serial>`).
+    pub fn disconnect_adb_device(&self, serial: String) {
+        let Some(adb) = self.ensure_adb() else {
+            self.poll_usb();
+            self.broadcast_state();
+            return;
+        };
+
+        let clear_active = self.active_usb_serial.lock().as_deref() == Some(serial.as_str());
+        if clear_active {
+            *self.active_usb_serial.lock() = None;
+            let _ = adb.disable_reverse(self.service_port(), Some(&serial));
+        }
+
+        match adb.disconnect(&serial) {
+            Ok(output) => {
+                let msg = if output.is_empty() {
+                    format!("Disconnected {serial}")
+                } else {
+                    output
+                };
+                self.log_info(&msg);
+                self.state
+                    .lock()
+                    .set_toast(msg, phonecam_ui::theme::Timing::TOAST_MS as i64);
+            }
+            Err(error) => {
+                self.log_error("adb_disconnect_failed", &error);
+                self.state
+                    .lock()
+                    .set_toast(error, phonecam_ui::theme::Timing::TOAST_MS as i64);
+            }
+        }
+
+        self.poll_usb();
+        self.broadcast_state();
+    }
+
+    /// Connects to a Wireless Debugging endpoint (`adb connect <addr>`).
+    pub fn connect_wireless_adb(&self, addr: String) {
+        let Some(adb) = self.ensure_adb() else {
+            self.poll_usb();
+            self.broadcast_state();
+            return;
+        };
+
+        match adb.connect(&addr) {
+            Ok(output) => {
+                self.log_info(&format!("wireless ADB connected: {output}"));
+                self.state
+                    .lock()
+                    .set_toast(output, phonecam_ui::theme::Timing::TOAST_MS as i64);
+            }
+            Err(error) => {
+                self.log_error("wireless_adb_connect_failed", &error);
+                self.state
+                    .lock()
+                    .set_toast(error, phonecam_ui::theme::Timing::TOAST_MS as i64);
+            }
+        }
+
+        self.poll_usb();
+        self.broadcast_state();
+    }
+
+    /// Pairs with Android 11+ Wireless Debugging (`adb pair <pair_addr> <pair_code>`) and
+    /// connects to `connect_addr` (or an mDNS-discovered `_adb-tls-connect._tcp` endpoint).
+    pub fn pair_and_connect_wireless_adb(
+        &self,
+        pair_addr: String,
+        pair_code: String,
+        connect_addr: String,
+    ) {
+        let Some(adb) = self.ensure_adb() else {
+            self.poll_usb();
+            self.broadcast_state();
+            return;
+        };
+
+        match adb.pair(&pair_addr, &pair_code) {
+            Ok(pair_msg) => {
+                self.log_info(&format!("wireless ADB paired with {}", pair_addr.trim()));
+                let explicit_connect = connect_addr.trim();
+                let resolved_connect = if !explicit_connect.is_empty() {
+                    Some(explicit_connect.to_string())
+                } else {
+                    adb.mdns_services().ok().and_then(|out| {
+                        crate::adb::parse_mdns_connect_endpoint(&out, Some(pair_addr.trim()))
+                    })
+                };
+
+                if let Some(target_addr) = resolved_connect {
+                    match adb.connect(&target_addr) {
+                        Ok(conn_msg) => {
+                            self.log_info(&format!("wireless ADB connected: {conn_msg}"));
+                            self.state.lock().set_toast(
+                                format!("Paired & connected to {target_addr}"),
+                                phonecam_ui::theme::Timing::TOAST_MS as i64,
+                            );
+                        }
+                        Err(err) => {
+                            self.log_error("wireless_adb_connect_failed", &err);
+                            self.state.lock().set_toast(
+                                format!("Paired, but connect failed: {err}"),
+                                phonecam_ui::theme::Timing::TOAST_MS as i64,
+                            );
+                        }
+                    }
+                } else {
+                    let msg = if pair_msg.is_empty() {
+                        format!(
+                            "Paired with {}. Enter connect IP:port to connect.",
+                            pair_addr.trim()
+                        )
+                    } else {
+                        pair_msg
+                    };
+                    self.state
+                        .lock()
+                        .set_toast(msg, phonecam_ui::theme::Timing::TOAST_MS as i64);
+                }
+            }
+            Err(error) => {
+                self.log_error("wireless_adb_pair_failed", &error);
+                self.state
+                    .lock()
+                    .set_toast(error, phonecam_ui::theme::Timing::TOAST_MS as i64);
             }
         }
 
@@ -4720,6 +5012,13 @@ impl Runtime {
     pub fn open_update_url(&self, url: &str) {
         if let Err(err) = crate::updater::open_update_url(url) {
             self.log_error("open_update_url_failed", &err);
+        }
+    }
+
+    /// Opens a validated external `https://` or `http://` URL in the system's default browser.
+    pub fn open_external_url(&self, url: &str) {
+        if let Err(err) = crate::updater::open_external_url(url) {
+            self.log_error("open_external_url_failed", &err);
         }
     }
 
@@ -6159,5 +6458,170 @@ LUT_3D_SIZE 2
         runtime.expire_gesture_chip_if_due(future);
         assert_eq!(runtime.state.lock().gesture_action, None);
         assert_eq!(runtime.state.lock().active_gesture, None);
+    }
+
+    #[test]
+    fn sync_usb_state_separates_offline_from_unauthorized_and_tracks_forwarding_serial() {
+        use crate::adb::AdbDevice;
+
+        let runtime = Runtime::new(&phonecam_ui::views::state::Settings::default());
+        runtime.broadcast_state();
+
+        // An offline wireless ADB device must emit AdbOffline, NOT UsbUnauthorized.
+        runtime.sync_usb_state(
+            vec![AdbDevice {
+                serial: "192.168.1.50:41451".into(),
+                model: "SM_A346E".into(),
+                state: "offline".into(),
+            }],
+            false,
+        );
+        {
+            let state = runtime.state.lock();
+            assert!(state.has_notice(FailureCode::AdbOffline));
+            assert!(!state.has_notice(FailureCode::UsbUnauthorized));
+            assert_eq!(state.active_forwarding_serial, None);
+        }
+
+        // Active forwarding populates active_forwarding_serial from active_usb_serial only when forwarding.
+        *runtime.active_usb_serial.lock() = Some("R5CX12345".into());
+        runtime.sync_usb_state(
+            vec![
+                AdbDevice {
+                    serial: "R5CX12345".into(),
+                    model: "Galaxy".into(),
+                    state: "device".into(),
+                },
+                AdbDevice {
+                    serial: "192.168.1.50:41451".into(),
+                    model: "SM_A346E".into(),
+                    state: "offline".into(),
+                },
+            ],
+            true,
+        );
+        {
+            let state = runtime.state.lock();
+            assert!(!state.has_notice(FailureCode::AdbOffline));
+            assert!(!state.has_notice(FailureCode::UsbUnauthorized));
+            assert_eq!(state.active_forwarding_serial.as_deref(), Some("R5CX12345"));
+        }
+    }
+
+    #[test]
+    fn sync_gesture_hold_hud_propagates_candidate_progress_and_clears() {
+        let runtime = Runtime::new(&phonecam_ui::views::state::Settings::default());
+        let mut scratch = PublishScratch::default();
+
+        runtime.sync_gesture_hold_hud(
+            &mut scratch,
+            Some(phonecam_media::HandGesture::PeaceV),
+            0.48,
+        );
+        {
+            let state = runtime.state.lock();
+            assert_eq!(state.gesture_candidate.as_deref(), Some("Peace / V-Sign"));
+            assert!((state.gesture_hold_progress - 0.48).abs() < 1e-6);
+        }
+
+        // Clearing active candidate resets HUD progress and label immediately.
+        runtime.sync_gesture_hold_hud(&mut scratch, None, 0.0);
+        {
+            let state = runtime.state.lock();
+            assert_eq!(state.gesture_candidate, None);
+            assert_eq!(state.gesture_hold_progress, 0.0);
+        }
+    }
+
+    fn test_sps_annex_b(width_mbs: u32, height_mbs: u32, crop_bottom: u32) -> Vec<u8> {
+        let mut bits: Vec<u8> = Vec::new();
+        let push_bits = |bits: &mut Vec<u8>, value: u32, count: u32| {
+            for i in (0..count).rev() {
+                bits.push(((value >> i) & 1) as u8);
+            }
+        };
+        let push_ue = |bits: &mut Vec<u8>, value: u32| {
+            let v = value + 1;
+            let len = 32 - v.leading_zeros();
+            for _ in 0..len - 1 {
+                bits.push(0);
+            }
+            push_bits(bits, v, len);
+        };
+        push_bits(&mut bits, 66, 8);
+        push_bits(&mut bits, 0xC0, 8);
+        push_bits(&mut bits, 30, 8);
+        push_ue(&mut bits, 0);
+        push_ue(&mut bits, 0);
+        push_ue(&mut bits, 0);
+        push_ue(&mut bits, 4);
+        push_ue(&mut bits, 1);
+        push_bits(&mut bits, 0, 1);
+        push_ue(&mut bits, width_mbs - 1);
+        push_ue(&mut bits, height_mbs - 1);
+        push_bits(&mut bits, 1, 1);
+        push_bits(&mut bits, 1, 1);
+        if crop_bottom > 0 {
+            push_bits(&mut bits, 1, 1);
+            push_ue(&mut bits, 0);
+            push_ue(&mut bits, 0);
+            push_ue(&mut bits, 0);
+            push_ue(&mut bits, crop_bottom);
+        } else {
+            push_bits(&mut bits, 0, 1);
+        }
+        push_bits(&mut bits, 0, 1);
+        push_bits(&mut bits, 1, 1);
+        while bits.len() % 8 != 0 {
+            bits.push(0);
+        }
+        let mut out = vec![0x00, 0x00, 0x00, 0x01, 0x67];
+        for chunk in bits.chunks(8) {
+            let mut b = 0u8;
+            for &bit in chunk {
+                b = (b << 1) | bit;
+            }
+            out.push(b);
+        }
+        out
+    }
+
+    #[test]
+    fn codec_config_size_change_resets_saw_keyframe_and_decoder() {
+        let mut decoder = H264Decoder::new().expect("create decoder");
+        let sps_720 = test_sps_annex_b(80, 45, 0);
+        let sps_1080 = test_sps_annex_b(120, 68, 4);
+
+        let mut saw_keyframe = false;
+        let mut errors = 0;
+
+        apply_codec_config_packet(&mut decoder, &sps_720, &mut saw_keyframe, &mut errors);
+        assert_eq!(
+            decoder.dimensions(),
+            Some(phonecam_media::Dimensions {
+                width: 1280,
+                height: 720
+            })
+        );
+
+        // Simulate active 720p stream where a keyframe was already seen.
+        saw_keyframe = true;
+        errors = 2;
+
+        // Receiving another 720p SPS keeps saw_keyframe intact.
+        apply_codec_config_packet(&mut decoder, &sps_720, &mut saw_keyframe, &mut errors);
+        assert!(saw_keyframe);
+
+        // Switching 720p -> 1080p resets saw_keyframe so delta frames wait for IDR.
+        apply_codec_config_packet(&mut decoder, &sps_1080, &mut saw_keyframe, &mut errors);
+        assert!(!saw_keyframe);
+        assert_eq!(errors, 0);
+        assert_eq!(
+            decoder.dimensions(),
+            Some(phonecam_media::Dimensions {
+                width: 1920,
+                height: 1080
+            })
+        );
     }
 }

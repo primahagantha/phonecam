@@ -102,6 +102,8 @@ struct SettingsFile {
     #[serde(default)]
     auto_rotate: Option<bool>,
     #[serde(default)]
+    show_debug_console: Option<bool>,
+    #[serde(default)]
     server_id: Option<String>,
 }
 
@@ -232,6 +234,9 @@ fn coerce(file: SettingsFile) -> Settings {
         ),
         auto_start_stream: file.auto_start_stream.unwrap_or(defaults.auto_start_stream),
         auto_rotate: file.auto_rotate.unwrap_or(defaults.auto_rotate),
+        show_debug_console: file
+            .show_debug_console
+            .unwrap_or(defaults.show_debug_console),
     }
 }
 
@@ -374,6 +379,7 @@ fn save_at(
         audio_output_device: settings.audio_output_device.clone(),
         auto_start_stream: Some(settings.auto_start_stream),
         auto_rotate: Some(settings.auto_rotate),
+        show_debug_console: Some(settings.show_debug_console),
         server_id: preserved_server_id,
     };
 
@@ -531,10 +537,14 @@ mod tests {
         let defaults = parse("{}");
         assert!(defaults.auto_start_stream);
         assert!(!defaults.auto_rotate);
+        assert!(!defaults.show_debug_console);
 
-        let toggled = parse(r#"{"auto_start_stream": false, "auto_rotate": true}"#);
+        let toggled = parse(
+            r#"{"auto_start_stream": false, "auto_rotate": true, "show_debug_console": true}"#,
+        );
         assert!(!toggled.auto_start_stream);
         assert!(toggled.auto_rotate);
+        assert!(toggled.show_debug_console);
     }
 
     #[test]

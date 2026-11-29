@@ -70,30 +70,32 @@ impl Adb {
             }
         }
 
-        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut bundled_candidates: Vec<PathBuf> = Vec::new();
+        let mut system_candidates: Vec<PathBuf> = Vec::new();
 
         if let Some(dir) = exe_dir {
-            candidates.push(dir.join(ADB_EXE));
-            candidates.push(dir.join("platform-tools").join(ADB_EXE));
+            bundled_candidates.push(dir.join(ADB_EXE));
+            bundled_candidates.push(dir.join("platform-tools").join(ADB_EXE));
             if let Some(parent) = dir.parent() {
-                candidates.push(parent.join("dist").join("unpacked").join(ADB_EXE));
+                bundled_candidates.push(parent.join("dist").join("unpacked").join(ADB_EXE));
                 if let Some(grandparent) = parent.parent() {
-                    candidates.push(grandparent.join("dist").join("unpacked").join(ADB_EXE));
+                    bundled_candidates
+                        .push(grandparent.join("dist").join("unpacked").join(ADB_EXE));
                 }
             }
         }
 
         if let Some(cwd) = current_dir {
-            candidates.push(cwd.join(ADB_EXE));
-            candidates.push(cwd.join("dist").join("unpacked").join(ADB_EXE));
-            candidates.push(cwd.join("platform-tools").join(ADB_EXE));
+            bundled_candidates.push(cwd.join(ADB_EXE));
+            bundled_candidates.push(cwd.join("dist").join("unpacked").join(ADB_EXE));
+            bundled_candidates.push(cwd.join("platform-tools").join(ADB_EXE));
         }
 
         #[cfg(windows)]
         {
             if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
                 if !local_app_data.is_empty() {
-                    candidates.push(
+                    system_candidates.push(
                         PathBuf::from(local_app_data)
                             .join("Android")
                             .join("Sdk")
@@ -105,7 +107,7 @@ impl Adb {
 
             if let Ok(user_profile) = std::env::var("USERPROFILE") {
                 if !user_profile.is_empty() {
-                    candidates.push(
+                    system_candidates.push(
                         PathBuf::from(user_profile)
                             .join("AppData")
                             .join("Local")
@@ -117,22 +119,22 @@ impl Adb {
                 }
             }
 
-            candidates.push(PathBuf::from(r"C:\Program Files\PhoneCam").join(ADB_EXE));
-            candidates.push(PathBuf::from(r"C:\platform-tools").join(ADB_EXE));
+            system_candidates.push(PathBuf::from(r"C:\Program Files\PhoneCam").join(ADB_EXE));
+            system_candidates.push(PathBuf::from(r"C:\platform-tools").join(ADB_EXE));
         }
 
         #[cfg(not(windows))]
         {
             if let Ok(home) = std::env::var("HOME") {
                 if !home.is_empty() {
-                    candidates.push(
+                    system_candidates.push(
                         PathBuf::from(&home)
                             .join("Android")
                             .join("Sdk")
                             .join("platform-tools")
                             .join(ADB_EXE),
                     );
-                    candidates.push(
+                    system_candidates.push(
                         PathBuf::from(&home)
                             .join("Library")
                             .join("Android")
@@ -142,28 +144,54 @@ impl Adb {
                     );
                 }
             }
-            candidates.push(PathBuf::from("/usr/bin").join(ADB_EXE));
-            candidates.push(PathBuf::from("/usr/local/bin").join(ADB_EXE));
+            system_candidates.push(PathBuf::from("/usr/bin").join(ADB_EXE));
+            system_candidates.push(PathBuf::from("/usr/local/bin").join(ADB_EXE));
         }
 
         for variable in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
             if let Ok(root) = std::env::var(variable) {
                 if !root.is_empty() {
-                    candidates.push(PathBuf::from(root).join("platform-tools").join(ADB_EXE));
+                    system_candidates
+                        .push(PathBuf::from(root).join("platform-tools").join(ADB_EXE));
                 }
             }
         }
 
         if let Ok(path) = std::env::var("PATH") {
             for entry in std::env::split_paths(&path) {
-                candidates.push(entry.join(ADB_EXE));
+                system_candidates.push(entry.join(ADB_EXE));
             }
         }
 
-        for candidate in candidates {
-            if candidate.is_file() {
-                return Ok(Self { path: candidate });
+        let first_bundled = bundled_candidates.into_iter().find(|p| p.is_file());
+        let first_system = system_candidates.iter().find(|p| p.is_file()).cloned();
+
+        // Avoid clobbering an already-running system ADB daemon (e.g. Android Studio /
+        // Wireless Debugging session on 127.0.0.1:5037) if the bundled adb client has
+        // a different server protocol version than the active daemon.
+        if let Some(server_ver) = active_adb_server_version() {
+            let bundled_matches = first_bundled
+                .as_deref()
+                .and_then(adb_client_protocol_version)
+                .map(|v| v == server_ver)
+                .unwrap_or(true);
+            if !bundled_matches {
+                if let Some(sys) = system_candidates
+                    .into_iter()
+                    .find(|p| p.is_file() && adb_client_protocol_version(p) == Some(server_ver))
+                {
+                    tracing::info!(
+                        server_ver,
+                        path = %sys.display(),
+                        "active ADB server detected; using matching system adb to preserve existing connections"
+                    );
+                    return Ok(Self { path: sys });
+                }
             }
+        }
+
+        if let Some(candidate) = first_bundled.or(first_system) {
+            return Ok(Self { path: candidate });
         }
 
         Err("adb wasn't found. USB mode needs Android platform-tools installed.".into())
@@ -266,6 +294,93 @@ impl Adb {
             return Err(output.trim().to_string());
         }
         Ok(())
+    }
+
+    /// Pairs with an Android 11+ Wireless Debugging endpoint (`adb pair <addr> <code>`).
+    pub fn pair(&self, addr: &str, code: &str) -> Result<String, String> {
+        let addr = validate_adb_arg(addr, "pairing address")?;
+        let code = validate_adb_arg(code, "pairing code")?;
+        let output = self.run(&["pair", addr, code], Duration::from_secs(15))?;
+        let trimmed = output.trim().to_string();
+        let lowered = trimmed.to_lowercase();
+        if lowered.contains("successfully paired") {
+            return Ok(trimmed);
+        }
+        if lowered.contains("failed")
+            || lowered.contains("error")
+            || lowered.contains("cannot")
+            || lowered.contains("invalid")
+            || lowered.contains("unable")
+        {
+            return Err(if trimmed.is_empty() {
+                "ADB wireless pairing failed".into()
+            } else {
+                trimmed
+            });
+        }
+        Ok(trimmed)
+    }
+
+    /// Connects to a Wireless Debugging or network ADB endpoint (`adb connect <addr>`).
+    pub fn connect(&self, addr: &str) -> Result<String, String> {
+        let addr = validate_adb_arg(addr, "device address")?;
+        let output = self.run(&["connect", addr], Duration::from_secs(10))?;
+        let trimmed = output.trim().to_string();
+        let lowered = trimmed.to_lowercase();
+        if lowered.contains("failed")
+            || lowered.contains("cannot")
+            || lowered.contains("unable")
+            || lowered.contains("error")
+            || lowered.contains("refused")
+        {
+            return Err(if trimmed.is_empty() {
+                format!("Could not connect to {addr}")
+            } else {
+                trimmed
+            });
+        }
+        if lowered.contains("connected to") || lowered.contains("already connected") {
+            return Ok(trimmed);
+        }
+        Err(if trimmed.is_empty() {
+            format!("Could not connect to {addr}")
+        } else {
+            trimmed
+        })
+    }
+
+    /// Disconnects a network/wireless ADB endpoint (`adb disconnect <addr>`).
+    pub fn disconnect(&self, addr: &str) -> Result<String, String> {
+        let addr = validate_adb_arg(addr, "device address")?;
+        let output = self.run(&["disconnect", addr], Duration::from_secs(8))?;
+        let trimmed = output.trim().to_string();
+        let lowered = trimmed.to_lowercase();
+        if lowered.contains("error") || lowered.contains("cannot") || lowered.contains("no such") {
+            return Err(trimmed);
+        }
+        Ok(trimmed)
+    }
+
+    /// Requests ADB to reconnect offline devices (`adb reconnect offline`).
+    pub fn reconnect_offline(&self) -> Result<String, String> {
+        let output = self.run(&["reconnect", "offline"], Duration::from_secs(10))?;
+        let trimmed = output.trim().to_string();
+        let lowered = trimmed.to_lowercase();
+        if lowered.contains("error") || lowered.contains("cannot") || lowered.contains("failed") {
+            return Err(trimmed);
+        }
+        Ok(trimmed)
+    }
+
+    /// Discovers Wireless Debugging endpoints advertised over mDNS (`adb mdns services`).
+    pub fn mdns_services(&self) -> Result<String, String> {
+        let output = self.run(&["mdns", "services"], Duration::from_secs(6))?;
+        let trimmed = output.trim().to_string();
+        let lowered = trimmed.to_lowercase();
+        if lowered.contains("error") || lowered.contains("cannot") {
+            return Err(trimmed);
+        }
+        Ok(trimmed)
     }
 
     /// Lists the phones on the cable.
@@ -471,6 +586,108 @@ impl Adb {
             Err(output.trim().to_string())
         }
     }
+}
+
+fn validate_adb_arg<'a>(value: &'a str, label: &str) -> Result<&'a str, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} cannot be empty"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{label} cannot start with '-'"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("{label} cannot contain whitespace"));
+    }
+    Ok(trimmed)
+}
+
+fn adb_server_port() -> u16 {
+    std::env::var("ANDROID_ADB_SERVER_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(5037)
+}
+
+/// Queries an already-running local ADB daemon's protocol version without spawning `adb.exe`.
+pub fn active_adb_server_version() -> Option<u32> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], adb_server_port()));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(80)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
+    stream.write_all(b"000chost:version").ok()?;
+    let mut resp = [0u8; 16];
+    let n = stream.read(&mut resp).ok()?;
+    let text = std::str::from_utf8(&resp[..n]).ok()?;
+    let hex = text.strip_prefix("OKAY0004")?;
+    u32::from_str_radix(hex.get(..4)?, 16).ok()
+}
+
+/// Parses `Android Debug Bridge version X.Y.<proto>` from `adb --version` output.
+pub fn parse_adb_protocol_version(output: &str) -> Option<u32> {
+    for line in output.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Android Debug Bridge version ") {
+            if let Some(proto) = rest.rsplit('.').next() {
+                if let Ok(v) = proto.trim().parse::<u32>() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses `adb mdns services` output for a `_adb-tls-connect._tcp` `ip:port` endpoint,
+/// optionally matching the IPv4/host portion of `pair_addr`.
+pub fn parse_mdns_connect_endpoint(output: &str, pair_addr: Option<&str>) -> Option<String> {
+    let pair_host = pair_addr
+        .and_then(|addr| addr.trim().rsplit_once(':'))
+        .map(|(host, _)| host);
+
+    let mut fallback: Option<String> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("List of") {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let _service = parts.next();
+        let kind = parts.next()?;
+        let endpoint = parts.next()?;
+        if !kind.contains("_adb-tls-connect._tcp") {
+            continue;
+        }
+        if let Some(host) = pair_host {
+            if endpoint
+                .rsplit_once(':')
+                .is_some_and(|(ep_host, _)| ep_host == host)
+            {
+                return Some(endpoint.to_string());
+            }
+        } else if fallback.is_none() {
+            fallback = Some(endpoint.to_string());
+        }
+        if fallback.is_none() {
+            fallback = Some(endpoint.to_string());
+        }
+    }
+    fallback
+}
+
+fn adb_client_protocol_version(path: &Path) -> Option<u32> {
+    let out = Command::new(path)
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags_no_window()
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_adb_protocol_version(&stdout)
 }
 
 fn build_serial_args<'a>(serial: Option<&'a str>, args: &[&'a str]) -> Vec<&'a str> {
@@ -840,5 +1057,47 @@ mod tests {
         assert!(!is_service_not_exported(
             "Starting service: Intent { cmp=com.phonecam.camera/.service.CameraStreamService }\n"
         ));
+    }
+
+    #[test]
+    fn wireless_adb_arg_validation_rejects_empty_whitespace_and_flags() {
+        let adb = Adb {
+            path: PathBuf::from("adb"),
+        };
+        assert!(adb.pair("", "123456").is_err());
+        assert!(adb.pair("192.168.1.50:37123", "").is_err());
+        assert!(adb.pair("-s", "123456").is_err());
+        assert!(adb.pair("192.168.1.50:37123 extra", "123456").is_err());
+        assert!(adb.connect("").is_err());
+        assert!(adb.connect("--help").is_err());
+        assert!(adb.connect("192.168.1.50:5555\n").is_err());
+        assert!(adb.disconnect(" ").is_err());
+        assert!(adb.disconnect("-H").is_err());
+        assert_eq!(
+            validate_adb_arg("  192.168.1.50:5555  ", "device address").unwrap(),
+            "192.168.1.50:5555"
+        );
+    }
+
+    #[test]
+    fn parse_adb_protocol_version_and_mdns_connect_endpoint() {
+        let ver = "Android Debug Bridge version 1.0.41\nVersion 35.0.2-12147458\n";
+        assert_eq!(parse_adb_protocol_version(ver), Some(41));
+        assert_eq!(parse_adb_protocol_version("not adb output"), None);
+
+        let mdns = "\
+List of discovered mdns services
+adb-phone-123\t_adb-tls-pairing._tcp\t192.168.1.50:37123
+adb-phone-123\t_adb-tls-connect._tcp\t192.168.1.50:41451
+adb-other-456\t_adb-tls-connect._tcp\t192.168.1.99:42222
+";
+        assert_eq!(
+            parse_mdns_connect_endpoint(mdns, Some("192.168.1.50:37123")).as_deref(),
+            Some("192.168.1.50:41451")
+        );
+        assert_eq!(
+            parse_mdns_connect_endpoint(mdns, Some("192.168.1.99:39000")).as_deref(),
+            Some("192.168.1.99:42222")
+        );
     }
 }

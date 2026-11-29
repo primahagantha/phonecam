@@ -14,6 +14,7 @@
 //!   Frame Server, fed through the same `framebuffer-v2.bin` with the same
 //!   68-byte header.
 
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 #![allow(
     clippy::field_reassign_with_default,
     clippy::collapsible_if,
@@ -24,7 +25,7 @@
     clippy::unnecessary_cast
 )]
 
-use phonecam_app::{logging, runtime, settings, tray};
+use phonecam_app::{console, logging, runtime, settings, tray};
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -82,7 +83,11 @@ fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     let _timer_guard = MultimediaTimerGuard::new();
 
+    let console_flag = std::env::args().any(|arg| arg == "--console");
     let settings = settings::load();
+    if console_flag || settings.show_debug_console {
+        console::set_visible(true, console_flag);
+    }
     logging::init(settings.log_level);
     tracing::info!("PhoneCam starting");
 
@@ -415,6 +420,28 @@ fn apply_effect(
             let rt = runtime.clone();
             let _ = adb_tx.send(Box::new(move || rt.restart_adb()));
         }
+        SideEffect::ReconnectAdb => {
+            let rt = runtime.clone();
+            let _ = adb_tx.send(Box::new(move || rt.reconnect_adb_offline()));
+        }
+        SideEffect::DisconnectAdbDevice(serial) => {
+            let rt = runtime.clone();
+            let _ = adb_tx.send(Box::new(move || rt.disconnect_adb_device(serial)));
+        }
+        SideEffect::ConnectWirelessAdb(addr) => {
+            let rt = runtime.clone();
+            let _ = adb_tx.send(Box::new(move || rt.connect_wireless_adb(addr)));
+        }
+        SideEffect::PairAndConnectWirelessAdb {
+            pair_addr,
+            pair_code,
+            connect_addr,
+        } => {
+            let rt = runtime.clone();
+            let _ = adb_tx.send(Box::new(move || {
+                rt.pair_and_connect_wireless_adb(pair_addr, pair_code, connect_addr)
+            }));
+        }
         SideEffect::OpenPlatformToolsUrl => open_platform_tools_url(runtime),
         SideEffect::ForgetDevice(target_id) => runtime.forget_device(target_id.as_deref()),
         SideEffect::SetTab(tab) => {
@@ -608,6 +635,16 @@ fn apply_effect(
         SideEffect::SetAudioOutputDevice(device) => runtime.set_audio_output_device(device),
         SideEffect::SetAutoStartStream(enabled) => runtime.set_auto_start_stream(enabled),
         SideEffect::SetAutoRotate(enabled) => runtime.set_auto_rotate(enabled),
+        SideEffect::SetDebugConsole(enabled) => {
+            console::set_visible(enabled, false);
+            let snapshot = {
+                let mut state = runtime.state.lock();
+                state.settings.show_debug_console = enabled;
+                state.clone()
+            };
+            let _ = settings::save(&snapshot.settings);
+            runtime.bump_state_version();
+        }
         SideEffect::SetLogLevel(level) => {
             logging::set_level(level);
             runtime.set_log_level(level);
@@ -762,6 +799,7 @@ fn apply_effect(
         }
         SideEffect::CheckForUpdates => runtime.check_for_updates(),
         SideEffect::OpenUpdateUrl(url) => runtime.open_update_url(&url),
+        SideEffect::OpenExternalUrl(url) => runtime.open_external_url(&url),
     }
 }
 
