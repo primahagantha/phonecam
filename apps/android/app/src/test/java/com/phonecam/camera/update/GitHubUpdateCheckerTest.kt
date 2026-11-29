@@ -254,9 +254,9 @@ class GitHubUpdateCheckerTest {
         """.trimIndent()
         val blocks = com.phonecam.camera.ui.components.parseChangelogBlocks(md)
         assertEquals(4, blocks.size)
-        assertEquals(com.phonecam.camera.ui.components.ChangelogBlock.Heading("What's New"), blocks[0])
-        assertEquals(com.phonecam.camera.ui.components.ChangelogBlock.Bullet("Fixed **60 fps** pipeline"), blocks[1])
-        assertEquals(com.phonecam.camera.ui.components.ChangelogBlock.Bullet("Fixed landscape preview"), blocks[2])
+        assertEquals(com.phonecam.camera.ui.components.ChangelogBlock.Heading(3, "What's New"), blocks[0])
+        assertEquals(com.phonecam.camera.ui.components.ChangelogBlock.Bullet(0, "Fixed **60 fps** pipeline"), blocks[1])
+        assertEquals(com.phonecam.camera.ui.components.ChangelogBlock.Bullet(0, "Fixed landscape preview"), blocks[2])
         assertEquals(com.phonecam.camera.ui.components.ChangelogBlock.Paragraph("Plain summary line"), blocks[3])
     }
 

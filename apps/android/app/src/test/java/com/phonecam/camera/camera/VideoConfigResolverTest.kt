@@ -330,4 +330,23 @@ class VideoConfigResolverTest {
         assertEquals(60, resolvedAuto60.fps)
         assertEquals(ResolvedVideoConfig.FPS_MODE_HIGH_SPEED, resolvedAuto60.fpsMode)
     }
+
+    @Test
+    fun `uses per-size normalAe60Sizes so small normal-ae 60fps size never misclassifies 720p high-speed`() {
+        val resolved = VideoConfigResolver.resolve(
+            requestedResolution = "1280x720",
+            requestedFps = 60,
+            requestedBitrate = null,
+            supportedSizes = listOf(1920 to 1080, 1280 to 720, 640 to 480),
+            supportedFps = listOf(24, 30, 60),
+            highSpeedSizes = listOf(1280 to 720),
+            supportsNormalAe60 = true,
+            resolutionMaxFps = mapOf("1920x1080" to 30, "1280x720" to 60, "640x480" to 60),
+            normalAe60Sizes = listOf(640 to 480),
+        )
+        assertEquals(1280, resolved.width)
+        assertEquals(720, resolved.height)
+        assertEquals(60, resolved.fps)
+        assertEquals(ResolvedVideoConfig.FPS_MODE_HIGH_SPEED, resolved.fpsMode)
+    }
 }

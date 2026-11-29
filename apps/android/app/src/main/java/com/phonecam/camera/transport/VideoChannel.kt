@@ -34,10 +34,13 @@ class VideoChannel(
     private val connection: PeerConnection,
     private val onClosed: ((Throwable?) -> Unit)? = null,
     private val onRequestKeyframe: (() -> Unit)? = null,
+    targetFps: Int = 30,
 ) {
 
-    private val queue = ArrayBlockingQueue<PendingFrame>(QUEUE_CAPACITY)
-    private val recyclePool = ArrayBlockingQueue<PendingFrame>(POOL_CAPACITY)
+    @Volatile
+    private var configuredFps: Int = targetFps
+    private val queue = ArrayBlockingQueue<PendingFrame>(QUEUE_CAPACITY_60FPS)
+    private val recyclePool = ArrayBlockingQueue<PendingFrame>(POOL_CAPACITY_60FPS)
     private val running = AtomicBoolean(false)
     private val sentFrames = AtomicLong(0)
     private val droppedFrames = AtomicLong(0)
@@ -46,6 +49,7 @@ class VideoChannel(
     /** Reporting state for `reportIfDue`; see that function for why it exists. */
     private val largestFrameBytes = AtomicLong(0)
     private val lastReportAtMs = AtomicLong(0)
+    private val lastKeyframeRequestAtMs = AtomicLong(0)
     private var lastSent = 0L
     private var lastDropped = 0L
     private var lastBytes = 0L
@@ -64,11 +68,17 @@ class VideoChannel(
         if (!running.compareAndSet(false, true)) return
         // Enforce low-latency TCP socket tuning even if connection was supplied directly.
         runCatching { connection.socket.tcpNoDelay = true }
-        runCatching { connection.socket.sendBufferSize = VIDEO_SEND_BUFFER_BYTES }
+        runCatching { connection.socket.sendBufferSize = sendBufferBytesFor(configuredFps) }
         writerThread = Thread({ writeLoop() }, "phonecam-video-writer").apply {
             priority = Thread.MAX_PRIORITY
             start()
         }
+    }
+
+    /** Updates queue depth and socket send buffer when switching between 30 fps and 60 fps. */
+    fun updateTargetFps(fps: Int) {
+        configuredFps = fps
+        runCatching { connection.socket.sendBufferSize = sendBufferBytesFor(fps) }
     }
 
     fun stop() {
@@ -133,28 +143,42 @@ class VideoChannel(
         pending.keyframe = frame.isKeyframe
         pending.codecConfig = frame.isCodecConfig
 
+        val activeCapacity = queueCapacityFor(configuredFps)
+        val activeEvictThreshold = keyframeEvictThresholdFor(configuredFps)
+
         // Low-latency catch-up: if queue has accumulated lag when a fresh IDR keyframe
         // arrives, all queued frames belong to the obsolete previous GOP. Evict them
         // so the stream catches up instantly to real-time, but keep any frame where
         // codecConfig == true so SPS/PPS is not dropped.
-        if (pending.keyframe && queue.size >= KEYFRAME_EVICT_THRESHOLD) {
+        if (pending.keyframe && queue.size >= activeEvictThreshold) {
             evictStaleFramesOnKeyframe()
         }
 
-        if (!queue.offer(pending)) {
+        val offered = if (queue.size < activeCapacity) queue.offer(pending) else false
+        if (!offered) {
             // Prefer dropping non-keyframes; a keyframe or codecConfig must replace stale frames.
             if (pending.keyframe || pending.codecConfig) {
                 evictStaleFramesOnKeyframe()
                 if (!queue.offer(pending)) {
                     droppedFrames.incrementAndGet()
                     recycleFrame(pending)
-                    onRequestKeyframe?.invoke()
+                    requestKeyframeIfAllowed()
                 }
             } else {
                 droppedFrames.incrementAndGet()
                 recycleFrame(pending)
-                onRequestKeyframe?.invoke()
+                requestKeyframeIfAllowed()
             }
+        }
+    }
+
+    private fun requestKeyframeIfAllowed() {
+        val cb = onRequestKeyframe ?: return
+        val now = System.currentTimeMillis()
+        val prev = lastKeyframeRequestAtMs.get()
+        if (prev != 0L && now - prev < KEYFRAME_REQUEST_COOLDOWN_MS) return
+        if (lastKeyframeRequestAtMs.compareAndSet(prev, now)) {
+            cb.invoke()
         }
     }
 
@@ -175,7 +199,7 @@ class VideoChannel(
             queue.offer(saved)
         }
         if (evictedCount > 0) {
-            onRequestKeyframe?.invoke()
+            requestKeyframeIfAllowed()
         }
     }
 
@@ -274,14 +298,31 @@ class VideoChannel(
         const val REPORT_INTERVAL_MS = 1_000L
 
         /**
-         * Tight 3-frame ceiling keeps end-to-end queuing delay under ~50ms at 60 FPS
-         * (~100ms at 30 FPS) while still absorbing single-frame scheduler jitter.
+         * Tight 3-frame ceiling keeps end-to-end queuing delay under ~100ms at 30 FPS;
+         * 60 FPS streams use 5 frames (~83ms) and a 256 KB send buffer so minor
+         * scheduler jitter never triggers keyframe-storm loops.
          */
         const val QUEUE_CAPACITY = 3
         const val KEYFRAME_EVICT_THRESHOLD = 2
         const val VIDEO_SEND_BUFFER_BYTES = 128 * 1024
+
+        const val QUEUE_CAPACITY_60FPS = 5
+        const val KEYFRAME_EVICT_THRESHOLD_60FPS = 4
+        const val VIDEO_SEND_BUFFER_BYTES_60FPS = 256 * 1024
+        const val KEYFRAME_REQUEST_COOLDOWN_MS = 1_000L
+
         const val POOL_CAPACITY = QUEUE_CAPACITY + 2
+        const val POOL_CAPACITY_60FPS = QUEUE_CAPACITY_60FPS + 2
         const val MIN_POOLED_FRAME_BYTES = 192 * 1024
         const val MAX_POOLED_FRAME_BYTES = 512 * 1024
+
+        internal fun queueCapacityFor(fps: Int): Int =
+            if (fps >= 60) QUEUE_CAPACITY_60FPS else QUEUE_CAPACITY
+
+        internal fun keyframeEvictThresholdFor(fps: Int): Int =
+            if (fps >= 60) KEYFRAME_EVICT_THRESHOLD_60FPS else KEYFRAME_EVICT_THRESHOLD
+
+        internal fun sendBufferBytesFor(fps: Int): Int =
+            if (fps >= 60) VIDEO_SEND_BUFFER_BYTES_60FPS else VIDEO_SEND_BUFFER_BYTES
     }
 }

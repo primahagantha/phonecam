@@ -53,9 +53,11 @@ class CameraCapabilityProbe(private val context: Context) {
             ?: return null
 
         val sizes = captureSizes(map)
-        val encoderSizes = if (encoder.supportedSizes.isEmpty()) sizes else {
-            sizes.filter { size ->
-                encoderSizesContains(encoder.supportedSizes, size)
+        val encoderSizes = if (encoder.supportedSizes.isEmpty() && !encoder.hasVideoCapabilities) {
+            sizes
+        } else {
+            sizes.filter { (w, h) ->
+                encoder.isSizeSupported(w, h)
             }.ifEmpty { sizes }
         }
 
@@ -68,7 +70,12 @@ class CameraCapabilityProbe(private val context: Context) {
 
         val resolutionMaxFps = linkedMapOf<String, Int>()
         for ((w, h) in offered) {
-            resolutionMaxFps["${w}x$h"] = maxFpsForSize(map, characteristics, w, h)
+            val camMax = maxFpsForSize(map, characteristics, w, h)
+            resolutionMaxFps["${w}x$h"] = if (camMax >= 60 && !encoder.isSizeAndRateSupported(w, h, 60)) {
+                minOf(camMax, 30)
+            } else {
+                camMax
+            }
         }
         val highSpeed60Sizes = highSpeedSizesFor60(map)
             .map { (w, h) -> if (w >= h) "${w}x$h" else "${h}x$w" }
@@ -123,12 +130,12 @@ class CameraCapabilityProbe(private val context: Context) {
     }
 
     private fun captureSizes(map: StreamConfigurationMap): List<Pair<Int, Int>> {
-        val recorderSizes = map.getOutputSizes(android.media.MediaRecorder::class.java) ?: emptyArray()
-        val surfaceSizes = map.getOutputSizes(android.view.Surface::class.java) ?: emptyArray()
-        val textureSizes = map.getOutputSizes(android.graphics.SurfaceTexture::class.java) ?: emptyArray()
-        val codecSizes = map.getOutputSizes(MediaCodecInfo.CodecCapabilities::class.java) ?: emptyArray()
+        val recorderSizes = runCatching { map.getOutputSizes(android.media.MediaRecorder::class.java) }.getOrNull() ?: emptyArray()
+        val surfaceSizes = runCatching { map.getOutputSizes(android.view.Surface::class.java) }.getOrNull() ?: emptyArray()
+        val textureSizes = runCatching { map.getOutputSizes(android.graphics.SurfaceTexture::class.java) }.getOrNull() ?: emptyArray()
+        val codecSizes = runCatching { map.getOutputSizes(android.media.MediaCodec::class.java) }.getOrNull() ?: emptyArray()
         val all = (recorderSizes + surfaceSizes + textureSizes + codecSizes).distinctBy { it.width to it.height }
-        val finalSizes = if (all.isNotEmpty()) all.toTypedArray() else (map.getOutputSizes(android.graphics.SurfaceTexture::class.java) ?: emptyArray())
+        val finalSizes = if (all.isNotEmpty()) all.toTypedArray() else textureSizes
         return finalSizes.map { it.width to it.height }
     }
 
@@ -176,22 +183,25 @@ class CameraCapabilityProbe(private val context: Context) {
         return computeMaxFpsForSize(durationNs, aeMax, hsPairs)
     }
 
-    private fun encoderSizesContains(encoderSizes: List<Pair<Int, Int>>, size: Pair<Int, Int>): Boolean {
-        val (w, h) = size
-        return encoderSizes.any { (ew, eh) ->
-            (ew >= w && eh >= h) || (ew >= h && eh >= w)
-        }
-    }
-
     /** Whether the device exposes a hardware H.264 encoder at all. */
     fun hasHardwareH264Encoder(): Boolean = EncoderCapability.query().hardware
 
     companion object {
-        internal const val MAX_60FPS_FRAME_DURATION_NS = 16_666_667L
+        // Allow up to 17.0ms (~58.8 fps) to tolerate 59.94 fps (16_683_350 ns) and HAL rounding jitter,
+        // matching computeMaxFpsForSize().
+        internal const val MAX_60FPS_FRAME_DURATION_NS = 17_000_000L
+
+        private val DURATION_TARGET_CLASSES: Array<Class<*>> = arrayOf(
+            android.media.MediaCodec::class.java,
+            android.view.Surface::class.java,
+            android.graphics.SurfaceTexture::class.java,
+            android.media.MediaRecorder::class.java,
+        )
 
         /**
          * Reads the minimum frame duration in nanoseconds for [width]x[height]
-         * (trying both landscape and swapped orientations across SurfaceTexture and MediaRecorder).
+         * (trying both landscape and swapped orientations across MediaCodec, Surface,
+         * SurfaceTexture, and MediaRecorder).
          */
         internal fun minFrameDurationForSize(
             map: StreamConfigurationMap,
@@ -200,13 +210,16 @@ class CameraCapabilityProbe(private val context: Context) {
         ): Long {
             val primary = Size(width, height)
             val swapped = Size(height, width)
-            return map.getOutputMinFrameDuration(android.graphics.SurfaceTexture::class.java, primary)
-                .takeIf { it > 0L }
-                ?: map.getOutputMinFrameDuration(android.media.MediaRecorder::class.java, primary)
-                    .takeIf { it > 0L }
-                ?: map.getOutputMinFrameDuration(android.graphics.SurfaceTexture::class.java, swapped)
-                    .takeIf { it > 0L }
-                ?: map.getOutputMinFrameDuration(android.media.MediaRecorder::class.java, swapped)
+            var best = 0L
+            for (size in arrayOf(primary, swapped)) {
+                for (klass in DURATION_TARGET_CLASSES) {
+                    val duration = runCatching { map.getOutputMinFrameDuration(klass, size) }.getOrDefault(0L)
+                    if (duration > 0L && (best == 0L || duration < best)) {
+                        best = duration
+                    }
+                }
+            }
+            return best
         }
 
         internal fun highSpeedRangesForSize(
@@ -304,9 +317,46 @@ data class EncoderCapability(
     val hardware: Boolean,
     val supportedSizes: List<Pair<Int, Int>>,
     val maxBitrate: Int,
+    private val videoCapabilitiesList: List<MediaCodecInfo.VideoCapabilities> = emptyList(),
 ) {
+    val hasVideoCapabilities: Boolean
+        get() = videoCapabilitiesList.isNotEmpty()
+
+    fun isSizeSupported(width: Int, height: Int): Boolean {
+        if (videoCapabilitiesList.isNotEmpty()) {
+            return videoCapabilitiesList.any { caps ->
+                runCatching {
+                    caps.isSizeSupported(width, height) || caps.isSizeSupported(height, width)
+                }.getOrDefault(false)
+            }
+        }
+        if (supportedSizes.isEmpty()) return true
+        return supportedSizes.any { (ew, eh) ->
+            (ew >= width && eh >= height) || (ew >= height && eh >= width)
+        }
+    }
+
+    fun isSizeAndRateSupported(width: Int, height: Int, fps: Int): Boolean {
+        if (videoCapabilitiesList.isEmpty()) return true
+        return videoCapabilitiesList.any { caps ->
+            runCatching {
+                caps.areSizeAndRateSupported(width, height, fps.toDouble()) ||
+                    caps.areSizeAndRateSupported(height, width, fps.toDouble())
+            }.getOrDefault(false)
+        }
+    }
+
     companion object {
         private const val TAG = "EncoderCapability"
+
+        private val PROBED_STANDARD_SIZES = listOf(
+            3840 to 2160,
+            2560 to 1440,
+            1920 to 1080,
+            1280 to 720,
+            854 to 480,
+            640 to 480,
+        )
 
         fun query(): EncoderCapability {
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
@@ -318,32 +368,41 @@ data class EncoderCapability(
                 return EncoderCapability(hardware = false, supportedSizes = emptyList(), maxBitrate = 0)
             }
 
-            // Prefer a hardware encoder; fall back to software so the product
-            // still works on devices with only a software AVC encoder.
-            val chosen = candidates.firstOrNull { info ->
+            val hardwareCandidates = candidates.filter { info ->
                 runCatching { info.isHardwareAccelerated }.getOrDefault(false)
-            } ?: candidates.first()
-
-            val caps = runCatching {
-                chosen.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            }.getOrNull()
-
-            val supported = buildList {
-                val widths = caps?.videoCapabilities?.supportedWidths
-                val heights = caps?.videoCapabilities?.supportedHeights
-                if (widths != null && heights != null) {
-                    // The intersection is expressed as a size-alignment check
-                    // rather than a cross product, which would over-report.
-                    val w = widths.upper
-                    val h = heights.upper
-                    if (w > 0 && h > 0) add(w to h)
-                }
+            }
+            val activePool = hardwareCandidates.ifEmpty { listOf(candidates.first()) }
+            val videoCapsList = activePool.mapNotNull { info ->
+                runCatching {
+                    info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)?.videoCapabilities
+                }.getOrNull()
             }
 
+            val supported = buildList {
+                for ((w, h) in PROBED_STANDARD_SIZES) {
+                    if (videoCapsList.any { caps ->
+                            runCatching {
+                                caps.isSizeSupported(w, h) || caps.isSizeSupported(h, w)
+                            }.getOrDefault(false)
+                        }
+                    ) {
+                        add(w to h)
+                    }
+                }
+                if (isEmpty()) {
+                    for (caps in videoCapsList) {
+                        val w = caps.supportedWidths?.upper ?: 0
+                        val h = caps.supportedHeights?.upper ?: 0
+                        if (w > 0 && h > 0) add(w to h)
+                    }
+                }
+            }.distinct()
+
             return EncoderCapability(
-                hardware = runCatching { chosen.isHardwareAccelerated }.getOrDefault(false),
+                hardware = hardwareCandidates.isNotEmpty(),
                 supportedSizes = supported,
-                maxBitrate = caps?.videoCapabilities?.bitrateRange?.upper ?: 0,
+                maxBitrate = videoCapsList.maxOfOrNull { it.bitrateRange?.upper ?: 0 } ?: 0,
+                videoCapabilitiesList = videoCapsList,
             )
         }
     }

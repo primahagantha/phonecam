@@ -512,4 +512,47 @@ class ProCameraControlsTest {
         val firstSwIndex = plan.indexOfFirst { it.codecName == "c2.android.avc.encoder" }
         assertTrue("SW codec must only appear after all HW candidates", firstSwIndex >= 6)
     }
+
+    @Test
+    fun `59_94fps HAL duration passes supportsNormalAe60ForDuration and HS omits non-HS ISP keys`() {
+        assertEquals(17_000_000L, CameraCapabilityProbe.MAX_60FPS_FRAME_DURATION_NS)
+        assertTrue(CameraController.supportsNormalAe60ForDuration(aeMaxFps = 60, minFrameDurationNs = 16_683_350L))
+        assertTrue(CameraController.supportsNormalAe60ForDuration(aeMaxFps = 60, minFrameDurationNs = 17_000_000L))
+        assertFalse(CameraController.supportsNormalAe60ForDuration(aeMaxFps = 60, minFrameDurationNs = 17_000_001L))
+        assertFalse(CameraController.shouldApplyNonHighSpeedIspKeys(highSpeed = true))
+        assertTrue(CameraController.shouldApplyNonHighSpeedIspKeys(highSpeed = false))
+    }
+
+    @Test
+    fun `H264Encoder exhausts all hardware 1080p codecs before dropping to 720p and scans all NALs for SPS`() {
+        val plan = H264Encoder.buildEncodePlan(
+            width = 1920,
+            height = 1080,
+            fps = 30,
+            bitrate = 8_000_000,
+            hardwareCodecs = listOf("c2.mtk.avc.encoder", "OMX.MTK.VIDEO.ENCODER.AVC"),
+        )
+        assertEquals(null, plan[0].codecName)
+        assertEquals(1920 to 1080, plan[0].width to plan[0].height)
+        assertEquals("c2.mtk.avc.encoder", plan[1].codecName)
+        assertEquals(1920 to 1080, plan[1].width to plan[1].height)
+        assertEquals("OMX.MTK.VIDEO.ENCODER.AVC", plan[2].codecName)
+        assertEquals(1920 to 1080, plan[2].width to plan[2].height)
+        assertEquals(1280 to 720, plan[3].width to plan[3].height)
+
+        // AUD (type 9) + SEI (type 6) + SPS (type 7) with 4-byte & 3-byte start codes
+        val withAudAndSei = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x09, 0xF0.toByte(),
+            0x00, 0x00, 0x01, 0x06, 0x05, 0x00,
+            0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x28,
+        )
+        assertTrue(H264Encoder.hasAnnexBSps(withAudAndSei))
+
+        // PPS (type 8) + IDR (type 5) without SPS
+        val withoutSps = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte(),
+            0x00, 0x00, 0x01, 0x65, 0x88.toByte(),
+        )
+        assertFalse(H264Encoder.hasAnnexBSps(withoutSps))
+    }
 }

@@ -114,6 +114,12 @@ object VideoConfigResolver {
          * 4K@30 lenses never silently misreport 4K@60.
          */
         resolutionMaxFps: Map<String, Int> = emptyMap(),
+        /**
+         * Optional per-size list of dimensions supporting normal-AE 60 fps. When provided,
+         * high-speed vs normal-AE session selection is resolved accurately per chosen size
+         * instead of using a camera-wide boolean.
+         */
+        normalAe60Sizes: List<Pair<Int, Int>>? = null,
     ): ResolvedVideoConfig {
         if (supportedSizes.isEmpty()) {
             // No capability data yet: fall back to the most conservative preset
@@ -132,11 +138,15 @@ object VideoConfigResolver {
         val normalizedHighSpeed = highSpeedSizes
             .map { (w, h) -> maxOf(w, h) to minOf(w, h) }
             .distinct()
+        val normalizedNormalAe60 = normalAe60Sizes
+            ?.map { (w, h) -> maxOf(w, h) to minOf(w, h) }
+            ?.distinct()
+        val anyNormalAe60 = normalizedNormalAe60?.isNotEmpty() ?: supportsNormalAe60
         val target = requestedResolution?.let { VideoPreset.parseResolution(it) }
             ?.let { (w, h) -> maxOf(w, h) to minOf(w, h) }
         val requested = requestedFps?.takeIf { it > 0 }
 
-        val effectiveSupportedFps = if (!supportsNormalAe60 && normalizedHighSpeed.isNotEmpty()) {
+        val effectiveSupportedFps = if (!anyNormalAe60 && normalizedHighSpeed.isNotEmpty()) {
             (supportedFps + 60).distinct().sorted()
         } else {
             supportedFps.distinct().sorted()
@@ -164,8 +174,9 @@ object VideoConfigResolver {
             }
 
             val sizeKey = "${chosenSize.first}x${chosenSize.second}"
+            val sizeSupportsNormalAe60 = normalizedNormalAe60?.contains(chosenSize) ?: supportsNormalAe60
             val sizeMaxFps = normalizedMaxFps[sizeKey]
-                ?: if (normalizedHighSpeed.contains(chosenSize) || supportsNormalAe60) 60 else 30
+                ?: if (normalizedHighSpeed.contains(chosenSize) || sizeSupportsNormalAe60) 60 else 30
             val allowedFpsForSize = effectiveSupportedFps.filter { it <= sizeMaxFps }.ifEmpty {
                 listOf(sizeMaxFps.coerceAtMost(30))
             }
@@ -177,7 +188,7 @@ object VideoConfigResolver {
 
             val resolutionSubstituted = target != null && target != chosenSize
             val fpsSubstituted = requested != null && requested != chosenFps
-            val requiresHighSpeed = chosenFps >= 60 && !supportsNormalAe60 && normalizedHighSpeed.contains(chosenSize)
+            val requiresHighSpeed = chosenFps >= 60 && !sizeSupportsNormalAe60 && normalizedHighSpeed.contains(chosenSize)
             val fpsMode = when {
                 fpsSubstituted -> ResolvedVideoConfig.FPS_MODE_FALLBACK
                 requiresHighSpeed -> ResolvedVideoConfig.FPS_MODE_HIGH_SPEED
@@ -231,8 +242,9 @@ object VideoConfigResolver {
         }
 
         // Legacy fallback path when per-size resolutionMaxFps was not provided:
-        // Only constrain to high-speed sizes when normal AE 60 fps is not available.
-        val finalSize = if (chosenFps >= 60 && !supportsNormalAe60 && normalizedHighSpeed.isNotEmpty()) {
+        // Only constrain to high-speed sizes when normal AE 60 fps is not available for the chosen size.
+        val chosenSupportsNormalAe60 = normalizedNormalAe60?.contains(chosenSize) ?: supportsNormalAe60
+        val finalSize = if (chosenFps >= 60 && !chosenSupportsNormalAe60 && normalizedHighSpeed.isNotEmpty()) {
             largestHighSpeedAtOrBelow(chosenSize.first, chosenSize.second, normalizedHighSpeed)
         } else {
             chosenSize
@@ -242,7 +254,8 @@ object VideoConfigResolver {
 
         val resolutionSubstituted = target != null && target != finalSize
         val fpsSubstituted = requested != null && requested != chosenFps
-        val requiresHighSpeed = chosenFps >= 60 && !supportsNormalAe60 && normalizedHighSpeed.contains(finalSize)
+        val finalSupportsNormalAe60 = normalizedNormalAe60?.contains(finalSize) ?: supportsNormalAe60
+        val requiresHighSpeed = chosenFps >= 60 && !finalSupportsNormalAe60 && normalizedHighSpeed.contains(finalSize)
         val fpsMode = when {
             fpsSubstituted -> ResolvedVideoConfig.FPS_MODE_FALLBACK
             requiresHighSpeed -> ResolvedVideoConfig.FPS_MODE_HIGH_SPEED

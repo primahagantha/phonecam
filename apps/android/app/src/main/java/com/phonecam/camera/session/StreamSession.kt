@@ -1436,15 +1436,22 @@ class StreamSession(
         val current = _state.value.actualResolution ?: return false
         val fps = _state.value.actualFps ?: return false
         val parsed = VideoPreset.parseResolution(current) ?: return false
+        val sizes = camera.supportedSizes(cameraId)
         val resolved = runCatching {
             VideoConfigResolver.resolve(
                 requestedResolution = _state.value.requestedResolution,
                 requestedFps = _state.value.requestedFps,
                 requestedBitrate = _state.value.requestedBitrate,
-                supportedSizes = camera.supportedSizes(cameraId),
+                supportedSizes = sizes,
                 supportedFps = camera.supportedFrameRates(cameraId),
                 highSpeedSizes = camera.highSpeedSizes(cameraId),
-                supportsNormalAe60 = camera.supportsNormalAe60(cameraId),
+                supportsNormalAe60 = camera.supportsNormalAe60ForResolution(
+                    cameraId,
+                    _state.value.requestedResolution,
+                    sizes,
+                ),
+                resolutionMaxFps = camera.resolutionMaxFps(cameraId),
+                normalAe60Sizes = camera.normalAe60Sizes(cameraId),
             )
         }.getOrNull() ?: return false
         return resolved.width == parsed.first &&
@@ -1507,17 +1514,33 @@ class StreamSession(
         )
         sendState()
 
+        if (restartJob?.isActive == true) {
+            scheduleStreamRestart()
+            return
+        }
+
+        if (!_state.value.isStreaming &&
+            (streamingJob?.isActive == true || _state.value.phase == SessionState.Phase.CONNECTING)
+        ) {
+            val keep = videoChannel?.isRunning == true && video?.isOpen == true
+            stopStreaming(notifyPeer = false, keepVideoChannel = keep)
+            scheduleStreamRestart()
+            return
+        }
+
         if (!_state.value.isStreaming) return
         val cameraId = _state.value.selectedCameraId ?: return
+        val sizes = camera.supportedSizes(cameraId)
         val resolved = VideoConfigResolver.resolve(
             requestedResolution = resolution,
             requestedFps = fps,
             requestedBitrate = requestedBitrate,
-            supportedSizes = camera.supportedSizes(cameraId),
+            supportedSizes = sizes,
             supportedFps = camera.supportedFrameRates(cameraId),
             highSpeedSizes = camera.highSpeedSizes(cameraId),
-            supportsNormalAe60 = camera.supportsNormalAe60(cameraId),
+            supportsNormalAe60 = camera.supportsNormalAe60ForResolution(cameraId, resolution, sizes),
             resolutionMaxFps = camera.resolutionMaxFps(cameraId),
+            normalAe60Sizes = camera.normalAe60Sizes(cameraId),
         )
         val actualParsed = _state.value.actualResolution?.let {
             VideoPreset.parseResolution(it)
@@ -1775,7 +1798,7 @@ class StreamSession(
                     fail("The selected camera is no longer available. Refresh cameras and try again.")
                     return@launch
                 }
-                val resolved = runCatching {
+                val rawResolved = runCatching {
                     VideoConfigResolver.resolve(
                         requestedResolution = _state.value.requestedResolution,
                         requestedFps = _state.value.requestedFps,
@@ -1783,13 +1806,38 @@ class StreamSession(
                         supportedSizes = sizes,
                         supportedFps = fps,
                         highSpeedSizes = camera.highSpeedSizes(cameraId),
-                        supportsNormalAe60 = camera.supportsNormalAe60(cameraId),
+                        supportsNormalAe60 = camera.supportsNormalAe60ForResolution(
+                            cameraId,
+                            _state.value.requestedResolution,
+                            sizes,
+                        ),
                         resolutionMaxFps = camera.resolutionMaxFps(cameraId),
+                        normalAe60Sizes = camera.normalAe60Sizes(cameraId),
                     )
                 }.getOrElse { error ->
                     Log.e("camera configuration failed", error)
                     fail("This camera cannot start with the selected video settings.")
                     return@launch
+                }
+
+                val hasValidPreview = _state.value.previewEnabled && previewSurface?.isValid == true
+                val targetAndroidSize = android.util.Size(rawResolved.width, rawResolved.height)
+                val resolved = if (
+                    rawResolved.fps >= 60 &&
+                    !camera.supportsNormalAe60(cameraId, targetAndroidSize) &&
+                    !camera.canAttemptHighSpeed60(cameraId, targetAndroidSize, hasValidPreview)
+                ) {
+                    val fallbackFps = rawResolved.fps.coerceAtMost(30)
+                    rawResolved.copy(
+                        fps = fallbackFps,
+                        bitrate = _state.value.requestedBitrate
+                            ?: VideoConfigResolver.recommendedBitrate(rawResolved.width, rawResolved.height, fallbackFps),
+                        substituted = true,
+                        fpsMode = ResolvedVideoConfig.FPS_MODE_FALLBACK,
+                        notice = "60 fps isn't supported at ${rawResolved.width}x${rawResolved.height} on this camera. Using $fallbackFps fps instead.",
+                    )
+                } else {
+                    rawResolved
                 }
 
                 val h264 = H264Encoder(
@@ -1830,6 +1878,46 @@ class StreamSession(
                 val encFps = h264.configuredFps
                 val encBitrate = h264.configuredBitrate
                 val wasSubstituted = h264.isSubstituted
+                channel.updateTargetFps(encFps)
+
+                fun completeStreamStarted(
+                    applied: ResolvedVideoConfig,
+                    activeEncoder: H264Encoder,
+                    encoderSubstituted: Boolean,
+                ) {
+                    cameraStartFailures = 0
+                    camera.setAntibandingMode(_state.value.antiFlicker)
+                    val appliedRes = "${applied.width}x${applied.height}"
+                    val encoderNotice = if (encoderSubstituted) {
+                        "Using ${activeEncoder.configuredWidth}x${activeEncoder.configuredHeight}@${activeEncoder.configuredFps} fps (hardware encoder limit)."
+                    } else {
+                        null
+                    }
+                    val subNotice = applied.notice ?: encoderNotice ?: resolved.notice
+                    val effectiveFpsMode = when {
+                        applied.fpsMode == ResolvedVideoConfig.FPS_MODE_FALLBACK -> ResolvedVideoConfig.FPS_MODE_FALLBACK
+                        encoderSubstituted && activeEncoder.configuredFps < resolved.fps -> ResolvedVideoConfig.FPS_MODE_FALLBACK
+                        resolved.fpsMode == ResolvedVideoConfig.FPS_MODE_FALLBACK -> ResolvedVideoConfig.FPS_MODE_FALLBACK
+                        else -> applied.fpsMode
+                    }
+                    _state.value = _state.value.copy(
+                        phase = SessionState.Phase.STREAMING,
+                        actualResolution = appliedRes,
+                        actualFps = applied.fps,
+                        actualFpsMode = effectiveFpsMode,
+                        bitrate = applied.bitrate,
+                        notice = subNotice,
+                        // A substitution, so it goes back to the default heading.
+                        noticeKind = NoticeKind.Substitution,
+                    )
+                    // The stats tick is a property of the stream, not of
+                    // the connection: it starts here and is stopped by
+                    // `stopStreaming`, so a camera switch (which stops
+                    // and restarts the stream) leaves exactly one tick.
+                    startStatsLoop()
+                    sendState()
+                    activeEncoder.requestKeyframe()
+                }
 
                 camera.start(
                     cameraId = cameraId,
@@ -1843,38 +1931,62 @@ class StreamSession(
                     previewSurface = if (_state.value.previewEnabled && previewSurface?.isValid == true) previewSurface else null,
                     onStarted = { applied: ResolvedVideoConfig ->
                         scope.launch {
-                            cameraStartFailures = 0
-                            camera.setAntibandingMode(_state.value.antiFlicker)
-                            val appliedRes = "${applied.width}x${applied.height}"
-                            val encoderNotice = if (wasSubstituted) {
-                                "Using ${encWidth}x${encHeight}@${encFps} fps (hardware encoder limit)."
+                            // If Camera2 fell back 60 -> 30 fps during session creation,
+                            // reconfigure H264Encoder to match so encoder & sensor never
+                            // run mismatched KEY_FRAME_RATE / KEY_CAPTURE_RATE.
+                            if (applied.fps != encFps && encoder === h264) {
+                                Log.w("camera fell back from ${encFps}fps to ${applied.fps}fps; reconfiguring H264Encoder")
+                                camera.stop()
+                                h264.stop()
+                                encoder = null
+
+                                val reconciledBitrate = _state.value.requestedBitrate
+                                    ?: VideoConfigResolver.recommendedBitrate(applied.width, applied.height, applied.fps)
+                                val reconciledEncoder = H264Encoder(
+                                    width = applied.width,
+                                    height = applied.height,
+                                    fps = applied.fps,
+                                    bitrate = reconciledBitrate,
+                                    onFrame = { frame: EncodedFrame ->
+                                        encodedFrames.incrementAndGet()
+                                        channel.submit(frame)
+                                    },
+                                    onError = { message ->
+                                        scope.launch { fail(message) }
+                                    },
+                                )
+                                val reconciledSurface = reconciledEncoder.start()
+                                if (reconciledSurface == null) {
+                                    stopStreaming(notifyPeer = false)
+                                    fail("Couldn't start video encoding on this phone.", code = "encoder_failed")
+                                    return@launch
+                                }
+                                encoder = reconciledEncoder
+                                channel.updateTargetFps(reconciledEncoder.configuredFps)
+                                camera.start(
+                                    cameraId = cameraId,
+                                    targetSurface = reconciledSurface,
+                                    requestedResolution = "${reconciledEncoder.configuredWidth}x${reconciledEncoder.configuredHeight}",
+                                    requestedFps = reconciledEncoder.configuredFps,
+                                    requestedBitrate = reconciledEncoder.configuredBitrate,
+                                    previewSurface = if (_state.value.previewEnabled && previewSurface?.isValid == true) previewSurface else null,
+                                    onStarted = { finalApplied: ResolvedVideoConfig ->
+                                        scope.launch {
+                                            val merged = finalApplied.copy(
+                                                fpsMode = ResolvedVideoConfig.FPS_MODE_FALLBACK,
+                                                substituted = true,
+                                                notice = finalApplied.notice ?: applied.notice,
+                                            )
+                                            completeStreamStarted(merged, reconciledEncoder, reconciledEncoder.isSubstituted)
+                                        }
+                                    },
+                                    onError = { message ->
+                                        scope.launch { retryCameraStart(message) }
+                                    },
+                                )
                             } else {
-                                null
+                                completeStreamStarted(applied, h264, wasSubstituted)
                             }
-                            val subNotice = applied.notice ?: encoderNotice ?: resolved.notice
-                            val effectiveFpsMode = when {
-                                applied.fpsMode == ResolvedVideoConfig.FPS_MODE_FALLBACK -> ResolvedVideoConfig.FPS_MODE_FALLBACK
-                                wasSubstituted && encFps < resolved.fps -> ResolvedVideoConfig.FPS_MODE_FALLBACK
-                                resolved.fpsMode == ResolvedVideoConfig.FPS_MODE_FALLBACK -> ResolvedVideoConfig.FPS_MODE_FALLBACK
-                                else -> applied.fpsMode
-                            }
-                            _state.value = _state.value.copy(
-                                phase = SessionState.Phase.STREAMING,
-                                actualResolution = appliedRes,
-                                actualFps = applied.fps,
-                                actualFpsMode = effectiveFpsMode,
-                                bitrate = applied.bitrate,
-                                notice = subNotice,
-                                // A substitution, so it goes back to the default heading.
-                                noticeKind = NoticeKind.Substitution,
-                            )
-                            // The stats tick is a property of the stream, not of
-                            // the connection: it starts here and is stopped by
-                            // `stopStreaming`, so a camera switch (which stops
-                            // and restarts the stream) leaves exactly one tick.
-                            startStatsLoop()
-                            sendState()
-                            encoder?.requestKeyframe()
                         }
                     },
                     onError = { message ->
@@ -2065,7 +2177,7 @@ class StreamSession(
 
     private companion object {
         const val STATS_INTERVAL_MS = 1000L
-        const val VIDEO_RESTART_DELAY_MS = 250L
+        const val VIDEO_RESTART_DELAY_MS = 50L
 
         /**
          * Stepped waits for a camera that failed to start mid-stream, in order.

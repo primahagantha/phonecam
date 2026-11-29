@@ -226,4 +226,11 @@ class VideoChannelTest {
         assertEquals(3, VideoChannel.QUEUE_CAPACITY)
         assertEquals(128 * 1024, VideoChannel.VIDEO_SEND_BUFFER_BYTES)
     }
+
+    @Test
+    fun `video channel scales to 5-frame queue, threshold 4, and 256KB send buffer at 60 fps`() {
+        assertEquals(5, VideoChannel.queueCapacityFor(60))
+        assertEquals(4, VideoChannel.keyframeEvictThresholdFor(60))
+        assertEquals(256 * 1024, VideoChannel.sendBufferBytesFor(60))
+    }
 }

@@ -112,6 +112,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.phonecam.camera.R
+import com.phonecam.camera.camera.VideoConfigResolver
+import com.phonecam.camera.camera.VideoPreset
 import com.phonecam.camera.protocol.BugReport
 import com.phonecam.camera.protocol.Log
 import com.phonecam.camera.protocol.ReportDevice
@@ -979,9 +981,7 @@ private fun StreamPreviewOrSaving(
 
     if (previewEnabled) {
         val sensorOrientation = state.activeCamera?.orientationDegrees ?: 0
-        val (streamWidth, streamHeight) = parseStreamDimensions(
-            state.actualResolution ?: state.requestedResolution,
-        )
+        val (streamWidth, streamHeight) = resolvePreviewDimensions(state)
 
         CameraPreview(
             onSurfaceAvailable = onSurfaceAvailable,
@@ -1447,6 +1447,34 @@ private fun BlackoutSurface(state: SessionState, onTap: () -> Unit) {
             }
         }
     }
+}
+
+internal fun resolvePreviewDimensions(state: SessionState): Pair<Int, Int> {
+    state.actualResolution?.let { actual ->
+        if (actual.isNotBlank()) return parseStreamDimensions(actual)
+    }
+    VideoPreset.parseResolution(state.requestedResolution)?.let { (w, h) ->
+        return maxOf(w, h) to minOf(w, h)
+    }
+    val cam = state.activeCamera
+    if (cam != null && cam.resolutions.isNotEmpty()) {
+        val sizes = cam.resolutions.mapNotNull { VideoPreset.parseResolution(it) }
+        if (sizes.isNotEmpty()) {
+            val hsSizes = cam.highSpeedSizes.mapNotNull { VideoPreset.parseResolution(it) }
+            val resolved = VideoConfigResolver.resolve(
+                requestedResolution = state.requestedResolution,
+                requestedFps = state.requestedFps,
+                requestedBitrate = state.requestedBitrate,
+                supportedSizes = sizes,
+                supportedFps = cam.fps.ifEmpty { listOf(30) },
+                highSpeedSizes = hsSizes,
+                supportsNormalAe60 = cam.fps.any { it >= 60 } && hsSizes.isEmpty(),
+                resolutionMaxFps = cam.resolutionMaxFps,
+            )
+            return resolved.width to resolved.height
+        }
+    }
+    return parseStreamDimensions(state.requestedResolution)
 }
 
 /**

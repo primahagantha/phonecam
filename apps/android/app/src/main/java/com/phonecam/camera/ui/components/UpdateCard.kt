@@ -1,15 +1,16 @@
 package com.phonecam.camera.ui.components
 
-import android.content.Intent
-import android.net.Uri
+import android.content.res.Configuration
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -27,18 +28,25 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import java.net.URI
 import com.phonecam.camera.R
 import com.phonecam.camera.ui.theme.PhoneCamShapes
 import com.phonecam.camera.ui.theme.PhoneCamStudioTheme
@@ -59,7 +67,8 @@ fun UpdateCard(
     onCheckForUpdates: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+    val configuration = LocalConfiguration.current
     val studio = PhoneCamStudioTheme.colors
     val currentDisplayVersion = GitHubUpdateChecker.formatDisplayVersion(appVersion)
     val isChecking = updateState is UpdateCheckState.Checking
@@ -175,24 +184,33 @@ fun UpdateCard(
                     SectionLabel(stringResource(R.string.updates_changelog_label))
 
                     val changelogScroll = rememberScrollState()
+                    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                    val maxChangelogHeight = if (isLandscape) {
+                        (configuration.screenHeightDp * 0.40f).dp.coerceIn(110.dp, 180.dp)
+                    } else {
+                        (configuration.screenHeightDp * 0.34f).dp.coerceIn(140.dp, 240.dp)
+                    }
                     InsetWell(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 220.dp)
-                            .verticalScroll(changelogScroll),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         val rawBody = release.body.ifBlank {
                             stringResource(R.string.updates_changelog_empty)
                         }
-                        ChangelogMarkdown(body = rawBody)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = maxChangelogHeight)
+                                .verticalScroll(changelogScroll),
+                        ) {
+                            ChangelogMarkdown(body = rawBody)
+                        }
                     }
 
                     Button(
                         onClick = {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(release.htmlUrl)).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            if (isSafeMarkdownHttpsUrl(release.htmlUrl)) {
+                                runCatching { uriHandler.openUri(release.htmlUrl) }
                             }
-                            runCatching { context.startActivity(intent) }
                         },
                         shape = PhoneCamShapes.Field,
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
@@ -251,58 +269,227 @@ fun UpdateCard(
 }
 
 internal sealed interface ChangelogBlock {
-    data class Heading(val text: String) : ChangelogBlock
-    data class Bullet(val text: String) : ChangelogBlock
+    data class Heading(val level: Int, val text: String) : ChangelogBlock
+    data class Bullet(val indentLevel: Int, val text: String) : ChangelogBlock
+    data class Numbered(val indentLevel: Int, val number: Int, val text: String) : ChangelogBlock
     data class Paragraph(val text: String) : ChangelogBlock
+    data object Divider : ChangelogBlock
+}
+
+internal sealed interface ChangelogInlineSpan {
+    data class Text(val text: String) : ChangelogInlineSpan
+    data class Bold(val text: String) : ChangelogInlineSpan
+    data class Code(val text: String) : ChangelogInlineSpan
+    data class Link(val label: String, val url: String) : ChangelogInlineSpan
+}
+
+private val NUMBERED_LIST_REGEX = Regex("^(\\d+)\\.\\s+(.+)$")
+private val TRAILING_URL_PUNCTUATION = setOf('.', ',', ';', ':', '!', '?')
+
+/**
+ * Validates that a Markdown link target is strictly `https://` with a non-empty host
+ * and no embedded credentials or whitespace.
+ */
+internal fun isSafeMarkdownHttpsUrl(url: String): Boolean {
+    val trimmed = url.trim()
+    if (!trimmed.startsWith("https://", ignoreCase = true)) return false
+    if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return false
+    return runCatching {
+        val uri = URI(trimmed)
+        uri.scheme.equals("https", ignoreCase = true) &&
+            !uri.host.isNullOrBlank() &&
+            uri.userInfo == null
+    }.getOrDefault(false)
+}
+
+private fun isHorizontalRule(trimmed: String): Boolean {
+    val compact = trimmed.replace(" ", "")
+    if (compact.length < 3) return false
+    val marker = compact[0]
+    if (marker != '-' && marker != '*' && marker != '_') return false
+    return compact.all { it == marker }
 }
 
 /**
- * Lightweight parser for GitHub Releases Markdown notes: strips raw `#` heading
- * prefixes and `-`/`*` bullet markers into structured blocks.
+ * Structured parser for GitHub Releases Markdown notes supporting `#`..`####` headings,
+ * nested `-`/`*`/`•` bullets, numbered lists (`1.`, `2.`, ...), and `---` horizontal rules.
  */
 internal fun parseChangelogBlocks(body: String): List<ChangelogBlock> {
     val result = mutableListOf<ChangelogBlock>()
     for (rawLine in body.replace("\r\n", "\n").lineSequence()) {
-        val line = rawLine.trim()
-        if (line.isEmpty()) continue
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty()) continue
+        var leadingSpaces = 0
+        for (ch in rawLine) {
+            when (ch) {
+                ' ' -> leadingSpaces += 1
+                '\t' -> leadingSpaces += 2
+                else -> break
+            }
+        }
+        val indentLevel = (leadingSpaces / 2).coerceIn(0, 4)
+
+        val numberedMatch = NUMBERED_LIST_REGEX.matchEntire(trimmed)
         when {
-            line.startsWith("#") -> {
-                val title = line.dropWhile { it == '#' }.trim()
-                if (title.isNotEmpty()) result += ChangelogBlock.Heading(title)
+            isHorizontalRule(trimmed) -> {
+                result += ChangelogBlock.Divider
             }
-            line.startsWith("- ") || line.startsWith("* ") || line.startsWith("• ") -> {
-                val item = line.drop(2).trim()
-                if (item.isNotEmpty()) result += ChangelogBlock.Bullet(item)
+            trimmed.startsWith("#") -> {
+                val hashes = trimmed.takeWhile { it == '#' }.length
+                val level = hashes.coerceIn(1, 4)
+                val title = trimmed.substring(hashes).trim()
+                if (title.isNotEmpty()) result += ChangelogBlock.Heading(level = level, text = title)
             }
-            else -> result += ChangelogBlock.Paragraph(line)
+            trimmed.length >= 2 &&
+                (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '•') &&
+                trimmed[1].isWhitespace() -> {
+                val item = trimmed.substring(2).trim()
+                if (item.isNotEmpty()) result += ChangelogBlock.Bullet(indentLevel = indentLevel, text = item)
+            }
+            numberedMatch != null -> {
+                val number = numberedMatch.groupValues[1].toIntOrNull() ?: 1
+                val item = numberedMatch.groupValues[2].trim()
+                if (item.isNotEmpty()) {
+                    result += ChangelogBlock.Numbered(indentLevel = indentLevel, number = number, text = item)
+                }
+            }
+            else -> result += ChangelogBlock.Paragraph(trimmed)
         }
     }
     return result
 }
 
 /**
- * Renders inline `**bold**` and `` `code` `` markdown spans without showing raw syntax.
+ * Parses inline `**bold**`, `` `code` ``, `[text](https://...)` links, and bare
+ * `https://...` URLs into normalized spans without leaking raw Markdown delimiters.
  */
-@Composable
-private fun renderInlineMarkdown(text: String): AnnotatedString {
-    val boldColor = MaterialTheme.colorScheme.onSurface
-    val codeBg = MaterialTheme.colorScheme.surface
-    return buildAnnotatedString {
-        var i = 0
-        while (i < text.length) {
-            if (text.startsWith("**", i)) {
-                val end = text.indexOf("**", i + 2)
-                if (end > i + 2) {
-                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = boldColor)) {
-                        append(text.substring(i + 2, end))
+internal fun parseInlineMarkdown(text: String): List<ChangelogInlineSpan> {
+    val spans = mutableListOf<ChangelogInlineSpan>()
+    val plain = StringBuilder()
+
+    fun flushPlain() {
+        if (plain.isNotEmpty()) {
+            spans += ChangelogInlineSpan.Text(plain.toString())
+            plain.clear()
+        }
+    }
+
+    var i = 0
+    while (i < text.length) {
+        // 1. Markdown link [label](url)
+        if (text[i] == '[') {
+            val closeBracket = text.indexOf(']', i + 1)
+            if (closeBracket > i + 1 && closeBracket + 1 < text.length && text[closeBracket + 1] == '(') {
+                var depth = 1
+                var p = closeBracket + 2
+                var closeParen = -1
+                while (p < text.length) {
+                    when (text[p]) {
+                        '(' -> depth++
+                        ')' -> {
+                            depth--
+                            if (depth == 0) {
+                                closeParen = p
+                                break
+                            }
+                        }
                     }
-                    i = end + 2
+                    p++
+                }
+                if (closeParen > closeBracket + 2) {
+                    val label = text.substring(i + 1, closeBracket)
+                    val url = text.substring(closeBracket + 2, closeParen).trim()
+                    if (isSafeMarkdownHttpsUrl(url)) {
+                        flushPlain()
+                        spans += ChangelogInlineSpan.Link(label = label, url = url)
+                    } else {
+                        // Non-HTTPS or unsafe targets render as plain text, never clickable.
+                        plain.append(label)
+                    }
+                    i = closeParen + 1
                     continue
                 }
             }
-            if (text[i] == '`') {
-                val end = text.indexOf('`', i + 1)
-                if (end > i + 1) {
+        }
+
+        // 2. Bare https:// URL
+        if (text.startsWith("https://", i, ignoreCase = true)) {
+            var end = i
+            while (end < text.length && !text[end].isWhitespace() &&
+                text[end] !in charArrayOf('<', '>', '"', '\'', '[', ']')
+            ) {
+                end++
+            }
+            var candidate = text.substring(i, end)
+            while (candidate.isNotEmpty()) {
+                val last = candidate.last()
+                val unbalancedParen = last == ')' &&
+                    candidate.count { it == '(' } < candidate.count { it == ')' }
+                if (last in TRAILING_URL_PUNCTUATION || unbalancedParen) {
+                    candidate = candidate.dropLast(1)
+                } else {
+                    break
+                }
+            }
+            if (isSafeMarkdownHttpsUrl(candidate)) {
+                flushPlain()
+                spans += ChangelogInlineSpan.Link(label = candidate, url = candidate)
+                i += candidate.length
+                continue
+            }
+        }
+
+        // 3. Inline **bold**
+        if (text.startsWith("**", i)) {
+            val end = text.indexOf("**", i + 2)
+            if (end > i + 2) {
+                flushPlain()
+                spans += ChangelogInlineSpan.Bold(text.substring(i + 2, end))
+                i = end + 2
+                continue
+            }
+        }
+
+        // 4. Inline `code`
+        if (text[i] == '`') {
+            val end = text.indexOf('`', i + 1)
+            if (end > i + 1) {
+                flushPlain()
+                spans += ChangelogInlineSpan.Code(text.substring(i + 1, end))
+                i = end + 1
+                continue
+            }
+        }
+
+        plain.append(text[i])
+        i++
+    }
+    flushPlain()
+    return spans
+}
+
+/**
+ * Renders inline `**bold**`, `` `code` ``, and `https://` links into an [AnnotatedString].
+ */
+@Composable
+private fun renderInlineMarkdown(
+    text: String,
+    uriHandler: UriHandler,
+): AnnotatedString {
+    val boldColor = MaterialTheme.colorScheme.onSurface
+    val codeBg = MaterialTheme.colorScheme.surface
+    val linkColor = PhoneCamStudioTheme.colors.actionText
+    val spans = parseInlineMarkdown(text)
+    return buildAnnotatedString {
+        for (span in spans) {
+            when (span) {
+                is ChangelogInlineSpan.Text -> append(span.text)
+                is ChangelogInlineSpan.Bold -> {
+                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = boldColor)) {
+                        append(span.text)
+                    }
+                }
+                is ChangelogInlineSpan.Code -> {
                     withStyle(
                         SpanStyle(
                             fontFamily = FontFamily.Monospace,
@@ -310,44 +497,101 @@ private fun renderInlineMarkdown(text: String): AnnotatedString {
                             background = codeBg,
                         ),
                     ) {
-                        append(text.substring(i + 1, end))
+                        append(" ${span.text} ")
                     }
-                    i = end + 1
-                    continue
+                }
+                is ChangelogInlineSpan.Link -> {
+                    withLink(
+                        LinkAnnotation.Url(
+                            url = span.url,
+                            styles = TextLinkStyles(
+                                style = SpanStyle(
+                                    color = linkColor,
+                                    fontWeight = FontWeight.Medium,
+                                    textDecoration = TextDecoration.Underline,
+                                ),
+                            ),
+                            linkInteractionListener = { link ->
+                                if (link is LinkAnnotation.Url && isSafeMarkdownHttpsUrl(link.url)) {
+                                    runCatching { uriHandler.openUri(link.url) }
+                                }
+                            },
+                        ),
+                    ) {
+                        append(span.label)
+                    }
                 }
             }
-            append(text[i])
-            i++
         }
     }
 }
 
 @Composable
 private fun ChangelogMarkdown(body: String) {
+    val uriHandler = LocalUriHandler.current
     val blocks = parseChangelogBlocks(body)
     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
         blocks.forEach { block ->
             when (block) {
+                is ChangelogBlock.Divider -> {
+                    Hairline(modifier = Modifier.padding(vertical = 3.dp))
+                }
                 is ChangelogBlock.Heading -> {
+                    val headingStyle = when (block.level) {
+                        1 -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                        2 -> MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                        3 -> MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                        else -> MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold)
+                    }
+                    val headingColor = if (block.level <= 3) {
+                        MaterialTheme.colorScheme.onSurface
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
                     Text(
-                        text = renderInlineMarkdown(block.text),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        text = renderInlineMarkdown(block.text, uriHandler),
+                        style = headingStyle,
+                        color = headingColor,
+                        modifier = Modifier.padding(top = if (block.level <= 2) 3.dp else 1.dp),
                     )
                 }
                 is ChangelogBlock.Bullet -> {
+                    val bulletGlyph = if (block.indentLevel == 0) "•" else "◦"
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = (block.indentLevel * 12).dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.Top,
                     ) {
                         Text(
-                            text = "•",
+                            text = bulletGlyph,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Text(
-                            text = renderInlineMarkdown(block.text),
+                            text = renderInlineMarkdown(block.text, uriHandler),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                is ChangelogBlock.Numbered -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = (block.indentLevel * 12).dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Text(
+                            text = "${block.number}.",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = renderInlineMarkdown(block.text, uriHandler),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
@@ -356,7 +600,7 @@ private fun ChangelogMarkdown(body: String) {
                 }
                 is ChangelogBlock.Paragraph -> {
                     Text(
-                        text = renderInlineMarkdown(block.text),
+                        text = renderInlineMarkdown(block.text, uriHandler),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

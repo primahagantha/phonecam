@@ -2,6 +2,7 @@ package com.phonecam.camera.camera
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Bundle
@@ -83,10 +84,11 @@ class H264Encoder(
 
         Log.i(TAG, "requesting encoder: ${width}x${height} @ ${fps}fps, bitrate=$bitrate")
 
-        val plan = buildEncodePlan(width, height, fps, bitrate)
+        val hardwareCodecs = queryHardwareAvcCodecs()
+        val plan = buildEncodePlan(width, height, fps, bitrate, hardwareCodecs)
         for (cand in plan) {
             val isFallback = cand.width != width || cand.height != height || cand.fps != fps
-            val surface = tryConfigureAndStart(cand, cand.codecName, isFallback)
+            val surface = tryConfigureAndStart(cand, cand.codecName)
             if (surface != null) {
                 configuredWidth = cand.width
                 configuredHeight = cand.height
@@ -107,145 +109,88 @@ class H264Encoder(
         return null
     }
 
+    private fun createCodecInstance(specificCodecName: String?): MediaCodec? =
+        if (specificCodecName != null) {
+            runCatching { MediaCodec.createByCodecName(specificCodecName) }.getOrNull()
+        } else {
+            runCatching { MediaCodec.createEncoderByType(MIME) }.getOrNull()
+        }
+
     private fun tryConfigureAndStart(
         cand: EncodeCandidate,
         specificCodecName: String?,
-        isFallback: Boolean,
     ): Surface? {
-        var created: MediaCodec? = null
-        var surface: Surface? = null
+        // Probe capabilities once on a temporary codec instance so format steps are tailored.
+        val probe = createCodecInstance(specificCodecName) ?: return null
+        val caps = runCatching { probe.codecInfo.getCapabilitiesForType(MIME) }.getOrNull()
+        val isCbr = caps?.encoderCapabilities?.isBitrateModeSupported(
+            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+        ) ?: true
+        val baselineLevels = caps?.profileLevels
+            ?.filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline }
+            ?.map { it.level }
+        val avcLevel = selectAvcLevelFor(
+            width = cand.width,
+            height = cand.height,
+            fps = cand.fps,
+            supportedBaselineLevels = baselineLevels,
+        )
 
-        return try {
-            created = if (specificCodecName != null) {
-                runCatching { MediaCodec.createByCodecName(specificCodecName) }.getOrNull() ?: return null
-            } else {
-                runCatching { MediaCodec.createEncoderByType(MIME) }.getOrNull() ?: return null
-            }
-
-            val caps = runCatching { created.codecInfo.getCapabilitiesForType(MIME) }.getOrNull()
-            val isCbr = caps?.encoderCapabilities?.isBitrateModeSupported(
-                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-            ) ?: true
-            val baselineLevels = caps?.profileLevels
-                ?.filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline }
-                ?.map { it.level }
-            val avcLevel = selectAvcLevelFor(
-                width = cand.width,
-                height = cand.height,
-                fps = cand.fps,
-                supportedBaselineLevels = baselineLevels,
-            )
-
-            val format = configureMediaFormat(
+        val formatAttempts = listOf(
+            // (a) CBR + profile/level + opRate + lowLatency
+            configureMediaFormat(
                 cand = cand,
                 isCbr = isCbr,
                 specificCodecName = specificCodecName,
                 includeOperatingRate = true,
                 avcLevel = avcLevel,
-            )
+            ),
+            // (b) CBR + no opRate
+            configureMediaFormat(
+                cand = cand,
+                isCbr = isCbr,
+                specificCodecName = specificCodecName,
+                includeOperatingRate = false,
+                avcLevel = avcLevel,
+            ),
+            // (c) VBR + no profile/level
+            configureMediaFormat(
+                cand = cand,
+                isCbr = false,
+                specificCodecName = specificCodecName,
+                includeOperatingRate = false,
+                avcLevel = null,
+            ),
+            // (d) minimal basic format without KEY_LATENCY, KEY_MAX_B_FRAMES, or KEY_CAPTURE_RATE
+            createBasicMediaFormat(cand.width, cand.height, cand.fps, cand.bitrate),
+        )
 
-            var configured = false
-            try {
-                created.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                configured = true
-            } catch (e: Throwable) {
-                Log.w(TAG, "configure failed on ${created.name} (${cand.width}x${cand.height}@${cand.fps}, operatingRate): ${e.message}")
-                runCatching { created.release() }
-                created = null
-            }
-
-            if (!configured) {
-                // Retry low-latency format without KEY_OPERATING_RATE in case the OEM DSP rejects it.
-                created = if (specificCodecName != null) {
-                    runCatching { MediaCodec.createByCodecName(specificCodecName) }.getOrNull() ?: return null
-                } else {
-                    runCatching { MediaCodec.createEncoderByType(MIME) }.getOrNull() ?: return null
-                }
-
-                val noOpRateFormat = configureMediaFormat(
-                    cand = cand,
-                    isCbr = isCbr,
-                    specificCodecName = specificCodecName,
-                    includeOperatingRate = false,
-                    avcLevel = avcLevel,
-                )
-                try {
-                    created.configure(noOpRateFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    configured = true
-                } catch (e: Throwable) {
-                    Log.w(TAG, "configure without operating rate failed on ${created.name}: ${e.message}")
-                    runCatching { created.release() }
-                    created = null
-                }
-            }
-
-            if (!configured) {
-                // Clean basic fallback: omit KEY_PROFILE/KEY_LEVEL so OEM DSP picks a valid profile/level.
-                created = if (specificCodecName != null) {
-                    runCatching { MediaCodec.createByCodecName(specificCodecName) }.getOrNull() ?: return null
-                } else {
-                    runCatching { MediaCodec.createEncoderByType(MIME) }.getOrNull() ?: return null
-                }
-
-                val basicFormat = createBasicMediaFormat(cand.width, cand.height, cand.fps, cand.bitrate)
-                try {
-                    created.configure(basicFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    configured = true
-                } catch (e: Throwable) {
-                    Log.w(TAG, "basic configure failed on ${created.name}: ${e.message}")
-                    runCatching { created.release() }
-                    return null
-                }
-            }
-
-            val primary = created ?: return null
-            var activeCodec: MediaCodec = primary
+        var firstCodec: MediaCodec? = probe
+        for ((idx, format) in formatAttempts.withIndex()) {
+            val activeCodec = firstCodec ?: createCodecInstance(specificCodecName) ?: return null
+            firstCodec = null
             var surface: Surface? = null
-            var started = false
-
             try {
-                surface = primary.createInputSurface()
-                primary.start()
-                started = true
-            } catch (startErr: Throwable) {
-                Log.w(TAG, "initial start failed on ${primary.name} (${cand.width}x${cand.height}): ${startErr.message}")
-                runCatching { primary.stop() }
-                runCatching { primary.release() }
+                activeCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                surface = activeCodec.createInputSurface()
+                activeCodec.start()
+                codec = activeCodec
+                inputSurface = surface
+                configuredCodecName = activeCodec.name
+                running = true
+                startDrainLoop()
+                return surface
+            } catch (t: Throwable) {
+                Log.w(
+                    TAG,
+                    "encoder attempt #${idx + 1} failed on ${activeCodec.name} (${cand.width}x${cand.height}@${cand.fps}): ${t.message}",
+                )
+                runCatching { activeCodec.stop() }
+                runCatching { activeCodec.release() }
                 runCatching { surface?.release() }
-                surface = null
             }
-
-            if (!started) {
-                // Secondary fallback: re-create clean codec with simplest baseline format
-                val fallback = if (specificCodecName != null) {
-                    runCatching { MediaCodec.createByCodecName(specificCodecName) }.getOrNull()
-                } else {
-                    runCatching { MediaCodec.createEncoderByType(MIME) }.getOrNull()
-                } ?: return null
-
-                val basicFormat = createBasicMediaFormat(cand.width, cand.height, cand.fps, cand.bitrate)
-                fallback.configure(basicFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                val fallbackSurface = fallback.createInputSurface()
-                fallback.start()
-                activeCodec = fallback
-                surface = fallbackSurface
-            }
-
-            val validSurface = surface ?: return null
-
-            codec = activeCodec
-            inputSurface = validSurface
-            configuredCodecName = activeCodec.name
-            running = true
-            startDrainLoop()
-            validSurface
-        } catch (t: Throwable) {
-            Log.w(TAG, "encoder candidate failed (${cand.width}x${cand.height}, codec=$specificCodecName): ${t.message}")
-            runCatching { created?.stop() }
-            runCatching { created?.release() }
-            runCatching { surface?.release() }
-            null
         }
+        return null
     }
 
     /** Live bitrate change without restarting the encoder (PRD §48). */
@@ -347,14 +292,14 @@ class H264Encoder(
                                 this.offset = outputOffset
                                 this.length = outputLength
                                 this.ptsUs = bufferInfo.presentationTimeUs
-                                this.isKeyframe = isKey || isConfig
+                                this.isKeyframe = isKey
                                 this.isCodecConfig = isConfig
                             } ?: EncodedFrame(
                                 buffer = outputBuf,
                                 offset = outputOffset,
                                 length = outputLength,
                                 ptsUs = bufferInfo.presentationTimeUs,
-                                isKeyframe = isKey || isConfig,
+                                isKeyframe = isKey,
                                 isCodecConfig = isConfig,
                             ).also { reusableFrame = it }
                             onFrame(frame)
@@ -404,10 +349,22 @@ class H264Encoder(
 
         internal fun operatingRateFor(fps: Int): Int = (fps * 2).coerceAtLeast(60)
 
+        internal fun queryHardwareAvcCodecs(): List<String> = runCatching {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            list.codecInfos
+                .filter { info ->
+                    info.isEncoder &&
+                        info.supportedTypes.any { it.equals(MIME, ignoreCase = true) } &&
+                        runCatching { info.isHardwareAccelerated }.getOrDefault(false)
+                }
+                .map { it.name }
+                .distinct()
+        }.getOrDefault(emptyList())
+
         /**
          * Builds the ordered encoder fallback plan:
-         * 1. Hardware (`codecName = null`):
-         *    `target@fps` -> `1280x720@fps` (preserving 60 fps!) -> `target@30` -> `1280x720@30` -> `854x480@30` -> `640x480@30`.
+         * 1. Hardware: for each shape (`target@fps` -> `1280x720@fps` -> `target@30` -> `1280x720@30` -> `854x480@30` -> `640x480@30`),
+         *    exhaust `null` (platform default) and ALL [hardwareCodecs] before shrinking resolution!
          * 2. Software (`c2.android.avc.encoder`, then `OMX.google.h264.encoder`) only after all HW attempts fail.
          */
         internal fun buildEncodePlan(
@@ -415,6 +372,7 @@ class H264Encoder(
             height: Int,
             fps: Int,
             bitrate: Int,
+            hardwareCodecs: List<String> = emptyList(),
         ): List<EncodeCandidate> {
             val shapes = buildList {
                 add(EncodeCandidate(width, height, fps, bitrate))
@@ -436,9 +394,17 @@ class H264Encoder(
                 }
             }.distinctBy { Triple(it.width, it.height, it.fps) }
 
-            val codecs = listOf<String?>(null, "c2.android.avc.encoder", "OMX.google.h264.encoder")
+            val hwPool = (listOf<String?>(null) + hardwareCodecs.filter {
+                it != "c2.android.avc.encoder" && it != "OMX.google.h264.encoder"
+            }).distinct()
+            val swPool = listOf("c2.android.avc.encoder", "OMX.google.h264.encoder")
             return buildList {
-                for (codecName in codecs) {
+                for (shape in shapes) {
+                    for (codecName in hwPool) {
+                        add(shape.copy(codecName = codecName))
+                    }
+                }
+                for (codecName in swPool) {
                     for (shape in shapes) {
                         add(shape.copy(codecName = codecName))
                     }
@@ -512,15 +478,7 @@ class H264Encoder(
                 )
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_CAPTURE_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                // Omit KEY_PROFILE and KEY_LEVEL on basic fallback so OEM DSPs pick a valid level.
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    setInteger(MediaFormat.KEY_LATENCY, 0)
-                }
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SECONDS)
             }
         }
 
@@ -583,27 +541,39 @@ class H264Encoder(
             return format
         }
 
-        private fun hasAnnexBSps(buffer: ByteBuffer, offset: Int, size: Int): Boolean {
-            if (size < 5) return false
-            val pos = buffer.position()
-            return try {
-                buffer.position(offset)
-                val b0 = buffer.get()
-                val b1 = buffer.get()
-                val b2 = buffer.get()
-                if (b0 == 0.toByte() && b1 == 0.toByte() && b2 == 0.toByte() && size >= 5) {
-                    val b3 = buffer.get()
-                    val b4 = buffer.get()
-                    b3 == 1.toByte() && (b4.toInt() and 0x1F) == 7
-                } else if (b0 == 0.toByte() && b1 == 0.toByte() && b2 == 1.toByte()) {
-                    val b3 = buffer.get()
-                    (b3.toInt() and 0x1F) == 7
+        internal fun hasAnnexBSps(bytes: ByteArray, offset: Int = 0, size: Int = bytes.size): Boolean {
+            if (size < 4 || offset < 0 || offset + size > bytes.size) return false
+            val end = offset + size
+            var i = offset
+            while (i + 3 < end) {
+                if (bytes[i] == 0.toByte() && bytes[i + 1] == 0.toByte() && bytes[i + 2] == 1.toByte()) {
+                    val nalType = bytes[i + 3].toInt() and 0x1F
+                    if (nalType == 7) return true
+                    i += 4
                 } else {
-                    false
+                    i++
                 }
-            } finally {
-                buffer.position(pos)
             }
+            return false
+        }
+
+        private fun hasAnnexBSps(buffer: ByteBuffer, offset: Int, size: Int): Boolean {
+            if (size < 4) return false
+            val end = offset + size
+            var i = offset
+            while (i + 3 < end) {
+                if (buffer.get(i) == 0.toByte() &&
+                    buffer.get(i + 1) == 0.toByte() &&
+                    buffer.get(i + 2) == 1.toByte()
+                ) {
+                    val nalType = buffer.get(i + 3).toInt() and 0x1F
+                    if (nalType == 7) return true
+                    i += 4
+                } else {
+                    i++
+                }
+            }
+            return false
         }
     }
 }
