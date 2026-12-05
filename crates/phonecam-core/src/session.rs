@@ -498,9 +498,15 @@ impl Authenticator<'_> {
 
         {
             let mut registry = self.registry.lock();
-            let record = DeviceRecord::new(&device_id, &secret, self.now_ms);
+            let mut record = DeviceRecord::new(&device_id, &secret, self.now_ms);
             match registry.iter_mut().find(|r| r.device_id == device_id) {
-                Some(existing) => *existing = record,
+                Some(existing) => {
+                    // The phone keeps its monotonic nonce counter across a
+                    // re-pair, so the replay floor must carry over onto the
+                    // replacement record instead of resetting to zero.
+                    record.last_nonce = existing.last_nonce;
+                    *existing = record;
+                }
                 None => registry.push(record),
             }
         }
@@ -564,14 +570,35 @@ impl Authenticator<'_> {
             return HandshakeOutcome::refused("the device secret did not verify");
         }
 
-        // Replay defence: the nonce must strictly increase per device.
-        if !self
-            .pairing
-            .lock()
-            .accept_nonce(device_id, handshake.client_nonce)
-        {
+        // Replay defence: the nonce must strictly increase per device. Seed
+        // the manager's in-memory floor from the persisted record first, so
+        // after a desktop restart (empty map) a nonce accepted before the
+        // restart is still refused; then write an accepted nonce back onto
+        // the record, which the app layer persists to devices.json.
+        let persisted_floor = {
+            let registry = self.registry.lock();
+            registry
+                .iter()
+                .find(|r| r.device_id == device_id)
+                .map(|r| r.last_nonce)
+                .unwrap_or(0)
+        };
+        let accepted = {
+            let mut pairing = self.pairing.lock();
+            pairing.seed_nonce(device_id, persisted_floor);
+            pairing.accept_nonce(device_id, handshake.client_nonce)
+        };
+        if !accepted {
             self.refuse(conn, handshake.role, HandshakeStatus::Denied, "{}");
             return HandshakeOutcome::refused("replayed client nonce");
+        }
+        {
+            let mut registry = self.registry.lock();
+            if let Some(record) = registry.iter_mut().find(|r| r.device_id == device_id) {
+                if handshake.client_nonce > record.last_nonce {
+                    record.last_nonce = handshake.client_nonce;
+                }
+            }
         }
 
         // Only now, with the credential proven, can `busy` be decided: the dial
@@ -1319,5 +1346,63 @@ mod tests {
             pairing.lock().peek(&token, 1_000).is_some(),
             "pairing token must still be valid after a busy refusal"
         );
+    }
+
+    #[test]
+    fn a_persisted_nonce_floor_rejects_stale_nonces_after_restart() {
+        // A record as loaded from devices.json after a desktop restart: the
+        // persisted nonce floor is 100, but this PairingManager has never
+        // seen the device (its in-memory map is empty, as after a restart).
+        let state = session();
+        let pairing = Mutex::new(PairingManager::new());
+        let secret_hex = "ab".repeat(32);
+        let mut record = DeviceRecord::new("android-p1", &secret_hex, 0);
+        record.last_nonce = 100;
+        let registry = Mutex::new(vec![record]);
+
+        let auth = Authenticator {
+            pairing: &pairing,
+            registry: &registry,
+            session: &state,
+            server_id: "pc-1",
+            server_name: "DESKTOP",
+            now_ms: 1_000,
+        };
+        let server_nonce = [7u8; 32];
+
+        let attempt = |client_nonce: u64| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let (server_stream, _) = listener.accept().unwrap();
+            let conn = Connection::new(server_stream).unwrap();
+            let handshake = ClientHandshake {
+                proto_version: PROTOCOL_VERSION,
+                role: ChannelRole::Control,
+                client_nonce,
+                auth_mode: AuthMode::DeviceSecret,
+                auth: phonecam_protocol::device_secret_auth(
+                    "android-p1",
+                    &secret_hex,
+                    &server_nonce,
+                    client_nonce,
+                )
+                .unwrap(),
+            };
+            auth.device_secret(&conn, &handshake, &server_nonce)
+        };
+
+        // A stale nonce below the persisted floor is refused, and the floor
+        // on the record is left untouched.
+        let stale = attempt(50);
+        assert!(!stale.ok);
+        assert_eq!(stale.error, "replayed client nonce");
+        assert_eq!(registry.lock()[0].last_nonce, 100);
+
+        // A fresh nonce authenticates and is written back onto the record,
+        // so it becomes the floor the next restart restores.
+        let fresh = attempt(101);
+        assert!(fresh.ok, "fresh nonce must authenticate: {}", fresh.error);
+        assert_eq!(registry.lock()[0].last_nonce, 101);
     }
 }
