@@ -459,6 +459,14 @@ pub struct AppState {
     /// Active local CV/ML backend status shown in Labs (e.g. `"Local AI (ONNX DirectML)"`,
     /// `"Local AI (ONNX)"`, or `"Fast CPU Fallback"`).
     pub ml_status: Option<String>,
+    /// Plain-language result of the latest one-click virtual camera
+    /// diagnostic run (F-6), or `None` before the first run.
+    pub vcam_diagnostic_status: Option<String>,
+    /// Technical detail line (seq/state/dimensions/readers) of the latest
+    /// diagnostic run, shown as a small row under the status text.
+    pub vcam_diagnostic_detail: Option<String>,
+    /// Wall-clock time (ms since epoch) of the latest diagnostic run.
+    pub vcam_diagnostic_at_ms: Option<i64>,
 }
 
 impl Default for AppState {
@@ -491,6 +499,9 @@ impl Default for AppState {
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             vcam: VcamState::default(),
             ml_status: None,
+            vcam_diagnostic_status: None,
+            vcam_diagnostic_detail: None,
+            vcam_diagnostic_at_ms: None,
         }
     }
 }
@@ -958,6 +969,14 @@ mod tests {
         let state = AppState::default();
         assert_eq!(state.update_status, UpdateStatus::Idle);
         assert_eq!(state.current_version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn app_state_defaults_to_no_vcam_diagnostic_result() {
+        let state = AppState::default();
+        assert!(state.vcam_diagnostic_status.is_none());
+        assert!(state.vcam_diagnostic_detail.is_none());
+        assert!(state.vcam_diagnostic_at_ms.is_none());
     }
 
     #[test]

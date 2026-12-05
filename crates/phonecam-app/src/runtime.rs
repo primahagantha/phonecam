@@ -5204,6 +5204,25 @@ impl Runtime {
             });
     }
 
+    /// User-initiated one-click virtual camera diagnostic (F-6).
+    ///
+    /// Reads the framebus back through `FrameReader` — purely a read, no
+    /// publishing, no network, no new process — and publishes the outcome to
+    /// the UI state (status sentence, technical detail, run time) plus the
+    /// log. Synchronous because the whole check is one local mapping open
+    /// and two header reads.
+    pub fn run_vcam_diagnostics(&self) {
+        let result = crate::diag::run_vcam_diagnostics();
+        {
+            let mut state = self.state.lock();
+            state.vcam_diagnostic_status = Some(result.summary.clone());
+            state.vcam_diagnostic_detail = Some(result.detail.clone());
+            state.vcam_diagnostic_at_ms = Some(now_ms());
+        }
+        self.log_info(&format!("virtual camera diagnostic: {}", result.detail));
+        self.bump_state_version();
+    }
+
     /// Opens a validated GitHub Releases URL in the system's default browser.
     pub fn open_update_url(&self, url: &str) {
         if let Err(err) = crate::updater::open_update_url(url) {

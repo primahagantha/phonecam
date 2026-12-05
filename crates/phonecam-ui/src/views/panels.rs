@@ -4839,6 +4839,38 @@ pub fn diagnostics_panel_with_ui(
         .into_any_element();
     children.push(section("Diagnostics tools", vec![toolbar]));
 
+    // 3b. One-click virtual camera diagnostic (F-6): reads the framebus back
+    // through FrameReader and reports what it found, honestly — including
+    // "no framebus yet" before the first frame is published.
+    let mut diag_rows: Vec<AnyElement> = Vec::new();
+    if let Some(status) = &state.vcam_diagnostic_status {
+        diag_rows.push(prose(status.clone()));
+    } else {
+        diag_rows.push(prose(
+            "Belum diuji. Uji untuk membuktikan framebus kamera virtual bisa dibaca balik.",
+        ));
+    }
+    if let Some(detail) = &state.vcam_diagnostic_detail {
+        diag_rows.push(prose(detail.clone()));
+    }
+    if let Some(at_ms) = state.vcam_diagnostic_at_ms {
+        diag_rows.push(prose(format!("Terakhir diuji: {}", format_log_time(at_ms))));
+    }
+    let diag_body = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            Button::new("Uji Sekarang")
+                .id("diag-vcam-test")
+                .focus_with(focus.as_deref_mut(), "diag-vcam-test")
+                .full_width()
+                .on_click(|_window, _cx| push_effect(SideEffect::RunVcamDiagnostics)),
+        )
+        .children(diag_rows)
+        .into_any_element();
+    children.push(section("Diagnosa Kamera Virtual", vec![diag_body]));
+
     // 3. Structured System & Device Info Cards
     let device = state.core.as_ref().and_then(|c| c.device.as_ref());
     let facts = state.device_facts();
