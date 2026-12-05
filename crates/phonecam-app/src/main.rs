@@ -623,6 +623,9 @@ fn apply_effect(
                 .set_toast("Auto-framing recentered", Timing::TOAST_MS as i64);
             runtime.bump_state_version();
         }
+        SideEffect::SetShowThirdsGrid(enabled) => runtime.set_show_thirds_grid(enabled),
+        SideEffect::SetShowZebraClipping(enabled) => runtime.set_show_zebra_clipping(enabled),
+        SideEffect::SetFramingPreset(preset) => runtime.apply_framing_preset(preset),
         SideEffect::SetHandGestures(enabled) => runtime.set_hand_gestures(enabled),
         SideEffect::SetAutoConnectUsb(enabled) => runtime.set_auto_connect_usb(enabled),
         SideEffect::SetMinimizeToTray(enabled) => runtime.set_minimize_to_tray(enabled),

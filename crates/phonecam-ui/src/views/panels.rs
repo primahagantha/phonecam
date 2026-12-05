@@ -124,26 +124,12 @@ pub fn portrait_bokeh_badge(state: &AppState) -> Option<AnyElement> {
 
 /// Effects queued when a framing preset pill is clicked.
 ///
-/// Interim wiring within the existing effects: Desk Setup recentres the
-/// auto-framing crop to uncropped `1.0x`, the other presets enable
-/// auto-framing so its tracker supplies the closer framing. The integrator
-/// replaces this with a dedicated preset effect that also persists the
-/// choice and calls `AutoFramingTracker::apply_framing_preset`.
+/// The dedicated preset effect persists the choice and queues it for the
+/// video thread's tracker (`apply_framing_preset` on its next reset).
 pub(crate) fn framing_preset_click_effects(
     preset: phonecam_media::effects::FramingPreset,
 ) -> Vec<SideEffect> {
-    use phonecam_media::effects::FramingPreset;
-    match preset {
-        FramingPreset::DeskSetup => {
-            vec![
-                SideEffect::ResetAutoFraming,
-                SideEffect::SetAutoFraming(true),
-            ]
-        }
-        FramingPreset::Headshot | FramingPreset::Whiteboard => {
-            vec![SideEffect::SetAutoFraming(true)]
-        }
-    }
+    vec![SideEffect::SetFramingPreset(preset)]
 }
 
 /// Renders a crisp vector battery gauge pill without Unicode emojis.
@@ -4057,11 +4043,8 @@ pub fn capture_panel_with_ui(
             ),
         );
 
-        // Framing guides & presets. The toggles reflect persisted settings;
-        // INTEGRATOR (merge): attach on_change handlers pushing dedicated
-        // guide/preset effects once those SideEffect variants exist (see
-        // board ask from framing-p1). Preset pills already queue the
-        // existing auto-framing effects via `framing_preset_click_effects`.
+        // Framing guides & presets. Toggles push dedicated effects handled in
+        // main.rs (persist + broadcast); preset pills queue SetFramingPreset.
         let guides_hint: SharedString = format!(
             "{} · Grid {} · Zebra {}",
             state.settings.preferred_framing_preset.display_name(),
@@ -4091,6 +4074,9 @@ pub fn capture_panel_with_ui(
                         .id("labs-thirds-grid")
                         .focus_with(focus.as_deref_mut(), "labs-thirds-grid")
                         .detail(Some("Lines at the thirds over the preview"))
+                        .on_change(|enabled, _window, _cx| {
+                            push_effect(SideEffect::SetShowThirdsGrid(enabled))
+                        })
                         .into_element(),
                 )
                 .child(
@@ -4098,6 +4084,9 @@ pub fn capture_panel_with_ui(
                         .id("labs-zebra-clipping")
                         .focus_with(focus.as_deref_mut(), "labs-zebra-clipping")
                         .detail(Some("Clipping and crushed-black indicator"))
+                        .on_change(|enabled, _window, _cx| {
+                            push_effect(SideEffect::SetShowZebraClipping(enabled))
+                        })
                         .into_element(),
                 )
                 .child(
@@ -7824,19 +7813,12 @@ mod tests {
     }
 
     #[test]
-    fn framing_preset_click_effects_use_existing_auto_framing_path() {
+    fn framing_preset_click_effects_use_dedicated_preset_effect() {
         use phonecam_media::effects::FramingPreset;
-        assert_eq!(
-            framing_preset_click_effects(FramingPreset::DeskSetup),
-            vec![
-                SideEffect::ResetAutoFraming,
-                SideEffect::SetAutoFraming(true)
-            ]
-        );
-        for preset in [FramingPreset::Headshot, FramingPreset::Whiteboard] {
+        for &preset in FramingPreset::all() {
             assert_eq!(
                 framing_preset_click_effects(preset),
-                vec![SideEffect::SetAutoFraming(true)]
+                vec![SideEffect::SetFramingPreset(preset)]
             );
         }
     }

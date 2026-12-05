@@ -350,12 +350,18 @@ pub struct Runtime {
     auto_framing: AtomicBool,
     /// Generation counter bumped on `ResetAutoFraming` or toggle so the video thread resets tracker.
     auto_framing_reset_gen: AtomicU64,
+    /// Atomic mirror of `settings.show_zebra_clipping` for lock-free per-frame reads.
+    show_zebra_clipping: AtomicBool,
+    /// Framing preset queued by the UI, consumed by the video thread at its next tracker reset.
+    pending_framing_preset: Mutex<Option<phonecam_media::effects::FramingPreset>>,
     /// Atomic mirror of `settings.hand_gestures` for lock-free per-frame reads.
     hand_gestures: AtomicBool,
     /// Dedicated background async vision pipeline (YuNet + Selfie Segmentation + CoreThree gestures).
     vision: std::sync::OnceLock<Arc<phonecam_media::AsyncVisionPipeline>>,
     /// Last ML backend code published into `state.ml_status` (`u8::MAX` = unpublished).
     last_ml_backend: AtomicU8,
+    /// Last portrait-bokeh status label forwarded into `state.portrait_bokeh_status`.
+    last_bokeh_status: Mutex<Option<&'static str>>,
     /// Monotonic counter for `DesktopToPhone::Ping { server_nonce }`.
     ping_nonce_seq: AtomicU64,
     /// Nonce of the most recently transmitted `Ping` packet, validated on `Pong`.
@@ -503,8 +509,11 @@ impl Runtime {
             auto_framing: AtomicBool::new(settings.auto_framing),
             auto_framing_reset_gen: AtomicU64::new(0),
             hand_gestures: AtomicBool::new(settings.hand_gestures),
+            show_zebra_clipping: AtomicBool::new(settings.show_zebra_clipping),
+            pending_framing_preset: Mutex::new(None),
             vision: std::sync::OnceLock::new(),
             last_ml_backend: AtomicU8::new(u8::MAX),
+            last_bokeh_status: Mutex::new(None),
             ping_nonce_seq: AtomicU64::new(0),
             last_ping_nonce: AtomicU64::new(0),
             gesture_action_expires_at_ms: AtomicI64::new(0),
@@ -601,6 +610,19 @@ impl Runtime {
             {
                 let mut state = self.state.lock();
                 state.ml_status = Some(label.to_string());
+            }
+            self.bump_state_version();
+        }
+        // Forward the portrait-bokeh honesty label (fallback oval vs segmented)
+        // into UI state whenever the vision worker republishes it.
+        let bokeh_label = vision.latest_results().portrait_bokeh_status;
+        let mut last_bokeh = self.last_bokeh_status.lock();
+        if *last_bokeh != Some(bokeh_label) {
+            *last_bokeh = Some(bokeh_label);
+            drop(last_bokeh);
+            {
+                let mut state = self.state.lock();
+                state.portrait_bokeh_status = Some(bokeh_label.to_string());
             }
             self.bump_state_version();
         }
@@ -2159,6 +2181,7 @@ impl Runtime {
             f32::from_bits(self.portrait_blur_intensity.load(Ordering::Relaxed)).clamp(0.0, 1.0);
         let auto_framing = self.auto_framing.load(Ordering::Relaxed);
         let hand_gestures = self.hand_gestures.load(Ordering::Relaxed);
+        let show_zebra = self.show_zebra_clipping.load(Ordering::Relaxed);
         let any_visual_fx = lut_active || portrait_blur || auto_framing;
         let any_vision = auto_framing || portrait_blur || hand_gestures;
 
@@ -2173,6 +2196,9 @@ impl Runtime {
             scratch.last_reset_gen = reset_gen;
             scratch.was_auto_framing = auto_framing;
             scratch.tracker.reset();
+            if let Some(preset) = self.pending_framing_preset.lock().take() {
+                scratch.tracker.apply_framing_preset(preset);
+            }
             scratch.effects_scratch.reset_matte_smoother();
         }
 
@@ -2414,6 +2440,18 @@ impl Runtime {
                         lut_strength,
                     );
                 }
+            }
+
+            if show_zebra {
+                // Clipping analysis runs on the final preview BGRA (post-crop/LUT),
+                // the same pixels the zebra overlay annotates. Gated by the toggle
+                // so the steady-state hot path pays nothing when it is off.
+                let report = phonecam_media::effects::analyze_zebra(
+                    &scratch.bgra,
+                    planes.width,
+                    planes.height,
+                );
+                self.state.lock().zebra_report = Some(report);
             }
 
             // Virtual camera parity: write the exact post-processed BGRA frame to FrameWriter.
@@ -3092,6 +3130,41 @@ impl Runtime {
             let mut state = self.state.lock();
             state.tracking_locked = false;
         }
+        self.broadcast_state();
+    }
+
+    /// Persists the rule-of-thirds grid overlay toggle.
+    pub fn set_show_thirds_grid(&self, enabled: bool) {
+        {
+            let mut state = self.state.lock();
+            state.settings.show_thirds_grid = enabled;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
+    /// Persists the zebra clipping toggle and mirrors it for the video thread.
+    pub fn set_show_zebra_clipping(&self, enabled: bool) {
+        self.show_zebra_clipping.store(enabled, Ordering::Relaxed);
+        {
+            let mut state = self.state.lock();
+            state.settings.show_zebra_clipping = enabled;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
+    /// Persists the chosen framing preset, queues it for the video thread's
+    /// next tracker reset, and enables auto-framing so the preset takes effect.
+    pub fn apply_framing_preset(&self, preset: phonecam_media::effects::FramingPreset) {
+        {
+            let mut state = self.state.lock();
+            state.settings.preferred_framing_preset = preset;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.set_auto_framing(true);
+        *self.pending_framing_preset.lock() = Some(preset);
+        self.auto_framing_reset_gen.fetch_add(1, Ordering::AcqRel);
         self.broadcast_state();
     }
 
@@ -6244,6 +6317,7 @@ mod tests {
             orientation: None,
             audio_sample_rate: None,
             actual_fps_mode: Some("high_speed".into()),
+            physical_camera_id: None,
         };
         runtime.reconcile_video_downgrade(&downgraded);
         assert!(runtime
