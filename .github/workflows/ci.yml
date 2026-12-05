@@ -206,6 +206,32 @@ jobs:
       - name: Build phonecam-android-core host library for JVM unit tests
         run: cargo build -p phonecam-android-core --release
 
+      - name: Build Android JNI libraries via cargo-ndk
+        shell: bash
+        run: |
+          if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "$ANDROID_NDK_HOME" ]; then
+            echo "::error::ANDROID_NDK_HOME is not present; cannot build JNI libraries via cargo-ndk. Checked-in JNI libraries are no longer used as a fallback."
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME detected at $ANDROID_NDK_HOME; rebuilding JNI libraries..."
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          if ! cargo ndk --version >/dev/null 2>&1; then
+            cargo install cargo-ndk --locked
+          fi
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            -o apps/android/app/src/main/jniLibs \
+            build -p phonecam-android-core --release
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            so="apps/android/app/src/main/jniLibs/$abi/libphonecam_android_core.so"
+            if [ ! -s "$so" ]; then
+              echo "::error::Expected JNI library '$so' was not produced by cargo-ndk or is empty."
+              exit 1
+            fi
+          done
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -229,9 +255,26 @@ jobs:
           name: android-test-reports
           path: apps/android/app/build/reports/tests/
 
+      - name: Verify Android release APKs are non-empty
+        shell: bash
+        run: |
+          shopt -s nullglob
+          apks=(apps/android/app/build/outputs/apk/release/*.apk)
+          if [ ${#apks[@]} -eq 0 ]; then
+            echo "::error::No Android release APKs found in apps/android/app/build/outputs/apk/release/."
+            exit 1
+          fi
+          for apk in "${apks[@]}"; do
+            if [ ! -s "$apk" ]; then
+              echo "::error::Android release APK '$apk' is empty."
+              exit 1
+            fi
+          done
+
       - name: Upload Android APK artifacts
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: android-ci-apks
           path: apps/android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error

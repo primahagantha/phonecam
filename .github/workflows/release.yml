@@ -156,24 +156,31 @@ jobs:
       - name: Build phonecam-android-core host library for JVM tests
         run: cargo build -p phonecam-android-core --release
 
-      - name: Build Android JNI libraries via cargo-ndk (if ANDROID_NDK_HOME is present)
+      - name: Build Android JNI libraries via cargo-ndk
         shell: bash
         run: |
-          if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME" ]; then
-            echo "ANDROID_NDK_HOME detected at $ANDROID_NDK_HOME; rebuilding JNI libraries..."
-            rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-            if ! cargo ndk --version >/dev/null 2>&1; then
-              cargo install cargo-ndk --locked
-            fi
-            cargo ndk \
-              -t arm64-v8a \
-              -t armeabi-v7a \
-              -t x86_64 \
-              -o apps/android/app/src/main/jniLibs \
-              build -p phonecam-android-core --release
-          else
-            echo "ANDROID_NDK_HOME not present; using checked-in JNI libraries."
+          if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "$ANDROID_NDK_HOME" ]; then
+            echo "::error::ANDROID_NDK_HOME is not present; cannot build JNI libraries via cargo-ndk. Checked-in JNI libraries are no longer used as a fallback."
+            exit 1
           fi
+          echo "ANDROID_NDK_HOME detected at $ANDROID_NDK_HOME; rebuilding JNI libraries..."
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          if ! cargo ndk --version >/dev/null 2>&1; then
+            cargo install cargo-ndk --locked
+          fi
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            -o apps/android/app/src/main/jniLibs \
+            build -p phonecam-android-core --release
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            so="apps/android/app/src/main/jniLibs/$abi/libphonecam_android_core.so"
+            if [ ! -s "$so" ]; then
+              echo "::error::Expected JNI library '$so' was not produced by cargo-ndk or is empty."
+              exit 1
+            fi
+          done
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -234,13 +241,16 @@ jobs:
           mkdir -p dist/android
           APK_DIR="apps/android/app/build/outputs/apk/release"
           
-          # Universal APK
+          # Universal APK (required)
           if [ -f "$APK_DIR/app-universal-release.apk" ]; then
             cp "$APK_DIR/app-universal-release.apk" dist/android/PhoneCam-universal.apk
             cp "$APK_DIR/app-universal-release.apk" dist/android/PhoneCam.apk
           elif [ -f "$APK_DIR/app-release.apk" ]; then
             cp "$APK_DIR/app-release.apk" dist/android/PhoneCam-universal.apk
             cp "$APK_DIR/app-release.apk" dist/android/PhoneCam.apk
+          else
+            echo "::error::Universal release APK not found (expected '$APK_DIR/app-universal-release.apk' or '$APK_DIR/app-release.apk')."
+            exit 1
           fi
 
           # Per-ABI APKs
@@ -252,6 +262,18 @@ jobs:
           fi
           if [ -f "$APK_DIR/app-x86_64-release.apk" ]; then
             cp "$APK_DIR/app-x86_64-release.apk" dist/android/PhoneCam-x86_64.apk
+          fi
+
+          # Fail closed: every APK to be uploaded must exist and be non-empty
+          for apk in dist/android/PhoneCam.apk dist/android/PhoneCam-universal.apk dist/android/PhoneCam-arm64-v8a.apk dist/android/PhoneCam-armeabi-v7a.apk dist/android/PhoneCam-x86_64.apk; do
+            if [ -e "$apk" ] && [ ! -s "$apk" ]; then
+              echo "::error::Organized release APK '$apk' is empty."
+              exit 1
+            fi
+          done
+          if [ ! -s dist/android/PhoneCam.apk ] || [ ! -s dist/android/PhoneCam-universal.apk ]; then
+            echo "::error::Required universal release APKs (PhoneCam.apk / PhoneCam-universal.apk) are missing or empty in dist/android/."
+            exit 1
           fi
 
           echo "Organized release APKs:"
@@ -347,11 +369,15 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist/unpacked
           Copy-Item target/release/phonecam.exe -Destination dist/unpacked/phonecam.exe -Force
-          if (Test-Path "dist/android/PhoneCam.apk") {
-            Copy-Item "dist/android/PhoneCam.apk" -Destination "dist/unpacked/PhoneCam.apk" -Force
-          } elseif (-not (Test-Path "dist/unpacked/PhoneCam.apk")) {
-            New-Item -ItemType File -Force -Path "dist/unpacked/PhoneCam.apk"
+          if (-not (Test-Path "dist/android/PhoneCam.apk" -PathType Leaf)) {
+            throw "Required Android APK 'dist/android/PhoneCam.apk' is missing; refusing to bundle an empty placeholder APK."
           }
+          Copy-Item "dist/android/PhoneCam.apk" -Destination "dist/unpacked/PhoneCam.apk" -Force
+          $bundledApk = Get-Item "dist/unpacked/PhoneCam.apk"
+          if ($bundledApk.Length -le 0) {
+            throw "Bundled Android APK 'dist/unpacked/PhoneCam.apk' is empty."
+          }
+          Write-Host "    Verified bundled Android APK: PhoneCam.apk ($($bundledApk.Length) bytes)"
 
       - name: Check optional Windows code signing configuration (SignPath.io / Authenticode)
         id: win-signing
@@ -626,6 +652,16 @@ jobs:
         run: |
           echo "Aggregated release assets:"
           ls -lh release-assets
+          for apk in release-assets/PhoneCam*.apk; do
+            if [ ! -s "$apk" ]; then
+              echo "::error::Release APK asset '$apk' is missing or empty."
+              exit 1
+            fi
+          done
+          if [ ! -s release-assets/PhoneCam.apk ] && [ ! -s release-assets/PhoneCam-universal.apk ]; then
+            echo "::error::Required universal release APK (PhoneCam.apk / PhoneCam-universal.apk) is missing or empty in release-assets/."
+            exit 1
+          fi
 
       - name: Generate SHA256 checksums for release assets
         shell: bash

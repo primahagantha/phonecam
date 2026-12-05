@@ -27,8 +27,8 @@ Cargo.lock.orig
 *.aab
 phone_installed.apk
 
-# Keep Android JNI libraries built from phonecam-android-core
-!apps/android/app/src/main/jniLibs/**/*.so
+# Android JNI libraries are built from phonecam-android-core via cargo-ndk; never checked in
+/apps/android/app/src/main/jniLibs/**/*.so
 
 # Keep non-binary packaging assets and helper scripts in dist/unpacked
 !dist/unpacked/icon.ico

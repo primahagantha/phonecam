@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/primahagantha/phonecam/releases/download/v1.5.3/PhoneCam-v1.5.3-windows-x64.zip",
-            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+            "hash": "713059f466a4569f95d51d951f9c2a97303aef869b69fbb5145fad814552c7c5"
         }
     },
     "bin": [
