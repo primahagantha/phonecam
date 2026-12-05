@@ -4138,6 +4138,21 @@ pub fn capture_panel_with_ui(
             Some("default") => "Windows default".into(),
             Some(dev) => dev.to_string().into(),
         };
+        let sync_offset_ms = state.audio_sync_offset_ms;
+        // Same cable-name patterns used for the device rows below.
+        let looks_like_cable = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("cable input")
+                || lower.contains("vb-audio")
+                || lower.contains("vb-cable")
+                || lower.contains("virtual audio")
+                || lower.contains("voicemeeter")
+        };
+        let virtual_cable_detected = selected_audio_out.is_some_and(looks_like_cable)
+            || state
+                .available_audio_devices
+                .iter()
+                .any(|dev| looks_like_cable(dev));
 
         let mut audio_content = div()
             .w_full()
@@ -4165,7 +4180,66 @@ pub fn capture_panel_with_ui(
             );
         if audio_stream_enabled {
             audio_content = audio_content.child(audio_vu_row(audio_level, true, "Input level"));
+            let sync_label = match sync_offset_ms {
+                Some(ms) => format!("{ms:+} ms"),
+                None => "— ms".to_string(),
+            };
+            audio_content = audio_content.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(Space::SM))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .font(Fonts::sans())
+                            .text_size(px(Type::TWO_XS))
+                            .text_color(Text::MUTED)
+                            .child("A/V arrival skew on this PC"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font(numeric_font(Fonts::MONO))
+                            .text_size(px(Type::TWO_XS))
+                            .text_color(Text::PRIMARY)
+                            .child(sync_label),
+                    ),
+            );
         }
+        if virtual_cable_detected {
+            audio_content = audio_content.child(
+                div()
+                    .w_full()
+                    .rounded(px(Radius::SM))
+                    .bg(SHELL.recessed)
+                    .border_1()
+                    .border_color(SHELL.border.alpha(0.5))
+                    .px(px(Space::SM))
+                    .py(px(Space::XS))
+                    .child(
+                        div()
+                            .font(Fonts::sans())
+                            .text_size(px(Type::XS))
+                            .text_color(Text::PRIMARY)
+                            .child("Kabel virtual terdeteksi"),
+                    ),
+            );
+        }
+        audio_content = audio_content.child(prose(
+            "Use a virtual microphone in Zoom, Discord or OBS in three steps: \
+             1. Install a virtual audio cable (e.g. VB-CABLE or Voicemeeter). \
+             2. Point PhoneCam's audio output at that cable's input in the picker below. \
+             3. Select that cable's output as the microphone in Zoom/Discord/OBS. \
+             PhoneCam itself does not install any driver. \
+             A positive arrival skew means audio arrives after video on this PC; \
+             network jitter is included and smoothed by the estimator.",
+        ));
 
         let mut device_rows = div()
             .w_full()
@@ -4203,11 +4277,7 @@ pub fn capture_panel_with_ui(
 
         for (idx, dev_name) in state.available_audio_devices.iter().enumerate() {
             let is_selected = selected_audio_out == Some(dev_name.as_str());
-            let lower = dev_name.to_ascii_lowercase();
-            let is_vbcable = lower.contains("cable input")
-                || lower.contains("vb-audio")
-                || lower.contains("virtual audio")
-                || lower.contains("voicemeeter");
+            let is_vbcable = looks_like_cable(dev_name);
             let dev_clone = dev_name.clone();
             let dev_key_clone = dev_name.clone();
             let row_key = format!("audio-out-dev-{idx}");

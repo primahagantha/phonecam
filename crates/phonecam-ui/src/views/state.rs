@@ -449,6 +449,10 @@ pub struct AppState {
     pub local_ip: Option<String>,
     /// Live microphone volume level normalized between 0.0 and 1.0.
     pub audio_level: f32,
+    /// Latest smoothed A/V sync offset in milliseconds (positive = audio
+    /// behind video), measured by the runtime's desktop-arrival estimator.
+    /// `None` until both streams have been observed.
+    pub audio_sync_offset_ms: Option<i32>,
     /// Enumerated Windows audio playback devices (virtual audio cables prioritized first).
     pub available_audio_devices: Vec<String>,
     /// Currently detected hand gesture, if any.
@@ -509,6 +513,7 @@ impl Default for AppState {
             pending_camera_id: None,
             local_ip: None,
             audio_level: 0.0,
+            audio_sync_offset_ms: None,
             available_audio_devices: Vec::new(),
             active_gesture: None,
             gesture_hold_progress: 0.0,

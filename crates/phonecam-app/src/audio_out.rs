@@ -20,8 +20,90 @@ pub fn is_virtual_audio_cable(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains("cable input")
         || lower.contains("vb-audio")
+        || lower.contains("vb-cable")
         || lower.contains("virtual audio")
         || lower.contains("voicemeeter")
+}
+
+/// Largest magnitude A/V sync offset tracked, in microseconds (1 s). Samples
+/// beyond this are clamped before entering the EMA so a single stray pair
+/// (stream start, reconnect) cannot swing the readout.
+pub const MAX_SYNC_OFFSET_US: i64 = 1_000_000;
+
+/// Pure, allocation-free A/V sync offset estimator.
+///
+/// Feed it one `(video_pts_us, audio_pts_us)` pair per audio packet; both
+/// timestamps must come from the *same* clock domain. The per-pair sample is
+/// `video_pts_us - audio_pts_us`, smoothed with an exponential moving average
+/// (alpha = 1/8, fixed-point `i64`, no heap, no float) and clamped to
+/// ±[`MAX_SYNC_OFFSET_US`].
+///
+/// Sign convention: a **positive** offset means the audio timestamps trail
+/// the video timestamps — the audio is *behind* the video (lip-sync lag).
+/// Negative means the audio is ahead of the video.
+///
+/// Note: the phone wire format carries no audio timestamp (audio is raw PCM
+/// chunks), so the runtime feeds desktop-monotonic arrival times for both
+/// streams; the result is therefore a desktop arrival-skew measurement, not
+/// a phone-clock PTS difference. Arrival jitter between the two independent
+/// channels (network, decode queueing) also shows up in the samples; the
+/// EMA attenuates that jitter so the readout tracks the sustained skew.
+#[derive(Debug, Clone, Copy)]
+pub struct SyncEstimator {
+    /// EMA of the clamped sample offset in microseconds, scaled by 256.
+    ema_us_q8: i64,
+    /// Whether at least one pair has been pushed.
+    seeded: bool,
+}
+
+impl Default for SyncEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyncEstimator {
+    pub fn new() -> Self {
+        Self {
+            ema_us_q8: 0,
+            seeded: false,
+        }
+    }
+
+    /// Current smoothed offset in milliseconds, or `None` before the first
+    /// pair. Positive = audio behind video (see type docs).
+    pub fn offset_ms(&self) -> Option<i32> {
+        if !self.seeded {
+            return None;
+        }
+        let us = self.ema_us_q8 >> 8;
+        // Round to nearest millisecond (half away from -inf bias is < 1 ms).
+        let ms = us.div_euclid(1000) + if us.rem_euclid(1000) >= 500 { 1 } else { 0 };
+        Some(ms.clamp(-1_000_000, 1_000_000) as i32)
+    }
+
+    /// Pushes one `(video_pts_us, audio_pts_us)` pair and returns the current
+    /// smoothed offset in milliseconds (positive = audio behind video).
+    pub fn push(&mut self, video_pts_us: i64, audio_pts_us: i64) -> i32 {
+        let sample_us = video_pts_us
+            .saturating_sub(audio_pts_us)
+            .clamp(-MAX_SYNC_OFFSET_US, MAX_SYNC_OFFSET_US);
+        let sample_q8 = sample_us * 256;
+        if self.seeded {
+            // EMA alpha = 1/8 in fixed point: ema += (sample - ema) / 8.
+            self.ema_us_q8 += (sample_q8 - self.ema_us_q8) / 8;
+        } else {
+            self.ema_us_q8 = sample_q8;
+            self.seeded = true;
+        }
+        self.offset_ms().unwrap_or(0)
+    }
+
+    /// Forgets all samples; the next [`push`](Self::push) re-seeds the EMA.
+    pub fn reset(&mut self) {
+        self.ema_us_q8 = 0;
+        self.seeded = false;
+    }
 }
 
 /// Normalizes a configured audio output setting.
@@ -394,6 +476,72 @@ mod tests {
         ));
         assert!(!is_virtual_audio_cable("Speakers (Realtek(R) Audio)"));
         assert!(!is_virtual_audio_cable("Headphones (USB Audio)"));
+        assert!(is_virtual_audio_cable("VB-CABLE"));
+        assert!(!is_virtual_audio_cable("USB Audio Device"));
+    }
+
+    #[test]
+    fn sync_estimator_constant_offset_stays_constant() {
+        let mut est = SyncEstimator::new();
+        assert_eq!(est.offset_ms(), None);
+        // Audio pts trails video pts by a constant 40 ms (audio behind).
+        let mut video = 1_000_000_i64;
+        for _ in 0..32 {
+            let audio = video - 40_000;
+            est.push(video, audio);
+            video += 21_000;
+        }
+        assert_eq!(est.offset_ms(), Some(40));
+    }
+
+    #[test]
+    fn sync_estimator_sign_convention_is_consistent() {
+        // Positive: audio behind video (video pts ahead of audio pts).
+        let mut behind = SyncEstimator::new();
+        behind.push(1_025_000, 1_000_000);
+        assert_eq!(behind.offset_ms(), Some(25));
+        // Negative: audio ahead of video.
+        let mut ahead = SyncEstimator::new();
+        ahead.push(975_000, 1_000_000);
+        assert_eq!(ahead.offset_ms(), Some(-25));
+        // Zero: identical timestamps.
+        let mut synced = SyncEstimator::new();
+        synced.push(1_000_000, 1_000_000);
+        assert_eq!(synced.offset_ms(), Some(0));
+    }
+
+    #[test]
+    fn sync_estimator_follows_drift() {
+        let mut est = SyncEstimator::new();
+        let mut halfway = 0_i32;
+        let mut last = 0_i32;
+        // Lag grows 1 ms per pair, reaching ~199 ms behind.
+        for i in 0..200_i64 {
+            let video = i * 21_000;
+            let audio = video - i * 1_000;
+            last = est.push(video, audio);
+            if i == 99 {
+                halfway = last;
+            }
+        }
+        // EMA tracks the ramp: still growing at the end, near the true lag
+        // (steady-state EMA lag on a 1 ms/step ramp is only a few ms).
+        assert!(last > halfway, "offset should grow: {halfway} -> {last}");
+        assert!(
+            (170..=210).contains(&last),
+            "drift end near 192 ms, got {last}"
+        );
+        assert_eq!(est.offset_ms(), Some(last));
+    }
+
+    #[test]
+    fn sync_estimator_clamps_extreme_samples() {
+        let mut est = SyncEstimator::new();
+        let ms = est.push(10_000_000, 0);
+        assert_eq!(ms, 1_000);
+        est.reset();
+        assert_eq!(est.offset_ms(), None);
+        assert_eq!(est.push(0, 10_000_000), -1_000);
     }
 
     #[test]
