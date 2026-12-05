@@ -1414,7 +1414,15 @@ fn wireless_adb_text_input(
         .on_key_down(move |ev, window, cx| {
             if let Some(ref cb) = on_key {
                 cb(field, ev, window, cx);
-                cx.stop_propagation();
+                // Tab/Shift+Tab, F11, and Ctrl+1..=4 are root-level app
+                // shortcuts; let them keep propagating past this field.
+                let is_app_shortcut = ev.keystroke.key.as_str() == "tab"
+                    || ev.keystroke.key.as_str() == "f11"
+                    || (ev.keystroke.modifiers.control
+                        && matches!(ev.keystroke.key.as_str(), "1" | "2" | "3" | "4"));
+                if !is_app_shortcut {
+                    cx.stop_propagation();
+                }
             }
         });
 

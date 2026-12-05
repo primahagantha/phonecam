@@ -784,11 +784,11 @@ impl Render for AppView {
             .child(status_strip_el)
             .child(notice_bar_el);
 
+        root = root.child(content_row);
+
         if let Some(toast) = self.state.toast.clone() {
             root = root.child(panels::toast(&toast));
         }
-
-        root = root.child(content_row);
 
         if let Some(prefs) = prefs_overlay_el {
             root = root.child(prefs);

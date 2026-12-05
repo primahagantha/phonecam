@@ -13,15 +13,19 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{div, px, AnyElement, Hsla, IntoElement, SharedString};
 
-use crate::theme::{Accent, Fonts, Radius, Space, Status, Text, Tone, Type, SHELL};
+use crate::theme::{Accent, Fonts, Radius, Space, Status, Text, Timing, Tone, Type, SHELL};
 
 thread_local! {
     /// Tracks the currently dragged slider ID across frames on the UI thread.
     static ACTIVE_SLIDER_DRAG: RefCell<Option<SharedString>> = const { RefCell::new(None) };
+    /// Latest debounced change generation per slider ID, on the UI thread.
+    static SLIDER_DEBOUNCE_GENERATIONS: RefCell<std::collections::HashMap<SharedString, u64>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 /// Shared GPUI tooltip view for hover hints and shortcut labels.
@@ -908,6 +912,44 @@ pub fn should_handle_slider_scroll(shift: bool, alt: bool, is_focused: bool) -> 
     shift || alt || is_focused
 }
 
+/// Applies a slider change only after `Timing::SETTINGS_DEBOUNCE_MS` of quiet
+/// for that slider: each new change supersedes the previous pending one, so a
+/// drag produces a single trailing application instead of one per step.
+fn debounced_slider_change(
+    handler: Rc<dyn Fn(f32, &mut gpui::Window, &mut gpui::App) + 'static>,
+    slider_id: SharedString,
+    value: f32,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    let generation = SLIDER_DEBOUNCE_GENERATIONS.with(|generations| {
+        let mut generations = generations.borrow_mut();
+        let generation = generations.entry(slider_id.clone()).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        *generation
+    });
+    window
+        .spawn(cx, async move |async_cx| {
+            async_cx
+                .background_executor()
+                .timer(Duration::from_millis(Timing::SETTINGS_DEBOUNCE_MS))
+                .await;
+            let is_current = SLIDER_DEBOUNCE_GENERATIONS
+                .with(|generations| generations.borrow().get(&slider_id) == Some(&generation));
+            if !is_current {
+                return;
+            }
+            let _ = async_cx.update(|window, cx| handler(value, window, cx));
+            SLIDER_DEBOUNCE_GENERATIONS.with(|generations| {
+                let mut generations = generations.borrow_mut();
+                if generations.get(&slider_id) == Some(&generation) {
+                    generations.remove(&slider_id);
+                }
+            });
+        })
+        .detach();
+}
+
 /// Interactive horizontal slider supporting click, drag, focused/modified scroll-wheel, and arrow keys.
 pub struct Slider {
     id: SharedString,
@@ -1027,7 +1069,13 @@ impl IntoElement for Slider {
                             step,
                         );
                         if (next - value).abs() > 1e-4 {
-                            handler(next, window, cx);
+                            debounced_slider_change(
+                                handler.clone(),
+                                move_id.clone(),
+                                next,
+                                window,
+                                cx,
+                            );
                         }
                     });
                 }
@@ -1104,6 +1152,8 @@ impl IntoElement for Slider {
             if let Some(handler) = self.on_change {
                 let down_handler = Rc::clone(&handler);
                 let down_id = slider_id;
+                let scroll_id = down_id.clone();
+                let key_id = down_id.clone();
                 let down_bounds = Rc::clone(&track_bounds);
                 let scroll_handler = Rc::clone(&handler);
                 let scroll_focus = self.focus_handle.clone();
@@ -1123,7 +1173,13 @@ impl IntoElement for Slider {
                             max,
                             step,
                         );
-                        down_handler(next, window, cx);
+                        debounced_slider_change(
+                            down_handler.clone(),
+                            down_id.clone(),
+                            next,
+                            window,
+                            cx,
+                        );
                     })
                     .on_scroll_wheel(move |ev, window, cx| {
                         let is_focused = scroll_focus
@@ -1144,7 +1200,13 @@ impl IntoElement for Slider {
                             let dir = if dy > 0.0 { 1.0 } else { -1.0 };
                             let next = slider_snap(value + dir * step, min, max, step);
                             if (next - value).abs() > 1e-4 {
-                                scroll_handler(next, window, cx);
+                                debounced_slider_change(
+                                    scroll_handler.clone(),
+                                    scroll_id.clone(),
+                                    next,
+                                    window,
+                                    cx,
+                                );
                             }
                             cx.stop_propagation();
                         }
@@ -1159,7 +1221,13 @@ impl IntoElement for Slider {
                         };
                         if let Some(next_val) = next {
                             if (next_val - value).abs() > 1e-4 {
-                                key_handler(next_val, window, cx);
+                                debounced_slider_change(
+                                    key_handler.clone(),
+                                    key_id.clone(),
+                                    next_val,
+                                    window,
+                                    cx,
+                                );
                             }
                             cx.stop_propagation();
                         }
