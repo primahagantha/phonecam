@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use phonecam_protocol::{secret_fingerprint, to_hex, DEVICE_SECRET_BYTES, PAIRING_TOKEN_BYTES};
 
 /// A phone that has completed pairing (PRD Â§37).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceRecord {
     pub device_id: String,
     pub name: String,
@@ -28,6 +28,15 @@ pub struct DeviceRecord {
     pub preferred_resolution: String,
     pub preferred_fps: u32,
     pub preferred_connection: String,
+    /// Highest accepted client nonce for this device: the replay floor.
+    ///
+    /// Persisted with the record (the app layer maps it into `devices.json`)
+    /// so a desktop restart cannot lower the floor to zero and let an old
+    /// nonce replay. `#[serde(default)]` keeps records written before this
+    /// field existed loading as `0` ("no nonce accepted yet") instead of
+    /// failing to parse.
+    #[serde(default)]
+    pub last_nonce: u64,
 }
 
 impl DeviceRecord {
@@ -41,6 +50,7 @@ impl DeviceRecord {
             preferred_resolution: "1920x1080".into(),
             preferred_fps: 30,
             preferred_connection: "auto".into(),
+            last_nonce: 0,
         }
     }
 
@@ -223,6 +233,38 @@ impl PairingManager {
                 true
             }
         }
+    }
+
+    /// Seeds the replay floor for `device_id` from a persisted record, so a
+    /// fresh manager (after a desktop restart) still refuses nonces at or
+    /// below the highest one accepted before the restart.
+    ///
+    /// Only ever raises the floor, and `0` seeds nothing: `0` on a record
+    /// means no nonce was accepted yet, which must not turn into a stored
+    /// floor of `0` (that would refuse a first nonce of `0` a manager whose
+    /// map has no entry would have accepted).
+    pub fn seed_nonce(&mut self, device_id: &str, nonce: u64) {
+        if nonce == 0 {
+            return;
+        }
+        let floor = self.last_nonce.entry(device_id.to_string()).or_insert(0);
+        if nonce > *floor {
+            *floor = nonce;
+        }
+    }
+
+    /// Restores every device's replay floor from its persisted record.
+    pub fn restore_nonces_from_records(&mut self, records: &[DeviceRecord]) {
+        for record in records {
+            self.seed_nonce(&record.device_id, record.last_nonce);
+        }
+    }
+
+    /// The highest accepted (or seeded) client nonce for `device_id`, or `0`
+    /// when none is known. The caller writes this back onto the device's
+    /// record so the floor is persisted.
+    pub fn last_nonce(&self, device_id: &str) -> u64 {
+        self.last_nonce.get(device_id).copied().unwrap_or(0)
     }
 
     pub fn add_pending_request(&mut self, request: PendingRequest) {
@@ -424,6 +466,48 @@ mod tests {
         assert!(!pairing.accept_nonce("d1", 50));
         // A different device has its own counter.
         assert!(pairing.accept_nonce("d2", 1));
+    }
+
+    #[test]
+    fn a_record_written_before_last_nonce_existed_loads_with_zero() {
+        // The pre-PM-5 shape: no `last_nonce` field at all. It must migrate
+        // silently to the default floor instead of failing to parse.
+        let old = r#"{"device_id":"d1","name":"Android phone","secret_hex":"aa","last_seen_ms":7,"preferred_camera":"back","preferred_resolution":"1920x1080","preferred_fps":30,"preferred_connection":"auto"}"#;
+        let record: DeviceRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(record.device_id, "d1");
+        assert_eq!(record.last_nonce, 0);
+    }
+
+    #[test]
+    fn the_persisted_nonce_floor_survives_a_fresh_pairing_manager() {
+        // First run: accept a nonce and write the floor back onto the record,
+        // which is what gets persisted to devices.json.
+        let mut first = PairingManager::new();
+        assert!(first.accept_nonce("d1", 100));
+        let mut record = DeviceRecord::new("d1", "aa", 0);
+        record.last_nonce = first.last_nonce("d1");
+        assert_eq!(record.last_nonce, 100);
+
+        // Restart: a fresh manager (empty in-memory map) restored from the
+        // persisted record must still refuse the replayed nonce.
+        let mut restarted = PairingManager::new();
+        restarted.restore_nonces_from_records(std::slice::from_ref(&record));
+        assert!(!restarted.accept_nonce("d1", 100), "equal is a replay");
+        assert!(!restarted.accept_nonce("d1", 50), "lower is a replay");
+
+        // A newer nonce is accepted and becomes the new persisted floor.
+        assert!(restarted.accept_nonce("d1", 101));
+        record.last_nonce = restarted.last_nonce("d1");
+        assert_eq!(record.last_nonce, 101);
+    }
+
+    #[test]
+    fn seeding_zero_nonce_leaves_the_floor_unset() {
+        let mut pairing = PairingManager::new();
+        pairing.seed_nonce("d1", 0);
+        assert_eq!(pairing.last_nonce("d1"), 0);
+        // No floor was stored, so the first real nonce still accepts.
+        assert!(pairing.accept_nonce("d1", 1));
     }
 
     #[test]
