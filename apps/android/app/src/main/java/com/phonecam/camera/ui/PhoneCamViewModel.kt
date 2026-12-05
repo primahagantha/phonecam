@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.phonecam.camera.BuildConfig
 import com.phonecam.camera.R
 import com.phonecam.camera.camera.CameraCapabilityProbe
+import com.phonecam.camera.camera.ResolvedVideoConfig
 import com.phonecam.camera.data.IdentityStore
 import com.phonecam.camera.protocol.Auth
 import com.phonecam.camera.protocol.CameraInfo
@@ -30,6 +31,15 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+/**
+ * Why pro controls are locked while a constrained 60 fps high-speed session
+ * is live. Kept here (rather than in `strings.xml`) because this change owns
+ * the view model but not the resources; the screen renders it verbatim.
+ */
+private const val PRO_CONTROLS_LOCKED_REASON =
+    "Exposure, white balance and anti-flicker are unavailable in the 60 fps high-speed " +
+        "session and apply again below 60 fps. Focus still works."
 
 /** The facts about this phone that the diagnostics panel shows (PRD §62). */
 data class IdentitySnapshot(
@@ -112,6 +122,34 @@ class PhoneCamViewModel(application: Application) : AndroidViewModel(application
     fun setPreviewEnabled(enabled: Boolean) {
         dispatch(SessionIntents.setPreviewEnabled(getApplication(), enabled))
     }
+
+    /**
+     * Whether the pro controls (exposure, white balance, anti-flicker) are
+     * locked by a constrained 60 fps high-speed session.
+     *
+     * Derived from the session's existing `actualFpsMode`, which is already
+     * the value the desktop is told: in `high_speed` mode the camera HAL
+     * rejects those ISP keys, so the controller stores requested values and
+     * defers them instead of applying them (see
+     * `CameraController.proControlsLockedByHighSpeed`). Reporting them as
+     * active in that state would be a claim the picture cannot back up, so
+     * the screen shows [proControlsLockReason] instead. Focus is not locked.
+     * No new wire or session field: this is a read of state that exists.
+     */
+    val proControlsLocked: StateFlow<Boolean> = state
+        .map { it.actualFpsMode == ResolvedVideoConfig.FPS_MODE_HIGH_SPEED }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /** The honest reason [proControlsLocked] is true, or `null` when it is not. */
+    val proControlsLockReason: StateFlow<String?> = state
+        .map { session ->
+            if (session.actualFpsMode == ResolvedVideoConfig.FPS_MODE_HIGH_SPEED) {
+                PRO_CONTROLS_LOCKED_REASON
+            } else {
+                null
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private val _toast = MutableStateFlow<String?>(null)
 

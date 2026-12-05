@@ -149,6 +149,7 @@ class CameraController(private val context: Context) {
     @Volatile
     private var lastCameraId: String? = null
 
+    /** Stored exposure compensation in clamped AE steps (see [setExposure]). */
     val currentExposure: Int
         get() = exposureCompensation
 
@@ -168,6 +169,19 @@ class CameraController(private val context: Context) {
     /** True when the live capture session is a constrained high-speed session. */
     val isHighSpeedSession: Boolean
         get() = session is CameraConstrainedHighSpeedCaptureSession
+
+    /**
+     * True when pro controls are locked by a constrained high-speed (60 fps)
+     * session. The HAL rejects the non-high-speed ISP keys there (exposure
+     * compensation, white-balance gains, antibanding — see
+     * [shouldApplyNonHighSpeedIspKeys]), so EV/WB/antibanding requested in
+     * that state are stored and deferred to the next normal session, not
+     * applied. Anything presenting control state must say so instead of
+     * showing them as active. Focus keys are not on the rejected list and
+     * keep applying in a high-speed session.
+     */
+    val proControlsLockedByHighSpeed: Boolean
+        get() = isHighSpeedSession
 
     /**
      * Sizes this camera can capture at exact 60 fps in a constrained high-speed session.
@@ -532,7 +546,14 @@ class CameraController(private val context: Context) {
     /** Re-applies the requested antibanding mode without tearing down the session. */
     fun setAntibandingMode(mode: String) {
         configuredAntibanding = mode.lowercase()
-        if (isHighSpeedSession) return
+        if (isHighSpeedSession) {
+            Log.i(
+                TAG,
+                "Antibanding deferred: constrained 60fps high-speed session cannot apply antibanding; " +
+                    "stored mode '$configuredAntibanding' applies in a normal session",
+            )
+            return
+        }
         val builder = requestBuilder ?: return
         val characteristics = device?.id?.let { getCharacteristics(it) } ?: return
         val targetMode = resolveAntibandingMode(characteristics, configuredAntibanding)
@@ -1084,20 +1105,49 @@ class CameraController(private val context: Context) {
     }
 
     /**
-     * Sets exposure compensation in EV index steps.
-     * Clamped to [CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE].
+     * Sets exposure compensation.
+     *
+     * [compensation] is in whole EV, which is the desktop's unit (its slider
+     * is labelled "+2 EV"). [CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION]
+     * instead counts in steps of
+     * [CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP] (commonly 1/3 or
+     * 1/2 EV per step), so the request is converted to steps and clamped to
+     * [CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE] before it is
+     * stored or applied: what is stored ([currentExposure]) is the clamped
+     * step count, i.e. the value that actually takes effect, not the raw
+     * request. When the camera characteristics are not available yet the
+     * conversion falls back to steps == EV and the session-rebuild path
+     * still clamps to the range.
+     *
+     * In a constrained high-speed session the HAL rejects this key (see
+     * [proControlsLockedByHighSpeed]): the clamped value is stored, the
+     * deferral is logged, and it applies when the session leaves high-speed
+     * mode.
      */
     fun setExposure(compensation: Int) {
-        exposureCompensation = compensation
-        if (isHighSpeedSession) return
-        val builder = requestBuilder ?: return
         val characteristics = device?.id?.let { getCharacteristics(it) }
+        val step = characteristics?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+        val steps = if (step != null) {
+            evToAeSteps(compensation, step.numerator, step.denominator)
+        } else {
+            compensation
+        }
         val range = characteristics?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
-        val clamped = if (range != null) compensation.coerceIn(range.lower, range.upper) else compensation
+        val clamped = if (range != null) clampAeSteps(steps, range.lower, range.upper) else steps
+        exposureCompensation = clamped
+        if (isHighSpeedSession) {
+            Log.i(
+                TAG,
+                "Exposure deferred: constrained 60fps high-speed session cannot apply EV compensation; " +
+                    "stored $clamped steps (requested $compensation EV) apply in a normal session",
+            )
+            return
+        }
+        val builder = requestBuilder ?: return
         runCatching {
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clamped)
             applyRequest(builder)
-            Log.i(TAG, "Applied exposure compensation: $clamped (requested $compensation)")
+            Log.i(TAG, "Applied exposure compensation: $clamped steps (requested $compensation EV)")
         }.onFailure { Log.d(TAG, "setExposure failed: ${it.javaClass.simpleName}") }
     }
 
@@ -1109,7 +1159,14 @@ class CameraController(private val context: Context) {
      */
     fun setWhiteBalance(kelvin: Int?) {
         whiteBalanceKelvin = kelvin
-        if (isHighSpeedSession) return
+        if (isHighSpeedSession) {
+            Log.i(
+                TAG,
+                "White balance deferred: constrained 60fps high-speed session cannot apply manual WB; " +
+                    "stored ${kelvin?.let { "${it}K" } ?: "AUTO"} applies in a normal session",
+            )
+            return
+        }
         val builder = requestBuilder ?: return
         runCatching {
             if (kelvin == null) {
@@ -1307,6 +1364,22 @@ class CameraController(private val context: Context) {
          * `CONTROL_AE_EXPOSURE_COMPENSATION`).
          */
         internal fun shouldApplyNonHighSpeedIspKeys(highSpeed: Boolean): Boolean = !highSpeed
+
+        /**
+         * Converts a whole-EV exposure request to Camera2 AE compensation
+         * steps. One step is `stepNumerator / stepDenominator` EV (the
+         * [CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP] rational,
+         * commonly 1/3 or 1/2), so `steps = round(ev * denominator / numerator)`.
+         * A missing/invalid step (numerator or denominator <= 0) returns [ev]
+         * unchanged, preserving the old steps == EV behaviour.
+         */
+        internal fun evToAeSteps(ev: Int, stepNumerator: Int, stepDenominator: Int): Int {
+            if (stepNumerator <= 0 || stepDenominator <= 0) return ev
+            return Math.round(ev.toFloat() * stepDenominator.toFloat() / stepNumerator.toFloat())
+        }
+
+        /** Clamps an AE-step count to the device's compensation range. */
+        internal fun clampAeSteps(steps: Int, lower: Int, upper: Int): Int = steps.coerceIn(lower, upper)
 
         internal fun supportsNormalAe60ForDuration(aeMaxFps: Int, minFrameDurationNs: Long): Boolean =
             aeMaxFps >= 60 && minFrameDurationNs in 1L..CameraCapabilityProbe.MAX_60FPS_FRAME_DURATION_NS
