@@ -16,3 +16,12 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "l
 
 [target.'cfg(windows)'.dependencies]
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17", "directml"] }
+# Same crate version as the workspace root (windows 0.61). Only the features the
+# D3D11VA capability probe in lib.rs uses are requested.
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
