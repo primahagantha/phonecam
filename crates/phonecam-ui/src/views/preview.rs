@@ -705,7 +705,10 @@ pub fn stage_gesture_feedback(state: &AppState) -> AnyElement {
     // The stage container in the window is `relative`, so an absolute
     // inset-0 wrapper fills the picture: framing guides anchor to the
     // picture edges and the gesture chips keep their top-centre row.
-    let mut overlay = div().absolute().inset_0().child(stage_framing_overlay(state));
+    let mut overlay = div()
+        .absolute()
+        .inset_0()
+        .child(stage_framing_overlay(state));
 
     if !items.is_empty() {
         overlay = overlay.child(
@@ -745,16 +748,14 @@ const ZEBRA_OVER_RATIO_DANGER: f32 = 0.05;
 
 /// `Clipping 12%` label for a zebra report, or `None` when nothing is clipped.
 pub(crate) fn zebra_over_label(report: &phonecam_media::effects::ZebraReport) -> Option<String> {
-    (report.overexposed_ratio > 0.0).then(|| {
-        format!("Clipping {:.0}%", report.overexposed_ratio * 100.0)
-    })
+    (report.overexposed_ratio > 0.0)
+        .then(|| format!("Clipping {:.0}%", report.overexposed_ratio * 100.0))
 }
 
 /// `Crushed 3%` label for a zebra report, or `None` when nothing is crushed.
 pub(crate) fn zebra_under_label(report: &phonecam_media::effects::ZebraReport) -> Option<String> {
-    (report.underexposed_ratio > 0.0).then(|| {
-        format!("Crushed {:.0}%", report.underexposed_ratio * 100.0)
-    })
+    (report.underexposed_ratio > 0.0)
+        .then(|| format!("Crushed {:.0}%", report.underexposed_ratio * 100.0))
 }
 
 fn zebra_over_tone(report: &phonecam_media::effects::ZebraReport) -> Tone {

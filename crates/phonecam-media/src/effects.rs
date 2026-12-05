@@ -3065,7 +3065,7 @@ mod tests {
 
     #[test]
     fn zebra_thresholds_are_inclusive_named_bounds() {
-        let at_over: Vec<u8> = vec![u8::from(ZEBRA_OVEREXPOSED_LUMA_THRESHOLD); 3]
+        let at_over: Vec<u8> = vec![ZEBRA_OVEREXPOSED_LUMA_THRESHOLD; 3]
             .into_iter()
             .chain([255])
             .collect();

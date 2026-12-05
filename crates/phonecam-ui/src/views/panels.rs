@@ -135,7 +135,10 @@ pub(crate) fn framing_preset_click_effects(
     use phonecam_media::effects::FramingPreset;
     match preset {
         FramingPreset::DeskSetup => {
-            vec![SideEffect::ResetAutoFraming, SideEffect::SetAutoFraming(true)]
+            vec![
+                SideEffect::ResetAutoFraming,
+                SideEffect::SetAutoFraming(true),
+            ]
         }
         FramingPreset::Headshot | FramingPreset::Whiteboard => {
             vec![SideEffect::SetAutoFraming(true)]
@@ -7825,7 +7828,10 @@ mod tests {
         use phonecam_media::effects::FramingPreset;
         assert_eq!(
             framing_preset_click_effects(FramingPreset::DeskSetup),
-            vec![SideEffect::ResetAutoFraming, SideEffect::SetAutoFraming(true)]
+            vec![
+                SideEffect::ResetAutoFraming,
+                SideEffect::SetAutoFraming(true)
+            ]
         );
         for preset in [FramingPreset::Headshot, FramingPreset::Whiteboard] {
             assert_eq!(
@@ -7841,8 +7847,7 @@ mod tests {
         state.status.connected = true;
         state.settings.show_thirds_grid = true;
         state.settings.show_zebra_clipping = true;
-        state.settings.preferred_framing_preset =
-            phonecam_media::effects::FramingPreset::Headshot;
+        state.settings.preferred_framing_preset = phonecam_media::effects::FramingPreset::Headshot;
         state.portrait_bokeh_status = Some(phonecam_media::FALLBACK_OVAL_BOKEH_LABEL.into());
         let _panel = capture_panel_with_ui(
             &state,
