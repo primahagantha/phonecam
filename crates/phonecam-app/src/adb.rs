@@ -704,7 +704,14 @@ impl TrackDevicesHandle {
         // the task means shutdown.
         let _ = self.shutdown.send(true);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // Drop-without-stop from inside the track thread itself (last Arc
+            // released during on_devices) would self-join and deadlock; detach
+            // instead — the shutdown signal above ends the loop promptly.
+            if thread.thread().id() == std::thread::current().id() {
+                drop(thread);
+            } else {
+                let _ = thread.join();
+            }
         }
     }
 }

@@ -175,6 +175,7 @@ class CameraController(private val context: Context) {
     private var manualFocusDistance: Float? = null
     @Volatile
     private var lastCameraId: String? = null
+    private var activeCharacteristics: CameraCharacteristics? = null
 
     /**
      * Requested manual exposure time (ns) / sensitivity (ISO), or null per
@@ -257,12 +258,24 @@ class CameraController(private val context: Context) {
         get() = afLocked
 
     /**
-     * Physical camera id of the open device, falling back to the camera most
-     * recently started, or null before the first start. This is the id the
-     * session reports to the desktop as the active physical lens.
+     * Physical camera id of the open device when the camera exposes physical
+     * ids, falling back to the logical id (and then the most recently started
+     * camera), or null before the first start. This is the id the session
+     * reports to the desktop as the active physical lens.
      */
     val currentCameraId: String?
-        get() = device?.id ?: lastCameraId
+        get() {
+            val physical = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                try {
+                    activeCharacteristics?.physicalCameraIds?.firstOrNull()
+                } catch (e: IllegalArgumentException) {
+                    null // not a logical multi-camera device: logical id below is correct
+                }
+            } else {
+                null
+            }
+            return physical ?: device?.id ?: lastCameraId
+        }
 
     @Volatile
     private var activeConfig: ResolvedVideoConfig? = null
@@ -468,6 +481,7 @@ class CameraController(private val context: Context) {
             onError("This camera isn't available on your phone.")
             return
         }
+        activeCharacteristics = characteristics
 
         val sizes = supportedSizes(cameraId)
         val fps = supportedFrameRates(cameraId)
@@ -1464,8 +1478,9 @@ class CameraController(private val context: Context) {
      * to the sensor range. Returns null when auto exposure is requested, or
      * when neither dimension can be resolved on this camera.
      */
-    private fun resolvedManualExposure(characteristics: CameraCharacteristics): ManualExposureValues? =
-        resolveManualExposure(
+    private fun resolvedManualExposure(characteristics: CameraCharacteristics): ManualExposureValues? {
+        if (!supportsManualExposure(characteristics)) return null
+        return resolveManualExposure(
             requestedTimeNs = manualExposureTimeNs,
             requestedIso = manualSensitivityIso,
             lastTimeNs = lastExposureTimeNs,
@@ -1475,6 +1490,7 @@ class CameraController(private val context: Context) {
             isoRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
                 ?.let { it.lower..it.upper },
         )
+    }
 
     /** True when this camera advertises manual sensor control per Camera2. */
     internal fun supportsManualExposure(characteristics: CameraCharacteristics): Boolean {
