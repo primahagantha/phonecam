@@ -389,8 +389,12 @@ pub struct Runtime {
     /// connection has ever been established) — the only state in which
     /// `poll_usb` may fall back to the `adb devices` subprocess.
     pub tracked_devices: Mutex<Option<Vec<crate::adb::AdbDevice>>>,
-    /// Whether the track-devices reader thread is currently spawned.
+    /// Whether the track-devices task is currently spawned.
     track_devices_started: AtomicBool,
+    /// Handle for the scoped tokio runtime that owns the track-devices
+    /// connection (see `adb::TrackDevicesHandle`). Dropping it — with this
+    /// `Runtime`, or via `stop_track_devices` on quit — shuts the task down.
+    track_devices_handle: Mutex<Option<crate::adb::TrackDevicesHandle>>,
     /// Latched while the subprocess fallback is in use, so the fallback is
     /// logged once per episode instead of on every 2s poll.
     track_fallback_logged: AtomicBool,
@@ -517,6 +521,7 @@ impl Runtime {
             last_auto_usb_serial: Mutex::new(None),
             tracked_devices: Mutex::new(None),
             track_devices_started: AtomicBool::new(false),
+            track_devices_handle: Mutex::new(None),
             track_fallback_logged: AtomicBool::new(false),
             forwarding_cache: Mutex::new(None),
         })
@@ -4267,14 +4272,17 @@ impl Runtime {
 
     /// Starts the persistent ADB `track-devices` reader, once.
     ///
-    /// The reader thread owns one TCP connection to the local ADB server:
-    /// the server pushes the device list on every change, so steady-state
-    /// USB detection involves no `adb.exe` spawns and no 2s polling
-    /// latency. Each push is applied through `poll_usb`, the same path the
-    /// subprocess poll used, so `usb.available` (a phone is listed) and
-    /// `usb.adbAvailable` (the tools were located) keep their existing
-    /// meanings — `sync_usb_state` derives the second from the located
-    /// handle, never from the pushed list.
+    /// A scoped current-thread tokio runtime on its own thread owns one
+    /// TCP connection to the local ADB server (see
+    /// [`crate::adb::TrackDevicesHandle`]): the server pushes the device
+    /// list on every change, so steady-state USB detection involves no
+    /// `adb.exe` spawns and no 2s polling latency. Each push is applied
+    /// through `poll_usb`, the same path the subprocess poll used, so
+    /// `usb.available` (a phone is listed) and `usb.adbAvailable` (the
+    /// tools were located) keep their existing meanings —
+    /// `sync_usb_state` derives the second from the located handle, never
+    /// from the pushed list. Until the first push ever arrives,
+    /// `poll_usb` still falls back to the subprocess once per episode.
     fn spawn_track_devices(&self) {
         if self
             .track_devices_started
@@ -4283,76 +4291,49 @@ impl Runtime {
         {
             return;
         }
-        let Some(runtime) = self.self_weak.upgrade() else {
+        if self.self_weak.upgrade().is_none() {
             self.track_devices_started.store(false, Ordering::Relaxed);
             return;
+        }
+        // The callback captures only the weak self-handle: holding a strong
+        // `Arc<Runtime>` in the task would cycle through
+        // `track_devices_handle` and keep this `Runtime` alive forever.
+        let weak = self.self_weak.clone();
+        let on_devices = move |devices: Vec<crate::adb::AdbDevice>| {
+            let Some(runtime) = weak.upgrade() else {
+                return;
+            };
+            // The guard drops at the end of this statement, before
+            // `poll_usb` — no lock is held across it or any `.await`.
+            *runtime.tracked_devices.lock() = Some(devices);
+            runtime.poll_usb();
         };
-        let spawned = std::thread::Builder::new()
-            .name("phonecam-adb-track".to_string())
-            .spawn(move || {
-                runtime.run_track_devices();
-                runtime
-                    .track_devices_started
-                    .store(false, Ordering::Relaxed);
-            });
-        if spawned.is_err() {
-            self.track_devices_started.store(false, Ordering::Relaxed);
+        match crate::adb::TrackDevicesHandle::spawn(on_devices) {
+            Ok(handle) => {
+                *self.track_devices_handle.lock() = Some(handle);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "could not start adb track-devices runtime ({error}); subprocess fallback until it connects"
+                );
+                self.track_devices_started.store(false, Ordering::Relaxed);
+            }
         }
     }
 
-    fn run_track_devices(&self) {
-        let mut established = false;
-        let mut outage_warned = false;
-        while self.running.load(Ordering::Relaxed) {
-            match crate::adb::TrackDevices::connect() {
-                Ok(mut track) => {
-                    established = true;
-                    outage_warned = false;
-                    tracing::info!(
-                        "adb track-devices connected; USB device updates are push-based"
-                    );
-                    loop {
-                        if !self.running.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        match track.next_update() {
-                            Ok(devices) => {
-                                *self.tracked_devices.lock() = Some(devices);
-                                self.poll_usb();
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    "adb track-devices connection lost ({error}); reconnecting, keeping last known device list"
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    if !outage_warned {
-                        outage_warned = true;
-                        if !established {
-                            // Server unreachable at connect: the one case where
-                            // `poll_usb` falls back to the subprocess, logged
-                            // there once per episode. Retrying this
-                            // process-free connect keeps the fallback window
-                            // bounded to the outage instead of the app's
-                            // lifetime (a later `adb devices` poll may be what
-                            // starts the server).
-                            tracing::warn!(
-                                "adb server unreachable for track-devices ({error}); subprocess fallback until it connects"
-                            );
-                        } else {
-                            tracing::warn!(
-                                "adb track-devices reconnect failed ({error}); retrying"
-                            );
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(2_000));
-                }
-            }
-        }
+    /// Stops the track-devices task, if spawned, joining its thread.
+    ///
+    /// Called on deliberate quit; dropping this `Runtime` does the same
+    /// through the handle's `Drop`. Hiding the window to the tray does
+    /// not call this: the task keeps its lifetime with the app.
+    pub fn stop_track_devices(&self) {
+        let handle = {
+            let mut slot = self.track_devices_handle.lock();
+            slot.take()
+        };
+        // Dropped outside the lock: `Drop` signals shutdown and joins.
+        drop(handle);
+        self.track_devices_started.store(false, Ordering::Relaxed);
     }
 
     /// Locates adb, once, and remembers why it failed if it did.
@@ -4386,7 +4367,7 @@ impl Runtime {
 
     /// Reads the cable state and publishes it.
     ///
-    /// Steady state is push-based: the track-devices thread owns the ADB
+    /// Steady state is push-based: the track-devices task owns the ADB
     /// server connection and applies every list change by calling this
     /// method with the pushed list already cached. The `adb devices`
     /// subprocess below is only the fallback for while that connection has

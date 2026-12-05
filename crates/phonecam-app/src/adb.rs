@@ -627,63 +627,322 @@ pub fn active_adb_server_version() -> Option<u32> {
     u32::from_str_radix(hex.get(..4)?, 16).ok()
 }
 
-/// One persistent `host:track-devices` connection to the local ADB server.
+/// Handle for the scoped tokio track-devices task (blueprint §4.4 PR-3).
 ///
-/// The server answers `OKAY`, then pushes the device list as repeated
-/// 4-hex-length-framed payloads — once immediately, then on every change —
-/// so one connection replaces a subprocess `adb devices` spawn per poll.
-/// The `-l` variant is tried first because its payload carries the same
-/// `model:` field [`parse_devices`] reads from `devices -l`; a server that
-/// rejects it with `FAIL` gets a fresh connection with the plain service.
-pub struct TrackDevices {
-    stream: std::net::TcpStream,
+/// One persistent `host:track-devices` connection to the local ADB server,
+/// owned by a single `current_thread` tokio runtime living on a dedicated
+/// thread. The server answers `OKAY`, then pushes the device list as
+/// repeated 4-hex-length-framed payloads — once immediately, then on every
+/// change — so one connection replaces a subprocess `adb devices` spawn
+/// per poll. The `-l` variant is tried first because its payload carries
+/// the same `model:` field [`parse_devices`] reads from `devices -l`; a
+/// server that rejects it with `FAIL` gets a fresh connection with the
+/// plain service.
+///
+/// Tokio is confined to this connection: the decoded device lists are
+/// handed to the synchronous caller through `on_devices`, no
+/// `parking_lot` guard is ever held across an `.await`, and dropping (or
+/// [`TrackDevicesHandle::shutdown`]-ing) the handle signals the task over
+/// a `watch` channel and joins its thread.
+pub struct TrackDevicesHandle {
+    shutdown: tokio::sync::watch::Sender<bool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
-impl TrackDevices {
-    /// Connects to the ADB server on `127.0.0.1:<ANDROID_ADB_SERVER_PORT|5037>`
-    /// and subscribes to device-list pushes.
-    pub fn connect() -> Result<Self, String> {
-        match Self::connect_service("host:track-devices-l") {
-            Ok(stream) => Ok(Self { stream }),
-            Err(long_error) => match Self::connect_service("host:track-devices") {
-                Ok(stream) => Ok(Self { stream }),
-                Err(plain_error) => Err(format!("{long_error}; {plain_error}")),
-            },
-        }
+impl TrackDevicesHandle {
+    /// Starts the track-devices task against
+    /// `127.0.0.1:<ANDROID_ADB_SERVER_PORT|5037>`, invoking `on_devices`
+    /// with each pushed device list. Reconnect backoff after a failed
+    /// connect is 2 s, as on the std-thread path this replaces.
+    pub fn spawn<F>(on_devices: F) -> Result<Self, String>
+    where
+        F: Fn(Vec<AdbDevice>) + Send + 'static,
+    {
+        Self::spawn_at(
+            std::net::SocketAddr::from(([127, 0, 0, 1], adb_server_port())),
+            Duration::from_millis(2_000),
+            on_devices,
+        )
     }
 
-    fn connect_service(service: &str) -> Result<std::net::TcpStream, String> {
-        use std::io::Read;
-        use std::net::{SocketAddr, TcpStream};
+    fn spawn_at<F>(
+        addr: std::net::SocketAddr,
+        reconnect_backoff: Duration,
+        on_devices: F,
+    ) -> Result<Self, String>
+    where
+        F: Fn(Vec<AdbDevice>) + Send + 'static,
+    {
+        // `io-util`/`macros` are deliberately not enabled: the features are
+        // rt/net/time/sync only, so I/O here goes through poll-based helpers.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|e| format!("could not build track-devices runtime: {e}"))?;
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let thread = std::thread::Builder::new()
+            .name("phonecam-adb-track".to_string())
+            .spawn(move || {
+                runtime.block_on(run_track_devices(
+                    addr,
+                    reconnect_backoff,
+                    shutdown_rx,
+                    on_devices,
+                ));
+            })
+            .map_err(|e| format!("could not start track-devices thread: {e}"))?;
+        Ok(Self {
+            shutdown,
+            thread: Some(thread),
+        })
+    }
 
-        let addr = SocketAddr::from(([127, 0, 0, 1], adb_server_port()));
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1_000))
-            .map_err(|e| format!("adb server at {addr} unreachable: {e}"))?;
-        let _ = stream.set_nodelay(true);
-        write_service_frame(&mut stream, service)?;
-        let mut status = [0u8; 4];
-        stream
-            .read_exact(&mut status)
-            .map_err(|e| format!("adb server closed during {service}: {e}"))?;
-        if status != *b"OKAY" {
-            // `FAIL` is followed by one framed reason, then the server closes.
-            let reason = read_frame(&mut stream).unwrap_or_default();
+    /// Signals the task to stop and joins its thread. Idempotent.
+    pub fn shutdown(&mut self) {
+        // The only value ever sent is `true`, so any `changed()` wakeup in
+        // the task means shutdown.
+        let _ = self.shutdown.send(true);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for TrackDevicesHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Races `fut` against the shutdown watch: `Some(output)` if `fut`
+/// finishes first, `None` on shutdown. Hand-rolled with `poll_fn` because
+/// the `macros` feature (and with it `tokio::select!`) stays disabled.
+/// The losing future is dropped, which is exactly the cancellation the
+/// connect/read/sleep points above want. The only value ever sent on the
+/// watch is `true`, and a dropped sender also lands here as `None`.
+async fn race_shutdown<Fut>(
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    fut: Fut,
+) -> Option<Fut::Output>
+where
+    Fut: std::future::Future,
+{
+    use std::future::Future;
+    let mut fut = Box::pin(fut);
+    let mut changed = Box::pin(shutdown.changed());
+    std::future::poll_fn(|cx| {
+        if changed.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        match fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(output) => std::task::Poll::Ready(Some(output)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// The connect/read/reconnect loop from the std-thread reader, on async I/O.
+///
+/// Semantics preserved exactly: `-l` first, plain fallback; a read error
+/// keeps the caller's last known list and reconnects immediately; a failed
+/// connect backs off (`reconnect_backoff`) and warns once per outage
+/// episode because the server may only come up after the caller's
+/// subprocess fallback poll starts it — until the first successful
+/// connect, only the caller's `poll_usb` fallback may spawn `adb devices`.
+async fn run_track_devices<F>(
+    addr: std::net::SocketAddr,
+    reconnect_backoff: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    on_devices: F,
+) where
+    F: Fn(Vec<AdbDevice>),
+{
+    let mut established = false;
+    let mut outage_warned = false;
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let Some(connect) = race_shutdown(&mut shutdown, connect_track_devices(addr)).await else {
+            return;
+        };
+        match connect {
+            Ok(mut stream) => {
+                established = true;
+                outage_warned = false;
+                tracing::info!("adb track-devices connected; USB device updates are push-based");
+                loop {
+                    let Some(next) =
+                        race_shutdown(&mut shutdown, read_frame_async(&mut stream)).await
+                    else {
+                        return;
+                    };
+                    match next {
+                        Ok(payload) => {
+                            let devices = parse_devices(&String::from_utf8_lossy(&payload));
+                            // Synchronous publish between awaits: nothing is
+                            // held across the next `.await`, and the callback
+                            // releases its locks before calling back in.
+                            on_devices(devices);
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                "adb track-devices connection lost ({error}); reconnecting, keeping last known device list"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                if !outage_warned {
+                    outage_warned = true;
+                    if !established {
+                        tracing::warn!(
+                            "adb server unreachable for track-devices ({error}); subprocess fallback until it connects"
+                        );
+                    } else {
+                        tracing::warn!("adb track-devices reconnect failed ({error}); retrying");
+                    }
+                }
+                if race_shutdown(&mut shutdown, tokio::time::sleep(reconnect_backoff))
+                    .await
+                    .is_none()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Connects with `host:track-devices-l`, falling back to `host:track-devices`.
+async fn connect_track_devices(
+    addr: std::net::SocketAddr,
+) -> Result<tokio::net::TcpStream, String> {
+    match connect_service_async(addr, "host:track-devices-l").await {
+        Ok(stream) => Ok(stream),
+        Err(long_error) => match connect_service_async(addr, "host:track-devices").await {
+            Ok(stream) => Ok(stream),
+            Err(plain_error) => Err(format!("{long_error}; {plain_error}")),
+        },
+    }
+}
+
+async fn connect_service_async(
+    addr: std::net::SocketAddr,
+    service: &str,
+) -> Result<tokio::net::TcpStream, String> {
+    let connecting = tokio::net::TcpStream::connect(addr);
+    let mut stream = match tokio::time::timeout(Duration::from_millis(1_000), connecting).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => return Err(format!("adb server at {addr} unreachable: {e}")),
+        Err(_) => {
             return Err(format!(
-                "adb server rejected {service}: {}",
-                String::from_utf8_lossy(&reason).trim()
+                "adb server at {addr} unreachable: timed out after 1000ms"
             ));
         }
-        Ok(stream)
+    };
+    let _ = stream.set_nodelay(true);
+    write_all_async(
+        &mut stream,
+        format!("{:04x}{service}", service.len()).as_bytes(),
+    )
+    .await?;
+    let mut status = [0u8; 4];
+    read_exact_async(&mut stream, &mut status)
+        .await
+        .map_err(|e| format!("adb server closed during {service}: {e}"))?;
+    if status != *b"OKAY" {
+        // `FAIL` is followed by one framed reason, then the server closes.
+        let reason = read_frame_async(&mut stream).await.unwrap_or_default();
+        return Err(format!(
+            "adb server rejected {service}: {}",
+            String::from_utf8_lossy(&reason).trim()
+        ));
     }
+    Ok(stream)
+}
 
-    /// Blocks until the server pushes the next device list.
-    pub fn next_update(&mut self) -> Result<Vec<AdbDevice>, String> {
-        let payload = read_frame(&mut self.stream)?;
-        Ok(parse_devices(&String::from_utf8_lossy(&payload)))
+/// Writes all of `bytes`, polling the stream directly (no `io-util` feature).
+async fn write_all_async(stream: &mut tokio::net::TcpStream, bytes: &[u8]) -> Result<(), String> {
+    use tokio::io::AsyncWrite;
+    let mut written = 0;
+    while written < bytes.len() {
+        let n = std::future::poll_fn(|cx| {
+            std::pin::Pin::new(&mut *stream).poll_write(cx, &bytes[written..])
+        })
+        .await
+        .map_err(|e| format!("could not write to adb server: {e}"))?;
+        if n == 0 {
+            return Err("could not write to adb server: connection closed".to_string());
+        }
+        written += n;
     }
+    Ok(())
+}
+
+/// Reads exactly `buf.len()` bytes, or errors on EOF before the buffer fills.
+async fn read_exact_async(
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    use tokio::io::AsyncRead;
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = std::future::poll_fn(|cx| {
+            let mut read_buf = tokio::io::ReadBuf::new(&mut buf[filled..]);
+            match std::pin::Pin::new(&mut *stream).poll_read(cx, &mut read_buf) {
+                std::task::Poll::Ready(Ok(())) => {
+                    std::task::Poll::Ready(Ok(read_buf.filled().len()))
+                }
+                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("unexpected end of file".to_string());
+        }
+        filled += n;
+    }
+    Ok(())
+}
+
+/// Reads one ADB framed payload (4-hex length plus that many bytes).
+async fn read_frame_async(stream: &mut tokio::net::TcpStream) -> Result<Vec<u8>, String> {
+    let mut header = [0u8; 4];
+    read_exact_async(stream, &mut header)
+        .await
+        .map_err(|e| format!("adb server frame truncated: {e}"))?;
+    let len = parse_frame_header(&header)?;
+    let mut payload = vec![0u8; len];
+    read_exact_async(stream, &mut payload)
+        .await
+        .map_err(|e| format!("adb server frame truncated: {e}"))?;
+    Ok(payload)
+}
+
+/// Parses a 4-hex-digit ADB frame header, rejecting absurd payload sizes.
+fn parse_frame_header(header: &[u8; 4]) -> Result<usize, String> {
+    let header = std::str::from_utf8(header)
+        .map_err(|_| "adb server frame header is not text".to_string())?;
+    let len = usize::from_str_radix(header, 16)
+        .map_err(|_| format!("adb server frame header is not hex: {header}"))?;
+    if len > 1_000_000 {
+        return Err(format!("adb server frame too large: {len}"));
+    }
+    Ok(len)
 }
 
 /// Writes one ADB host-service request: 4-hex length prefix plus service name.
+///
+/// Retained for the synchronous framing tests; the async path writes the
+/// same bytes via `write_all_async`.
+#[cfg(test)]
 fn write_service_frame<W: std::io::Write>(writer: &mut W, service: &str) -> Result<(), String> {
     writer
         .write_all(format!("{:04x}{service}", service.len()).as_bytes())
@@ -691,18 +950,16 @@ fn write_service_frame<W: std::io::Write>(writer: &mut W, service: &str) -> Resu
 }
 
 /// Reads one ADB framed payload (4-hex length plus that many bytes).
+///
+/// Retained for the synchronous framing tests; the async path above shares
+/// [`parse_frame_header`] with it.
+#[cfg(test)]
 fn read_frame<R: std::io::Read>(reader: &mut R) -> Result<Vec<u8>, String> {
     let mut header = [0u8; 4];
     reader
         .read_exact(&mut header)
         .map_err(|e| format!("adb server frame truncated: {e}"))?;
-    let header = std::str::from_utf8(&header)
-        .map_err(|_| "adb server frame header is not text".to_string())?;
-    let len = usize::from_str_radix(header, 16)
-        .map_err(|_| format!("adb server frame header is not hex: {header}"))?;
-    if len > 1_000_000 {
-        return Err(format!("adb server frame too large: {len}"));
-    }
+    let len = parse_frame_header(&header)?;
     let mut payload = vec![0u8; len];
     reader
         .read_exact(&mut payload)
@@ -1221,5 +1478,179 @@ adb-other-456\t_adb-tls-connect._tcp\t192.168.1.99:42222
             parse_mdns_connect_endpoint(mdns, Some("192.168.1.99:39000")).as_deref(),
             Some("192.168.1.99:42222")
         );
+    }
+
+    // --- Scoped tokio track-devices against a fake local ADB server. ---
+    //
+    // No `#[tokio::test]`: the `macros` feature stays disabled, so each test
+    // builds a current-thread runtime by hand, exactly as production does.
+
+    fn track_test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("test runtime")
+    }
+
+    async fn fake_write_frame(stream: &mut tokio::net::TcpStream, payload: &[u8]) {
+        write_all_async(stream, format!("{:04x}", payload.len()).as_bytes())
+            .await
+            .unwrap();
+        write_all_async(stream, payload).await.unwrap();
+    }
+
+    async fn fake_read_service(stream: &mut tokio::net::TcpStream) -> String {
+        let mut header = [0u8; 4];
+        read_exact_async(stream, &mut header).await.unwrap();
+        let len = parse_frame_header(&header).unwrap();
+        let mut payload = vec![0u8; len];
+        read_exact_async(stream, &mut payload).await.unwrap();
+        String::from_utf8(payload).unwrap()
+    }
+
+    /// Holds the connection open until the client goes away (shutdown).
+    async fn fake_hold_until_client_leaves(stream: &mut tokio::net::TcpStream) {
+        let mut byte = [0u8; 1];
+        let _ = read_exact_async(stream, &mut byte).await;
+    }
+
+    #[test]
+    fn tokio_track_devices_falls_back_to_plain_and_pushes_then_shuts_down() {
+        track_test_runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                // `host:track-devices-l` is rejected with FAIL + a framed reason…
+                let (mut rejected, _) = listener.accept().await.unwrap();
+                assert_eq!(
+                    fake_read_service(&mut rejected).await,
+                    "host:track-devices-l"
+                );
+                write_all_async(&mut rejected, b"FAIL").await.unwrap();
+                fake_write_frame(&mut rejected, b"unknown service").await;
+                drop(rejected);
+
+                // …so the client retries with the plain service on a fresh
+                // connection, gets OKAY, and receives a pushed list.
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(fake_read_service(&mut stream).await, "host:track-devices");
+                write_all_async(&mut stream, b"OKAY").await.unwrap();
+                fake_write_frame(&mut stream, b"serial\tdevice model:Pixel\n").await;
+                fake_hold_until_client_leaves(&mut stream).await;
+            });
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut handle =
+                TrackDevicesHandle::spawn_at(addr, Duration::from_millis(50), move |devices| {
+                    let _ = tx.send(devices);
+                })
+                .unwrap();
+
+            let pushed = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("timed out waiting for the pushed device list")
+                .expect("push channel closed");
+            assert_eq!(pushed.len(), 1);
+            assert_eq!(pushed[0].serial, "serial");
+            assert_eq!(pushed[0].state, "device");
+            assert_eq!(pushed[0].model, "Pixel");
+
+            handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("fake server did not finish after client shutdown")
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn tokio_track_devices_reconnects_after_the_server_drops_the_connection() {
+        track_test_runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut first, _) = listener.accept().await.unwrap();
+                assert_eq!(fake_read_service(&mut first).await, "host:track-devices-l");
+                write_all_async(&mut first, b"OKAY").await.unwrap();
+                fake_write_frame(&mut first, b"one\tdevice\n").await;
+                drop(first);
+
+                // The client reconnects on its own and gets the new list.
+                let (mut second, _) = listener.accept().await.unwrap();
+                assert_eq!(fake_read_service(&mut second).await, "host:track-devices-l");
+                write_all_async(&mut second, b"OKAY").await.unwrap();
+                fake_write_frame(&mut second, b"two\tdevice\n").await;
+                fake_hold_until_client_leaves(&mut second).await;
+            });
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut handle =
+                TrackDevicesHandle::spawn_at(addr, Duration::from_millis(50), move |devices| {
+                    let _ = tx.send(devices);
+                })
+                .unwrap();
+
+            for expected_serial in ["one", "two"] {
+                let pushed = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("timed out waiting for a reconnected push")
+                    .expect("push channel closed");
+                assert_eq!(pushed.len(), 1);
+                assert_eq!(pushed[0].serial, expected_serial);
+            }
+
+            handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("fake server did not finish after client shutdown")
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn tokio_track_devices_retries_until_the_server_appears() {
+        track_test_runtime().block_on(async {
+            // Reserve an address, then close it: connects are refused until
+            // the fake server binds the same port below.
+            let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = probe.local_addr().unwrap();
+            drop(probe);
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut handle =
+                TrackDevicesHandle::spawn_at(addr, Duration::from_millis(50), move |devices| {
+                    let _ = tx.send(devices);
+                })
+                .unwrap();
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "no push may arrive before the server exists"
+            );
+
+            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(fake_read_service(&mut stream).await, "host:track-devices-l");
+                write_all_async(&mut stream, b"OKAY").await.unwrap();
+                fake_write_frame(&mut stream, b"late\tdevice\n").await;
+                fake_hold_until_client_leaves(&mut stream).await;
+            });
+
+            let pushed = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("timed out waiting for the push after the server appeared")
+                .expect("push channel closed");
+            assert_eq!(pushed.len(), 1);
+            assert_eq!(pushed[0].serial, "late");
+
+            handle.shutdown();
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("fake server did not finish after client shutdown")
+                .unwrap();
+        });
     }
 }
