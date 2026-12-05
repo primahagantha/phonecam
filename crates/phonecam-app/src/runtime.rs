@@ -510,7 +510,7 @@ impl Runtime {
             auto_framing_reset_gen: AtomicU64::new(0),
             hand_gestures: AtomicBool::new(settings.hand_gestures),
             show_zebra_clipping: AtomicBool::new(settings.show_zebra_clipping),
-            pending_framing_preset: Mutex::new(None),
+            pending_framing_preset: Mutex::new(Some(settings.preferred_framing_preset)),
             vision: std::sync::OnceLock::new(),
             last_ml_backend: AtomicU8::new(u8::MAX),
             last_bokeh_status: Mutex::new(None),
@@ -615,7 +615,14 @@ impl Runtime {
         }
         // Forward the portrait-bokeh honesty label (fallback oval vs segmented)
         // into UI state whenever the vision worker republishes it.
-        let bokeh_label = vision.latest_results().portrait_bokeh_status;
+        let snap = vision.latest_results();
+        // frame_seq 0 is the pre-first-frame default snapshot (its label is the
+        // fallback text); forwarding it would show "segmentation unavailable"
+        // before the segmenter was ever attempted.
+        if snap.frame_seq == 0 {
+            return;
+        }
+        let bokeh_label = snap.portrait_bokeh_status;
         let mut last_bokeh = self.last_bokeh_status.lock();
         if *last_bokeh != Some(bokeh_label) {
             *last_bokeh = Some(bokeh_label);
@@ -6307,6 +6314,36 @@ mod tests {
         // Facing match ("back" -> camera id "0") works alongside exact id match.
         auto.camera = "back".into();
         assert_eq!(effective_max_rung(&auto, Some(&caps)), QualityRung::P720_30);
+    }
+
+    #[test]
+    fn framing_preset_seeds_pending_from_settings_at_startup() {
+        use phonecam_media::effects::FramingPreset;
+        let mut settings = phonecam_ui::views::state::Settings::default();
+        settings.preferred_framing_preset = FramingPreset::Headshot;
+        let runtime = Runtime::new(&settings);
+        assert_eq!(
+            *runtime.pending_framing_preset.lock(),
+            Some(FramingPreset::Headshot)
+        );
+        runtime.apply_framing_preset(FramingPreset::Whiteboard);
+        assert_eq!(
+            runtime.state.lock().settings.preferred_framing_preset,
+            FramingPreset::Whiteboard
+        );
+        assert_eq!(
+            runtime.pending_framing_preset.lock().take(),
+            Some(FramingPreset::Whiteboard)
+        );
+    }
+
+    #[test]
+    fn zebra_toggle_updates_settings_and_atomic_mirror() {
+        let settings = phonecam_ui::views::state::Settings::default();
+        let runtime = Runtime::new(&settings);
+        runtime.set_show_zebra_clipping(true);
+        assert!(runtime.state.lock().settings.show_zebra_clipping);
+        assert!(runtime.show_zebra_clipping.load(Ordering::Relaxed));
     }
 
     #[test]
