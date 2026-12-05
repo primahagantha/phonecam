@@ -374,6 +374,13 @@ pub struct Runtime {
     has_active_toast: AtomicBool,
     /// Set when `bump_state_version()` could not inspect `state` synchronously.
     toast_check_needed: AtomicBool,
+    /// UI wake signal: generation bumped by every producer that publishes new
+    /// state or a preview frame, paired with a condvar the UI pump's watcher
+    /// thread blocks on (`wait_ui_wake`). Std primitives only, so the media
+    /// hot path stays free of any async runtime.
+    ui_wake_gen: AtomicU64,
+    ui_wake_lock: std::sync::Mutex<()>,
+    ui_wake_cv: std::sync::Condvar,
     /// Lock-free per-stage accumulator synced to `stage_us` every second & on exit.
     stage_totals_atomic: [AtomicI64; 3],
     /// Lock-free per-stage max synced to `stage_max_us` every second & on exit.
@@ -520,6 +527,9 @@ impl Runtime {
             window_visible: AtomicBool::new(true),
             has_active_toast: AtomicBool::new(false),
             toast_check_needed: AtomicBool::new(false),
+            ui_wake_gen: AtomicU64::new(0),
+            ui_wake_lock: std::sync::Mutex::new(()),
+            ui_wake_cv: std::sync::Condvar::new(),
             stage_totals_atomic: [AtomicI64::new(0), AtomicI64::new(0), AtomicI64::new(0)],
             stage_max_atomic: [AtomicI64::new(0), AtomicI64::new(0), AtomicI64::new(0)],
             frame_interval_count: AtomicUsize::new(0),
@@ -540,8 +550,11 @@ impl Runtime {
     /// are skipped while the desktop window is minimized or hidden in the tray.
     pub fn set_window_visible(&self, visible: bool) {
         let prev = self.window_visible.swap(visible, Ordering::Relaxed);
-        if !visible && prev {
-            *self.frames.lock() = None;
+        if prev != visible {
+            if !visible {
+                *self.frames.lock() = None;
+            }
+            self.notify_ui();
         }
     }
 
@@ -679,6 +692,52 @@ impl Runtime {
             self.toast_check_needed.store(true, Ordering::Relaxed);
         }
         self.state_version.fetch_add(1, Ordering::SeqCst);
+        self.notify_ui();
+    }
+
+    /// Wakes the UI pump's watcher after a state or frame publish.
+    ///
+    /// Producers stay lock-free with respect to `state`: the generation bump
+    /// is a single atomic, and the condvar lock is held only for the notify
+    /// itself, never while holding `state` or `frames`.
+    fn notify_ui(&self) {
+        self.ui_wake_gen.fetch_add(1, Ordering::SeqCst);
+        let _guard = self
+            .ui_wake_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.ui_wake_cv.notify_all();
+    }
+
+    /// Blocks until a producer calls `notify_ui` or `timeout` elapses.
+    ///
+    /// Returns `true` when a notification arrived, `false` on timeout.
+    /// Spurious condvar wakeups are absorbed, so callers can simply re-check
+    /// their own state after a `true` return and retry after `false`.
+    pub fn wait_ui_wake(&self, timeout: std::time::Duration) -> bool {
+        let observed = self.ui_wake_gen.load(Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self
+            .ui_wake_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if self.ui_wake_gen.load(Ordering::SeqCst) != observed {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next_guard, result) = self
+                .ui_wake_cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+            if result.timed_out() && self.ui_wake_gen.load(Ordering::SeqCst) == observed {
+                return false;
+            }
+        }
     }
 
     /// Returns a consumed preview buffer back to the recycling pool.
@@ -2553,6 +2612,7 @@ impl Runtime {
                 scratch.spare = previous.bgra;
             }
         }
+        self.notify_ui();
 
         // The size only changes on a reconfigure, so it is compared rather than
         // written every frame under the state lock.
@@ -4031,6 +4091,7 @@ impl Runtime {
         drop(state);
         self.toast_check_needed.store(false, Ordering::Relaxed);
         self.state_version.fetch_add(1, Ordering::SeqCst);
+        self.notify_ui();
     }
 }
 
@@ -5923,6 +5984,24 @@ mod tests {
         runtime.set_notice(FailureCode::Generic, vec![], "test-notice");
         let v4 = runtime.state_version.load(Ordering::SeqCst);
         assert!(v4 > v3);
+    }
+
+    #[test]
+    fn ui_wake_times_out_and_notifies() {
+        let settings = phonecam_ui::views::state::Settings::default();
+        let runtime = Runtime::new(&settings);
+
+        // No producer activity: the wait elapses.
+        assert!(!runtime.wait_ui_wake(std::time::Duration::from_millis(20)));
+
+        // A bump from another thread wakes the waiter promptly.
+        let producer = runtime.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            producer.bump_state_version();
+        });
+        assert!(runtime.wait_ui_wake(std::time::Duration::from_secs(2)));
+        handle.join().unwrap();
     }
 
     #[test]

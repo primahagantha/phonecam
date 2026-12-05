@@ -27,8 +27,11 @@
 
 use phonecam_app::{console, logging, runtime, settings, tray};
 
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use gpui::{
     px, size, App, AppContext, Application, Bounds, ClipboardItem, WindowBackgroundAppearance,
@@ -178,8 +181,9 @@ fn main() -> anyhow::Result<()> {
             tray::set_window_always_on_top(hwnd, settings.always_on_top);
         }
 
-        // The window pulls state and frames on a timer: a push per decoded frame
-        // would re-render the whole window 30 times a second for a change that
+        // The window pulls state and frames when the runtime signals a
+        // change (see start_ui_pump): a push per decoded frame would
+        // re-render the whole window 30 times a second for a change that
         // only affects one image.
         start_ui_pump(cx, window, view.clone(), runtime.clone(), hwnd);
 
@@ -196,7 +200,130 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Copies the runtime snapshot and the newest picture into the view.
+/// One-slot wakeup between the runtime's watcher thread and the GPUI pump
+/// task. Producers notify a condvar in the runtime; the watcher thread
+/// forwards each wakeup here and the pump task awaits `wait()` instead of
+/// polling on a timer. Signals coalesce: the pump re-checks the state
+/// version and the frame mailbox after every wake, so a burst of publishes
+/// needs only one re-check.
+struct UiWake {
+    waker: std::sync::Mutex<Option<Waker>>,
+    fired: AtomicBool,
+}
+
+impl UiWake {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            waker: std::sync::Mutex::new(None),
+            fired: AtomicBool::new(false),
+        })
+    }
+
+    fn signal(&self) {
+        self.fired.store(true, Ordering::SeqCst);
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn wait(self: &std::sync::Arc<Self>) -> UiWakeFuture {
+        UiWakeFuture {
+            shared: self.clone(),
+        }
+    }
+}
+
+struct UiWakeFuture {
+    shared: std::sync::Arc<UiWake>,
+}
+
+impl Future for UiWakeFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.shared.fired.swap(false, Ordering::SeqCst) {
+            return Poll::Ready(());
+        }
+        *self
+            .shared
+            .waker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cx.waker().clone());
+        // Re-check after registering: a signal that landed between the first
+        // check and registration must not be lost.
+        if self.shared.fired.swap(false, Ordering::SeqCst) {
+            self.shared
+                .waker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+
+/// The slow tick for periodic pump work that has no producer event (window
+/// visibility, toast expiry): 100ms, or the toast deadline when sooner so
+/// expiry stays prompt.
+fn ui_fallback_timeout(runtime: &Runtime) -> Duration {
+    const FALLBACK_MS: u64 = 100;
+    if runtime.has_active_toast() {
+        if let Some(expires_at) = runtime.state.lock().toast_expires_at_ms {
+            let remaining = u64::try_from(expires_at.saturating_sub(now_ms()).max(1)).unwrap_or(1);
+            return Duration::from_millis(remaining.min(FALLBACK_MS));
+        }
+    }
+    Duration::from_millis(FALLBACK_MS)
+}
+
+/// Bridges the runtime's condvar to the pump task: blocks in `wait_ui_wake`
+/// and forwards every producer notify, plus the fallback tick, to the
+/// task's waker. The pump also arms its own fallback timer (see
+/// `wait_for_ui_wake`), so the pump keeps its cadence even if this thread
+/// could not start.
+fn spawn_ui_wake_watcher(runtime: std::sync::Arc<Runtime>, wake: std::sync::Arc<UiWake>) {
+    let spawned = std::thread::Builder::new()
+        .name("phonecam-ui-wake".to_string())
+        .spawn(move || loop {
+            let notified = runtime.wait_ui_wake(ui_fallback_timeout(&runtime));
+            if !notified && !runtime.running.load(Ordering::Relaxed) {
+                break;
+            }
+            wake.signal();
+        });
+    if let Err(err) = spawned {
+        tracing::warn!(
+            ?err,
+            "could not start UI wake watcher; pump relies on its fallback timer"
+        );
+    }
+}
+
+/// Waits for the next producer event via `wake`, with a GPUI background
+/// timer fallback signalling the same slot, so either source resolves the
+/// wait and periodic work still runs when idle.
+async fn wait_for_ui_wake(cx: &gpui::AsyncApp, wake: &std::sync::Arc<UiWake>, runtime: &Runtime) {
+    let fallback = ui_fallback_timeout(runtime);
+    let executor = cx.background_executor();
+    let timer_executor = executor.clone();
+    let timer_wake = wake.clone();
+    executor
+        .spawn(async move {
+            timer_executor.timer(fallback).await;
+            timer_wake.signal();
+        })
+        .detach();
+    wake.wait().await;
+}
+
+/// Copies the runtime snapshot and the newest picture into the view whenever
+/// the runtime signals a change, instead of polling on a fixed timer.
 fn start_ui_pump(
     cx: &mut App,
     window: WindowHandle<AppView>,
@@ -204,6 +331,8 @@ fn start_ui_pump(
     runtime: std::sync::Arc<Runtime>,
     hwnd: Option<isize>,
 ) {
+    let wake = UiWake::new();
+    spawn_ui_wake_watcher(runtime.clone(), wake.clone());
     cx.spawn(async move |cx| {
         let mut last_state_version = 0u64;
         let (mut last_title, mut last_tooltip) = {
@@ -211,26 +340,19 @@ fn start_ui_pump(
             (title_for(&state), tray::tooltip(&state))
         };
         let mut last_visible = true;
-        let mut geometry_elapsed_ms = 0u64;
+        let mut last_geometry_persist = Instant::now();
         loop {
             let visible = hwnd.map(tray::is_window_visible).unwrap_or(true);
             if visible != last_visible {
                 last_visible = visible;
                 runtime.set_window_visible(visible);
             }
-            let sleep_ms = if visible { 4 } else { 100 };
-            cx.background_executor()
-                .timer(Duration::from_millis(sleep_ms))
-                .await;
 
-            if visible {
-                geometry_elapsed_ms = geometry_elapsed_ms.saturating_add(sleep_ms);
-                if geometry_elapsed_ms >= 1000 {
-                    geometry_elapsed_ms = 0;
-                    let _ = window.update(cx, |_, window, _| {
-                        persist_window_geometry(window, &runtime);
-                    });
-                }
+            if visible && last_geometry_persist.elapsed() >= Duration::from_secs(1) {
+                last_geometry_persist = Instant::now();
+                let _ = window.update(cx, |_, window, _| {
+                    persist_window_geometry(window, &runtime);
+                });
             }
 
             let toast_expired = if runtime.has_active_toast() {
@@ -255,6 +377,7 @@ fn start_ui_pump(
             };
 
             if !state_changed && frame.is_none() {
+                wait_for_ui_wake(cx, &wake, &runtime).await;
                 continue;
             }
 
@@ -313,6 +436,7 @@ fn start_ui_pump(
             if state_changed {
                 last_state_version = current_version;
             }
+            wait_for_ui_wake(cx, &wake, &runtime).await;
         }
     })
     .detach();
