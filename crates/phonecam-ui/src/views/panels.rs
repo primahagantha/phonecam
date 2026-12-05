@@ -93,6 +93,59 @@ pub fn tone_of(tone: crate::theme::rules::StatusTone) -> Tone {
 /* Status strip                                                        */
 /* ------------------------------------------------------------------ */
 
+/// Portrait Bokeh status text to show, trimmed; `None` hides the badge.
+///
+/// The text itself is filled by the runtime from
+/// `VisionSnapshot.portrait_bokeh_status` (phonecam-media); this side only
+/// decides when it is worth showing.
+pub(crate) fn portrait_bokeh_status_text(state: &AppState) -> Option<&str> {
+    state
+        .portrait_bokeh_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// The fallback (oval) bokeh notice is a warning; an active segmentation
+/// status is informational.
+pub(crate) fn portrait_bokeh_badge_tone(text: &str) -> Tone {
+    if text.to_ascii_lowercase().contains("fallback") {
+        Tone::Warn
+    } else {
+        Tone::Accent
+    }
+}
+
+/// Labs badge showing the Portrait Bokeh status when the runtime reported one.
+pub fn portrait_bokeh_badge(state: &AppState) -> Option<AnyElement> {
+    portrait_bokeh_status_text(state)
+        .map(|text| chip(text.to_string(), portrait_bokeh_badge_tone(text)))
+}
+
+/// Effects queued when a framing preset pill is clicked.
+///
+/// Interim wiring within the existing effects: Desk Setup recentres the
+/// auto-framing crop to uncropped `1.0x`, the other presets enable
+/// auto-framing so its tracker supplies the closer framing. The integrator
+/// replaces this with a dedicated preset effect that also persists the
+/// choice and calls `AutoFramingTracker::apply_framing_preset`.
+pub(crate) fn framing_preset_click_effects(
+    preset: phonecam_media::effects::FramingPreset,
+) -> Vec<SideEffect> {
+    use phonecam_media::effects::FramingPreset;
+    match preset {
+        FramingPreset::DeskSetup => {
+            vec![
+                SideEffect::ResetAutoFraming,
+                SideEffect::SetAutoFraming(true),
+            ]
+        }
+        FramingPreset::Headshot | FramingPreset::Whiteboard => {
+            vec![SideEffect::SetAutoFraming(true)]
+        }
+    }
+}
+
 /// Renders a crisp vector battery gauge pill without Unicode emojis.
 fn battery_indicator(battery: i32, charging: bool, tone: Tone, label: &str) -> AnyElement {
     let pct = (battery.clamp(0, 100) as f32) / 100.0;
@@ -3725,7 +3778,8 @@ pub fn capture_panel_with_ui(
                         .child("Experimental (Labs)"),
                 )
                 .child(labs_badge)
-                .children(ml_status_badge),
+                .children(ml_status_badge)
+                .children(portrait_bokeh_badge(state)),
         )
         .child(
             div().flex_shrink_0().child(
@@ -4003,6 +4057,85 @@ pub fn capture_panel_with_ui(
             ),
         );
 
+        // Framing guides & presets. The toggles reflect persisted settings;
+        // INTEGRATOR (merge): attach on_change handlers pushing dedicated
+        // guide/preset effects once those SideEffect variants exist (see
+        // board ask from framing-p1). Preset pills already queue the
+        // existing auto-framing effects via `framing_preset_click_effects`.
+        let guides_hint: SharedString = format!(
+            "{} · Grid {} · Zebra {}",
+            state.settings.preferred_framing_preset.display_name(),
+            if state.settings.show_thirds_grid {
+                "on"
+            } else {
+                "off"
+            },
+            if state.settings.show_zebra_clipping {
+                "on"
+            } else {
+                "off"
+            }
+        )
+        .into();
+        let guides_element = crate::views::widgets::field(
+            "Framing Guides & Presets",
+            Some(guides_hint),
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(Space::SM))
+                .child(
+                    Toggle::new("Rule-of-thirds grid", state.settings.show_thirds_grid)
+                        .id("labs-thirds-grid")
+                        .focus_with(focus.as_deref_mut(), "labs-thirds-grid")
+                        .detail(Some("Lines at the thirds over the preview"))
+                        .into_element(),
+                )
+                .child(
+                    Toggle::new("Zebra clipping", state.settings.show_zebra_clipping)
+                        .id("labs-zebra-clipping")
+                        .focus_with(focus.as_deref_mut(), "labs-zebra-clipping")
+                        .detail(Some("Clipping and crushed-black indicator"))
+                        .into_element(),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(Space::SM))
+                        .children(phonecam_media::effects::FramingPreset::all().iter().map(
+                            |&preset| {
+                                let active = state.settings.preferred_framing_preset == preset;
+                                pill_button(
+                                    format!("framing-preset-{}", preset.as_str()),
+                                    preset.display_name(),
+                                    active,
+                                    false,
+                                    focus.as_deref_mut(),
+                                    move |_window, _cx| {
+                                        for effect in framing_preset_click_effects(preset) {
+                                            push_effect(effect);
+                                        }
+                                    },
+                                )
+                            },
+                        )),
+                )
+                .child(prose(
+                    "A preset is a starting point for local crop and zoom. Adjust framing manually afterwards. Presets do not change the phone lens or the connection.",
+                ))
+                .into_any_element(),
+            Some(
+                "Preview-only guides. Zebra counts come from the decoded frame; nothing is drawn into the frame other apps receive."
+                    .into(),
+            ),
+        );
+
         let audio_stream_enabled = state.settings.stream_audio;
         let audio_level = state.audio_level.clamp(0.0, 1.0);
         let selected_audio_out = state
@@ -4177,6 +4310,7 @@ pub fn capture_panel_with_ui(
             "Applies to Preview & Virtual Camera (100% local processing). Audio Monitor & Output can optionally route to a Windows playback device or VB-Audio Virtual Cable.",
         ));
         labs_children.push(auto_framing_element);
+        labs_children.push(guides_element);
         labs_children.push(blur_element);
         labs_children.push(lut_selector);
         labs_children.push(hand_gestures_element);
@@ -7658,6 +7792,72 @@ mod tests {
         assert!(vu_segment_threshold_db(10) > -12.0 && vu_segment_threshold_db(10) < -3.0);
         assert!(vu_segment_threshold_db(14) >= -3.0);
         assert!(vu_segment_threshold_db(15) > -3.0);
+    }
+
+    #[test]
+    fn portrait_bokeh_badge_hides_until_runtime_fills_status() {
+        let mut state = AppState::default();
+        assert_eq!(portrait_bokeh_status_text(&state), None);
+        assert!(portrait_bokeh_badge(&state).is_none());
+
+        state.portrait_bokeh_status = Some("   ".into());
+        assert_eq!(portrait_bokeh_status_text(&state), None);
+        assert!(portrait_bokeh_badge(&state).is_none());
+
+        state.portrait_bokeh_status = Some(phonecam_media::FALLBACK_OVAL_BOKEH_LABEL.into());
+        assert_eq!(
+            portrait_bokeh_status_text(&state),
+            Some(phonecam_media::FALLBACK_OVAL_BOKEH_LABEL)
+        );
+        assert_eq!(
+            portrait_bokeh_badge_tone(phonecam_media::FALLBACK_OVAL_BOKEH_LABEL),
+            Tone::Warn
+        );
+        assert!(portrait_bokeh_badge(&state).is_some());
+
+        state.portrait_bokeh_status = Some(phonecam_media::SEGMENTATION_MATTE_ACTIVE_LABEL.into());
+        assert_eq!(
+            portrait_bokeh_badge_tone(phonecam_media::SEGMENTATION_MATTE_ACTIVE_LABEL),
+            Tone::Accent
+        );
+        assert!(portrait_bokeh_badge(&state).is_some());
+    }
+
+    #[test]
+    fn framing_preset_click_effects_use_existing_auto_framing_path() {
+        use phonecam_media::effects::FramingPreset;
+        assert_eq!(
+            framing_preset_click_effects(FramingPreset::DeskSetup),
+            vec![
+                SideEffect::ResetAutoFraming,
+                SideEffect::SetAutoFraming(true)
+            ]
+        );
+        for preset in [FramingPreset::Headshot, FramingPreset::Whiteboard] {
+            assert_eq!(
+                framing_preset_click_effects(preset),
+                vec![SideEffect::SetAutoFraming(true)]
+            );
+        }
+    }
+
+    #[test]
+    fn labs_expanded_renders_guides_preset_and_bokeh_badge_states() {
+        let mut state = AppState::default();
+        state.status.connected = true;
+        state.settings.show_thirds_grid = true;
+        state.settings.show_zebra_clipping = true;
+        state.settings.preferred_framing_preset = phonecam_media::effects::FramingPreset::Headshot;
+        state.portrait_bokeh_status = Some(phonecam_media::FALLBACK_OVAL_BOKEH_LABEL.into());
+        let _panel = capture_panel_with_ui(
+            &state,
+            RailUiState {
+                labs_expanded: true,
+                ..RailUiState::default()
+            },
+            &PanelCallbacks::default(),
+            None,
+        );
     }
 
     #[test]

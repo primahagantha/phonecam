@@ -300,6 +300,16 @@ pub struct Settings {
     pub portrait_blur_intensity: f32,
     pub auto_framing: bool,
     pub hand_gestures: bool,
+    /// Show rule-of-thirds lines over the preview. Off by default so the
+    /// first-run picture is exactly the published frame.
+    pub show_thirds_grid: bool,
+    /// Show the zebra/clipping indicator over the preview. Off by default;
+    /// the indicator reads `zebra_report`, filled by the runtime.
+    pub show_zebra_clipping: bool,
+    /// Last selected local framing preset (crop/zoom starting point only;
+    /// the user can adjust framing manually afterwards). Persisted as
+    /// `preferred_framing_preset` in the settings file.
+    pub preferred_framing_preset: phonecam_media::effects::FramingPreset,
     pub auto_connect_usb: bool,
     pub minimize_to_tray: bool,
     pub stream_audio: bool,
@@ -345,6 +355,9 @@ impl Default for Settings {
             portrait_blur_intensity: 0.70,
             auto_framing: false,
             hand_gestures: false,
+            show_thirds_grid: false,
+            show_zebra_clipping: false,
+            preferred_framing_preset: phonecam_media::effects::FramingPreset::DeskSetup,
             auto_connect_usb: true,
             minimize_to_tray: true,
             stream_audio: false,
@@ -459,6 +472,14 @@ pub struct AppState {
     /// Active local CV/ML backend status shown in Labs (e.g. `"Local AI (ONNX DirectML)"`,
     /// `"Local AI (ONNX)"`, or `"Fast CPU Fallback"`).
     pub ml_status: Option<String>,
+    /// Portrait Bokeh status text for the Labs badge. Filled by the runtime
+    /// from `VisionSnapshot.portrait_bokeh_status` in phonecam-media; `None`
+    /// (the default) hides the badge entirely.
+    pub portrait_bokeh_status: Option<String>,
+    /// Latest zebra/clipping report for the preview indicator. Filled by the
+    /// runtime from `phonecam_media::effects::analyze_zebra` on the decoded
+    /// BGRA frame; `None` (the default) hides the indicator.
+    pub zebra_report: Option<phonecam_media::effects::ZebraReport>,
 }
 
 impl Default for AppState {
@@ -491,6 +512,8 @@ impl Default for AppState {
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             vcam: VcamState::default(),
             ml_status: None,
+            portrait_bokeh_status: None,
+            zebra_report: None,
         }
     }
 }
@@ -1142,6 +1165,21 @@ mod tests {
         assert_eq!(app.gesture_hold_progress, 0.0);
         assert!(app.gesture_candidate.is_none());
         assert!(app.active_forwarding_serial.is_none());
+    }
+
+    #[test]
+    fn framing_guides_default_off_and_runtime_filled_fields_start_empty() {
+        let s = Settings::default();
+        assert!(!s.show_thirds_grid);
+        assert!(!s.show_zebra_clipping);
+        assert_eq!(
+            s.preferred_framing_preset,
+            phonecam_media::effects::FramingPreset::DeskSetup
+        );
+
+        let app = AppState::default();
+        assert!(app.portrait_bokeh_status.is_none());
+        assert!(app.zebra_report.is_none());
     }
 
     #[test]

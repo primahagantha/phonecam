@@ -90,6 +90,12 @@ struct SettingsFile {
     #[serde(default)]
     hand_gestures: Option<bool>,
     #[serde(default)]
+    show_thirds_grid: Option<bool>,
+    #[serde(default)]
+    show_zebra_clipping: Option<bool>,
+    #[serde(default)]
+    preferred_framing_preset: Option<String>,
+    #[serde(default)]
     auto_connect_usb: Option<bool>,
     #[serde(default)]
     minimize_to_tray: Option<bool>,
@@ -226,6 +232,15 @@ fn coerce(file: SettingsFile) -> Settings {
             .unwrap_or(defaults.portrait_blur_intensity),
         auto_framing: file.auto_framing.unwrap_or(defaults.auto_framing),
         hand_gestures: file.hand_gestures.unwrap_or(defaults.hand_gestures),
+        show_thirds_grid: file.show_thirds_grid.unwrap_or(defaults.show_thirds_grid),
+        show_zebra_clipping: file
+            .show_zebra_clipping
+            .unwrap_or(defaults.show_zebra_clipping),
+        preferred_framing_preset: file
+            .preferred_framing_preset
+            .as_deref()
+            .and_then(phonecam_media::effects::FramingPreset::from_str_opt)
+            .unwrap_or(defaults.preferred_framing_preset),
         auto_connect_usb: file.auto_connect_usb.unwrap_or(defaults.auto_connect_usb),
         minimize_to_tray: file.minimize_to_tray.unwrap_or(defaults.minimize_to_tray),
         stream_audio: file.stream_audio.unwrap_or(defaults.stream_audio),
@@ -373,6 +388,9 @@ fn save_at(
         portrait_blur_intensity: Some(settings.portrait_blur_intensity),
         auto_framing: Some(settings.auto_framing),
         hand_gestures: Some(settings.hand_gestures),
+        show_thirds_grid: Some(settings.show_thirds_grid),
+        show_zebra_clipping: Some(settings.show_zebra_clipping),
+        preferred_framing_preset: Some(settings.preferred_framing_preset.as_str().to_string()),
         auto_connect_usb: Some(settings.auto_connect_usb),
         minimize_to_tray: Some(settings.minimize_to_tray),
         stream_audio: Some(settings.stream_audio),
@@ -530,6 +548,34 @@ mod tests {
         let invalid = parse(r#"{"window_x": -20000.0, "window_y": 25000.0}"#);
         assert_eq!(invalid.window_x, None);
         assert_eq!(invalid.window_y, None);
+    }
+
+    #[test]
+    fn framing_guides_and_preset_default_and_parse() {
+        let defaults = parse("{}");
+        assert!(!defaults.show_thirds_grid);
+        assert!(!defaults.show_zebra_clipping);
+        assert_eq!(
+            defaults.preferred_framing_preset,
+            phonecam_media::effects::FramingPreset::DeskSetup
+        );
+
+        let toggled = parse(
+            r#"{"show_thirds_grid": true, "show_zebra_clipping": true, "preferred_framing_preset": "headshot"}"#,
+        );
+        assert!(toggled.show_thirds_grid);
+        assert!(toggled.show_zebra_clipping);
+        assert_eq!(
+            toggled.preferred_framing_preset,
+            phonecam_media::effects::FramingPreset::Headshot
+        );
+
+        let unknown = parse(r#"{"preferred_framing_preset": "sideways"}"#);
+        assert_eq!(
+            unknown.preferred_framing_preset,
+            phonecam_media::effects::FramingPreset::DeskSetup,
+            "an unknown preset falls back without discarding other fields"
+        );
     }
 
     #[test]
