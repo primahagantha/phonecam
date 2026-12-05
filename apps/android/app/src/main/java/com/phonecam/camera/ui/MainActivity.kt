@@ -138,6 +138,7 @@ import com.phonecam.camera.ui.components.NotificationPermissionNote
 import com.phonecam.camera.ui.components.OutputCard
 import com.phonecam.camera.ui.components.PermissionDeniedCard
 import com.phonecam.camera.ui.components.PreviewScaleMode
+import com.phonecam.camera.ui.components.ProControlsCard
 import com.phonecam.camera.ui.components.SectionCard
 import com.phonecam.camera.ui.components.StatusCard
 import com.phonecam.camera.ui.components.StudioTopBar
@@ -202,6 +203,14 @@ private fun PhoneCamScreen(viewModel: PhoneCamViewModel) {
     val notificationNoteDismissed by viewModel.notificationNoteDismissed.collectAsState()
     val previewEnabled by viewModel.previewEnabled.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
+    // Pro-controls card state: high-speed lock (honest-state rule owned by the
+    // view model) plus the last manual-exposure / AE-lock / AF-lock requests
+    // the card itself forwarded, so toggles and pills reflect the last call.
+    val proControlsLocked by viewModel.proControlsLocked.collectAsState()
+    val proControlsLockReason by viewModel.proControlsLockReason.collectAsState()
+    val manualExposure by viewModel.manualExposure.collectAsState()
+    val aeLocked by viewModel.aeLocked.collectAsState()
+    val afLocked by viewModel.afLocked.collectAsState()
 
     val screenMode = ScreenMode.fromWire(state.screenMode)
     var localBlackoutActive by rememberSaveable { mutableStateOf(false) }
@@ -458,6 +467,15 @@ private fun PhoneCamScreen(viewModel: PhoneCamViewModel) {
                 state = state,
                 isLandscape = isLandscape,
                 onSelectCamera = { cameraId -> viewModel.selectCamera(cameraId) },
+                proControlsLocked = proControlsLocked,
+                proControlsLockReason = proControlsLockReason,
+                manualExposure = manualExposure,
+                aeLocked = aeLocked,
+                afLocked = afLocked,
+                onSetManualExposureTimeNs = { timeNs -> viewModel.setManualExposureTimeNs(timeNs) },
+                onSetManualSensitivityIso = { iso -> viewModel.setManualSensitivityIso(iso) },
+                onSetAeLocked = { locked -> viewModel.setAeLocked(locked) },
+                onSetAfLocked = { locked -> viewModel.setAfLocked(locked) },
             )
 
             ScreenDestination.Output -> OutputScreen(
@@ -1187,7 +1205,34 @@ private fun CameraScreen(
     state: SessionState,
     isLandscape: Boolean,
     onSelectCamera: (String) -> Unit,
+    proControlsLocked: Boolean,
+    proControlsLockReason: String?,
+    manualExposure: ManualExposureUiState,
+    aeLocked: Boolean,
+    afLocked: Boolean,
+    onSetManualExposureTimeNs: (Long?) -> Unit,
+    onSetManualSensitivityIso: (Int?) -> Unit,
+    onSetAeLocked: (Boolean) -> Unit,
+    onSetAfLocked: (Boolean) -> Unit,
 ) {
+    // The pro card under the camera picker: same callbacks in both orientations
+    // (toggles -> viewModel.setAeLocked/setAfLocked, pills -> the per-dimension
+    // manual-exposure setters, all forwarded over ProControlBridge).
+    val proControlsCard: @Composable () -> Unit = {
+        ProControlsCard(
+            proControlsLocked = proControlsLocked,
+            proControlsLockReason = proControlsLockReason,
+            manualExposureTimeNs = manualExposure.exposureTimeNs,
+            manualSensitivityIso = manualExposure.sensitivityIso,
+            aeLocked = aeLocked,
+            afLocked = afLocked,
+            onSetManualExposureTimeNs = onSetManualExposureTimeNs,
+            onSetManualSensitivityIso = onSetManualSensitivityIso,
+            onSetAeLocked = onSetAeLocked,
+            onSetAfLocked = onSetAfLocked,
+        )
+    }
+
     if (isLandscape) {
         Row(
             modifier = Modifier
@@ -1197,11 +1242,16 @@ private fun CameraScreen(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalAlignment = Alignment.Top,
         ) {
-            CameraControlCard(
-                state = state,
-                onSelectCamera = onSelectCamera,
+            Column(
                 modifier = Modifier.weight(1f),
-            )
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                CameraControlCard(
+                    state = state,
+                    onSelectCamera = onSelectCamera,
+                )
+                proControlsCard()
+            }
             CameraCapabilitySection(
                 camera = state.activeCamera,
                 modifier = Modifier.weight(1.1f),
@@ -1210,6 +1260,7 @@ private fun CameraScreen(
     } else {
         ScreenScroll {
             CameraControlCard(state = state, onSelectCamera = onSelectCamera)
+            proControlsCard()
             CameraCapabilitySection(camera = state.activeCamera)
         }
     }

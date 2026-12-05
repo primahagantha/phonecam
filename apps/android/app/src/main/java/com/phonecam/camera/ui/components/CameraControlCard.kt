@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -71,6 +72,180 @@ fun CameraControlCard(
             selectedId = camera?.id,
             onSelect = onSelectCamera,
         )
+    }
+}
+
+/**
+ * ISO request presets for the manual-exposure pills.
+ *
+ * Every value is one the Android code/tests already use (the sensor-range
+ * example in `ProControlsF4Test`: 50..3200 with 200/400/800 exercised); the
+ * camera's real `SENSOR_INFO_SENSITIVITY_RANGE` is not exposed to this UI, so
+ * these are stated as *requests* in the card and `CameraController` clamps
+ * (or drops) them per sensor — no HAL range is invented here.
+ */
+internal val MANUAL_ISO_PRESETS: List<Int> = listOf(50, 200, 400, 800, 3200)
+
+/**
+ * Shutter request presets (nanoseconds) for the manual-exposure pills, from
+ * the same verified source as [MANUAL_ISO_PRESETS]: the exposure-time range
+ * example in `ProControlsF4Test` (100_000..100_000_000 ns, with 8_333_333 and
+ * 16_666_667 exercised). Requests only — `CameraController` clamps to the
+ * advertised `SENSOR_INFO_EXPOSURE_TIME_RANGE`.
+ */
+internal val MANUAL_SHUTTER_PRESETS_NS: List<Long> =
+    listOf(100_000L, 8_333_333L, 16_666_667L, 100_000_000L)
+
+/** Pill label for a shutter request: the preset fractions, or auto/raw ns. */
+internal fun manualShutterLabel(exposureTimeNs: Long?): String = when (exposureTimeNs) {
+    null -> "Auto"
+    100_000L -> "1/10000"
+    8_333_333L -> "1/120"
+    16_666_667L -> "1/60"
+    100_000_000L -> "1/10"
+    else -> "${exposureTimeNs}ns"
+}
+
+/**
+ * Pro controls card: manual ISO/shutter pills plus AE/AF lock toggles for the
+ * live session. This is the first UI caller of the view model's
+ * `setManualExposure` / `setAeLocked` / `setAfLocked` entry points (forwarded
+ * over `ProControlBridge` to the session-owned controller).
+ *
+ * Labels are literal here, not `strings.xml` resources, for the same reason
+ * `PhoneCamViewModel` keeps `PRO_CONTROLS_LOCKED_REASON` in code: this change
+ * owns the screen/view-model files, not the resources. ISO/shutter/AE/AF are
+ * camera terms the existing capability rows already use untranslated.
+ *
+ * While [proControlsLocked] (a constrained 60 fps high-speed session) is set,
+ * every control is disabled and [proControlsLockReason] is shown verbatim —
+ * the same honest-state rule the view model states for `proControlsLocked`.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ProControlsCard(
+    proControlsLocked: Boolean,
+    proControlsLockReason: String?,
+    manualExposureTimeNs: Long?,
+    manualSensitivityIso: Int?,
+    aeLocked: Boolean,
+    afLocked: Boolean,
+    onSetManualExposureTimeNs: (Long?) -> Unit = {},
+    onSetManualSensitivityIso: (Int?) -> Unit = {},
+    onSetAeLocked: (Boolean) -> Unit = {},
+    onSetAfLocked: (Boolean) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val controlsEnabled = !proControlsLocked
+
+    SectionCard(
+        title = "Pro exposure & locks",
+        subtitle = "Manual ISO/shutter and AE/AF locks for the live session",
+        modifier = modifier,
+    ) {
+        if (proControlsLocked) {
+            proControlsLockReason?.let { Hint(it) }
+        }
+
+        ProLockToggleRow(
+            title = "AE lock",
+            body = "Hold the current auto-exposure settings",
+            checked = aeLocked,
+            enabled = controlsEnabled,
+            onCheckedChange = onSetAeLocked,
+        )
+        ProLockToggleRow(
+            title = "AF lock",
+            body = "Freeze focus where it is now",
+            checked = afLocked,
+            enabled = controlsEnabled,
+            onCheckedChange = onSetAfLocked,
+        )
+
+        Hairline()
+        SectionLabel("Manual ISO (request)")
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val autoSelected = manualSensitivityIso == null
+            VideoSelectPill(
+                label = "Auto",
+                selected = autoSelected,
+                enabled = controlsEnabled,
+                onClick = { if (!autoSelected) onSetManualSensitivityIso(null) },
+            )
+            MANUAL_ISO_PRESETS.forEach { iso ->
+                val selected = manualSensitivityIso == iso
+                VideoSelectPill(
+                    label = "ISO $iso",
+                    selected = selected,
+                    enabled = controlsEnabled,
+                    onClick = { if (!selected) onSetManualSensitivityIso(iso) },
+                )
+            }
+        }
+
+        SectionLabel("Manual shutter (request)")
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val autoSelected = manualExposureTimeNs == null
+            VideoSelectPill(
+                label = "Auto",
+                selected = autoSelected,
+                enabled = controlsEnabled,
+                onClick = { if (!autoSelected) onSetManualExposureTimeNs(null) },
+            )
+            MANUAL_SHUTTER_PRESETS_NS.forEach { shutterNs ->
+                val selected = manualExposureTimeNs == shutterNs
+                VideoSelectPill(
+                    label = manualShutterLabel(shutterNs),
+                    selected = selected,
+                    enabled = controlsEnabled,
+                    onClick = { if (!selected) onSetManualExposureTimeNs(shutterNs) },
+                )
+            }
+        }
+
+        Hint(
+            "Requests only: the camera controller clamps ISO and shutter to " +
+                "this sensor's advertised range, and drops a dimension the " +
+                "camera does not advertise.",
+        )
+    }
+}
+
+/** One label/body + switch row (AE/AF lock), modelling the preview toggle row. */
+@Composable
+private fun ProLockToggleRow(
+    title: String,
+    body: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
     }
 }
 

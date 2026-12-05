@@ -67,6 +67,20 @@ data class PreviewTapFocusRequest(
 )
 
 /**
+ * The phone UI's last manual-exposure request, mirrored for the pro-controls
+ * card's pills. Either dimension is `null` when that dimension was left on
+ * auto (or never requested); both `null` is the auto-exposure request. This
+ * records what the UI last *asked* for — the session-owned `CameraController`
+ * still clamps to the sensor range and may drop a dimension the camera does
+ * not advertise — so it is the screen's request state, not a claim about the
+ * applied picture.
+ */
+data class ManualExposureUiState(
+    val exposureTimeNs: Long?,
+    val sensitivityIso: Int?,
+)
+
+/**
  * The screen's view of the session.
  *
  * It holds no session state of its own: [state] is the service's state, so the
@@ -166,6 +180,23 @@ class PhoneCamViewModel(application: Application) : AndroidViewModel(application
             }
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /**
+     * The last manual-exposure request this view model forwarded (see
+     * [ManualExposureUiState]). Starts fully auto; updated by
+     * [setManualExposure] and the per-dimension convenience setters below,
+     * which the pro-controls card's ISO/shutter pills call.
+     */
+    private val _manualExposure = MutableStateFlow(ManualExposureUiState(null, null))
+    val manualExposure: StateFlow<ManualExposureUiState> = _manualExposure.asStateFlow()
+
+    /** The last AE-lock request forwarded by [setAeLocked]; starts unlocked. */
+    private val _aeLocked = MutableStateFlow(false)
+    val aeLocked: StateFlow<Boolean> = _aeLocked.asStateFlow()
+
+    /** The last AF-lock request forwarded by [setAfLocked]; starts unlocked. */
+    private val _afLocked = MutableStateFlow(false)
+    val afLocked: StateFlow<Boolean> = _afLocked.asStateFlow()
 
     private val _toast = MutableStateFlow<String?>(null)
 
@@ -348,16 +379,35 @@ class PhoneCamViewModel(application: Application) : AndroidViewModel(application
      * [onPreviewTap] above, so no new wire message and no service change is
      * needed to reach the session-owned camera. Either dimension may be
      * `null` (that dimension keeps the HAL's last reported value, clamped
-     * by the controller); both `null` restores auto exposure. No pro-control
-     * widget renders these yet (`CameraControlCard` has no manual/lock
-     * controls) — these functions are the entry points such a control calls,
-     * and the bridge drops-and-logs the command when no session is live.
+     * by the controller); both `null` restores auto exposure. Called by the
+     * pro-controls card (`ProControlsCard` in `CameraControlCard.kt`, wired
+     * in `MainActivity`'s camera screen); the bridge drops-and-logs the
+     * command when no session is live. The request is also recorded in
+     * [manualExposure] first, so the card's pills reflect the last call even
+     * though clamping/applied values remain the controller's to decide.
      */
     fun setManualExposure(exposureTimeNs: Long?, sensitivityIso: Int?) {
+        _manualExposure.value = ManualExposureUiState(exposureTimeNs, sensitivityIso)
         ProControlBridge.dispatch(
             ProControlBridge.Command.SetManualExposure(exposureTimeNs, sensitivityIso),
         )
         Log.i("user set manual exposure on the phone timeNs=$exposureTimeNs iso=$sensitivityIso")
+    }
+
+    /**
+     * Sets only the shutter dimension, preserving the last requested ISO
+     * (recorded in [manualExposure]). The pill row for shutter calls this.
+     */
+    fun setManualExposureTimeNs(exposureTimeNs: Long?) {
+        setManualExposure(exposureTimeNs, _manualExposure.value.sensitivityIso)
+    }
+
+    /**
+     * Sets only the ISO dimension, preserving the last requested shutter
+     * (recorded in [manualExposure]). The pill row for ISO calls this.
+     */
+    fun setManualSensitivityIso(sensitivityIso: Int?) {
+        setManualExposure(_manualExposure.value.exposureTimeNs, sensitivityIso)
     }
 
     /**
@@ -366,6 +416,7 @@ class PhoneCamViewModel(application: Application) : AndroidViewModel(application
      * see [setManualExposure] for the bridge shape.
      */
     fun setAeLocked(locked: Boolean) {
+        _aeLocked.value = locked
         ProControlBridge.dispatch(ProControlBridge.Command.SetAeLocked(locked))
         Log.i("user set AE lock on the phone locked=$locked")
     }
@@ -376,6 +427,7 @@ class PhoneCamViewModel(application: Application) : AndroidViewModel(application
      * see [setManualExposure] for the bridge shape.
      */
     fun setAfLocked(locked: Boolean) {
+        _afLocked.value = locked
         ProControlBridge.dispatch(ProControlBridge.Command.SetAfLocked(locked))
         Log.i("user set AF lock on the phone locked=$locked")
     }
