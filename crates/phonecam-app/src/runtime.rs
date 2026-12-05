@@ -366,6 +366,11 @@ pub struct Runtime {
     ping_nonce_seq: AtomicU64,
     /// Nonce of the most recently transmitted `Ping` packet, validated on `Pong`.
     last_ping_nonce: AtomicU64,
+    /// Desktop-monotonic `now_us()` of the most recent `publish_planes` call.
+    /// The wire audio format carries no timestamp, so the A/V sync estimator
+    /// is fed desktop arrival times for both streams (same `now_us` epoch):
+    /// this value for video, the audio read instant for audio.
+    last_video_publish_us: AtomicI64,
     /// Expiration timestamp (ms) for auto-clearing `state.gesture_action` HUD chip (~2.5s).
     gesture_action_expires_at_ms: AtomicI64,
     /// Whether the desktop window is visible (false when minimized or hidden in tray).
@@ -523,6 +528,7 @@ impl Runtime {
             last_bokeh_status: Mutex::new(None),
             ping_nonce_seq: AtomicU64::new(0),
             last_ping_nonce: AtomicU64::new(0),
+            last_video_publish_us: AtomicI64::new(0),
             gesture_action_expires_at_ms: AtomicI64::new(0),
             window_visible: AtomicBool::new(true),
             has_active_toast: AtomicBool::new(false),
@@ -1752,6 +1758,11 @@ impl Runtime {
         let mut last_published_level: f32 = 0.0;
         let mut last_published_db: f32 = -60.0;
         let mut smoothed_level: f32 = 0.0;
+        // A/V sync estimator state (pure integer EMA, no per-packet allocation).
+        let mut sync_estimator = crate::audio_out::SyncEstimator::new();
+        let mut last_published_sync_ms: Option<i32> = None;
+        let mut last_sync_report_ms: i64 = 0;
+        let mut sync_over_logged = false;
         let mut player: Option<crate::audio_out::WaveOutPlayer> = None;
         let mut active_out_gen: u64 = u64::MAX;
 
@@ -1915,6 +1926,39 @@ impl Runtime {
                             }
                             self.bump_state_version();
                         }
+
+                        // Feed the sync estimator with desktop arrival times:
+                        // the audio wire format is raw PCM with no timestamp,
+                        // so both sides use the shared `now_us` epoch (last
+                        // video publish vs. this audio packet's read instant).
+                        let last_video_us = self.last_video_publish_us.load(Ordering::Relaxed);
+                        if last_video_us > 0 {
+                            let offset_ms = sync_estimator.push(last_video_us, now_us());
+                            if offset_ms.abs() > 80 {
+                                if !sync_over_logged {
+                                    sync_over_logged = true;
+                                    tracing::warn!(
+                                        "audio/video sync offset {offset_ms} ms exceeds \
+                                         80 ms (positive = audio behind video)"
+                                    );
+                                }
+                            } else {
+                                sync_over_logged = false;
+                            }
+                            // Publish only on a >=5 ms change or at most once
+                            // per second, alongside the VU publish cadence.
+                            let sync_changed = last_published_sync_ms
+                                .is_none_or(|prev| (offset_ms - prev).abs() >= 5);
+                            if sync_changed || now.saturating_sub(last_sync_report_ms) >= 1_000 {
+                                last_sync_report_ms = now;
+                                last_published_sync_ms = Some(offset_ms);
+                                {
+                                    let mut state = self.state.lock();
+                                    state.audio_sync_offset_ms = Some(offset_ms);
+                                }
+                                self.bump_state_version();
+                            }
+                        }
                     }
                 }
                 ReadResult::Timeout => {
@@ -1949,6 +1993,7 @@ impl Runtime {
         {
             let mut state = self.state.lock();
             state.audio_level = 0.0;
+            state.audio_sync_offset_ms = None;
         }
         self.bump_state_version();
         tracing::info!("audio channel closed");
@@ -2219,6 +2264,7 @@ impl Runtime {
 
         // Timestamped at the producer, so the interval is the real one.
         let now = now_us();
+        self.last_video_publish_us.store(now, Ordering::Relaxed);
         let previous = self.last_publish_us.swap(now, Ordering::Relaxed);
         if previous != 0 && self.frame_interval_count.load(Ordering::Relaxed) < 4096 {
             let mut intervals = self.frame_intervals_us.lock();
