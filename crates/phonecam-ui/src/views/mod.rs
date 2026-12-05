@@ -597,16 +597,20 @@ impl Render for AppView {
                         )
                     } else {
                         match &self.preview_image {
-                            Some(image) => div()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .child(
-                                    gpui::img(image.clone())
-                                        .w_full()
-                                        .h_full()
-                                        .object_fit(gpui::ObjectFit::Contain),
-                                )
-                                .into_any_element(),
+                            // Display-only portrait handling (F-6): the same
+                            // texture is centre-cropped to 16:9 with a PiP
+                            // inset when narrower than target; the virtual
+                            // camera feed is untouched. Dimensions come from
+                            // the texture itself, so no new state is needed.
+                            Some(image) => {
+                                let (frame_w, frame_h) = if image.frame_count() > 0 {
+                                    let size = image.size(0);
+                                    (u32::from(size.width), u32::from(size.height))
+                                } else {
+                                    (0, 0)
+                                };
+                                preview::portrait_aware_picture(image.clone(), frame_w, frame_h)
+                            }
                             None => preview::preview_waiting_card_with_focus(
                                 self.state.device_name().as_deref(),
                                 Some(&mut focus_ctx),

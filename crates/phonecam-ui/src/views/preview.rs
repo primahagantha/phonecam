@@ -174,6 +174,161 @@ pub fn stage_content(state: &AppState, pairing_selected: usize) -> StageContent 
     }
 }
 
+// --- Portrait-aware main preview + PiP (F-6, display-only) ---
+//
+// DISPLAY-ONLY: nothing here touches the frame sent to the virtual camera.
+// The framebus feed OBS/Zoom receive is unchanged; only how this local
+// preview draws the already-decoded frame changes. Both the main picture
+// and the PiP inset draw the *same* `Arc<gpui::RenderImage>` texture, so
+// there is no second decode (single-decode invariant). No browser/MJPEG
+// server is involved (single native process, no loopback servers).
+
+/// Aspect ratio the portrait main picture is centre-cropped to: 16:9.
+pub(crate) const PREVIEW_TARGET_ASPECT: f32 = 16.0 / 9.0;
+
+/// Sources within this relative distance of the target already count as
+/// "matches the target" and keep the pre-existing fast path (no crop, no PiP).
+const PREVIEW_TARGET_TOLERANCE: f32 = 0.01;
+
+/// A centre crop of the source frame, in source pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CenterCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Centre crop that brings a narrower-than-target source to the 16:9 target
+/// without stretching: full source width, height trimmed symmetrically.
+///
+/// Returns `None` (the fast path: draw exactly as before, no PiP) when the
+/// source is zero-sized or its aspect already matches/exceeds the target
+/// within [`PREVIEW_TARGET_TOLERANCE`]. Decision is purely from the actual
+/// frame dimensions already flowing to the preview; no new state is read.
+pub(crate) fn portrait_center_crop(src_w: u32, src_h: u32) -> Option<CenterCrop> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let src_aspect = src_w as f32 / src_h as f32;
+    if src_aspect >= PREVIEW_TARGET_ASPECT * (1.0 - PREVIEW_TARGET_TOLERANCE) {
+        return None;
+    }
+    // Integer form of `src_w / PREVIEW_TARGET_ASPECT`, clamped to the source.
+    let height = ((src_w as u64 * 9) / 16).min(src_h as u64) as u32;
+    if height == 0 {
+        return None;
+    }
+    Some(CenterCrop {
+        x: 0,
+        y: (src_h - height) / 2,
+        width: src_w,
+        height,
+    })
+}
+
+/// PiP inset size as `(width_frac, height_frac)` of the 16:9 main box.
+///
+/// The inset keeps the full source aspect, so its box aspect equals the
+/// source aspect: `width_frac * TARGET / height_frac == src_aspect`.
+/// Width is capped by `PIP_WIDTH_FRAC` of the main box and height by
+/// `PIP_MAX_HEIGHT_FRAC`, whichever binds first. `None` exactly when
+/// [`portrait_center_crop`] is `None` (single decision source).
+pub(crate) const PIP_WIDTH_FRAC: f32 = 0.22;
+pub(crate) const PIP_MAX_HEIGHT_FRAC: f32 = 0.42;
+
+pub(crate) fn pip_rect_frac(src_w: u32, src_h: u32) -> Option<(f32, f32)> {
+    portrait_center_crop(src_w, src_h)?;
+    let src_aspect = src_w as f32 / src_h as f32;
+    if !src_aspect.is_finite() || src_aspect <= 0.0 {
+        return None;
+    }
+    let mut width_frac = PIP_WIDTH_FRAC;
+    let mut height_frac = width_frac * PREVIEW_TARGET_ASPECT / src_aspect;
+    if height_frac > PIP_MAX_HEIGHT_FRAC {
+        height_frac = PIP_MAX_HEIGHT_FRAC;
+        width_frac = height_frac * src_aspect / PREVIEW_TARGET_ASPECT;
+    }
+    Some((width_frac, height_frac))
+}
+
+/// Draws the live picture for the stage from the frame texture already
+/// installed on the view.
+///
+/// * Source already at/above the 16:9 target (or unknown size): the exact
+///   pre-existing drawing — full frame, `ObjectFit::Contain`, no overlay.
+/// * Narrower (portrait) source: the main picture is centre-cropped to
+///   16:9 and a bottom-right PiP inset re-draws the same texture `Contain`,
+///   i.e. the full frame, at a small proportional size.
+///
+/// The crop itself is GPUI's `ObjectFit::Cover`, which centres the scaled
+/// image in its bounds (cropping the overflow symmetrically) — the same
+/// centre crop [`portrait_center_crop`] computes, with no buffer copy or
+/// offset arithmetic in our code. The bounds are pinned to 16:9 via the
+/// style's `aspect_ratio` so the crop ratio is the target, not whatever
+/// shape the window happens to be.
+pub fn portrait_aware_picture(
+    image: std::sync::Arc<gpui::RenderImage>,
+    src_w: u32,
+    src_h: u32,
+) -> AnyElement {
+    let Some((pip_w, pip_h)) = pip_rect_frac(src_w, src_h) else {
+        // Fast path, unchanged from before this feature.
+        return div()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(
+                gpui::img(image)
+                    .w_full()
+                    .h_full()
+                    .object_fit(gpui::ObjectFit::Contain),
+            )
+            .into_any_element();
+    };
+
+    let main_img = gpui::img(image.clone())
+        .w_full()
+        .h_full()
+        .object_fit(gpui::ObjectFit::Cover);
+    let pip_img = gpui::img(image)
+        .w_full()
+        .h_full()
+        .object_fit(gpui::ObjectFit::Contain);
+
+    let mut main_box = div()
+        .relative()
+        .w_full()
+        .max_w_full()
+        .max_h_full()
+        .rounded(px(Radius::LG))
+        .overflow_hidden()
+        .child(main_img);
+    main_box.style().aspect_ratio = Some(PREVIEW_TARGET_ASPECT);
+
+    let pip = div()
+        .absolute()
+        .right(px(12.0))
+        .bottom(px(12.0))
+        .w(gpui::relative(pip_w))
+        .h(gpui::relative(pip_h))
+        .rounded(px(Radius::SM))
+        .border_1()
+        .border_color(SHELL.border)
+        .bg(SHELL.stage)
+        .overflow_hidden()
+        .child(pip_img);
+
+    div()
+        .flex()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .items_center()
+        .justify_center()
+        .child(main_box.child(pip))
+        .into_any_element()
+}
+
 /// Pulls `host` out of a QR payload without trusting its shape.
 fn network_host(payload: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(payload).ok()?;
@@ -1640,5 +1795,87 @@ mod tests {
         assert_eq!(hud_latency_color(150.0), Status::WARN);
         assert_eq!(hud_latency_color(250.0), Status::WARN);
         assert_eq!(hud_latency_color(260.0), Status::DANGER_TEXT);
+    }
+
+    #[test]
+    fn landscape_at_target_needs_no_crop_or_pip() {
+        // Exact 16:9 and wider: fast path, behaviour unchanged, no PiP.
+        assert_eq!(portrait_center_crop(1920, 1080), None);
+        assert_eq!(portrait_center_crop(1280, 720), None);
+        assert_eq!(portrait_center_crop(2560, 1080), None);
+        // Within 1% of the target also counts as matching.
+        assert_eq!(portrait_center_crop(1770, 1000), None);
+        assert_eq!(pip_rect_frac(1920, 1080), None);
+        assert_eq!(pip_rect_frac(1280, 720), None);
+    }
+
+    #[test]
+    fn portrait_crop_is_centred_and_hits_the_target_aspect() {
+        // 720x1280 (9:16): full width, 720*9/16 = 405, y = (1280-405)/2 = 437.
+        let crop = portrait_center_crop(720, 1280).expect("portrait must crop");
+        assert_eq!(
+            crop,
+            CenterCrop {
+                x: 0,
+                y: 437,
+                width: 720,
+                height: 405
+            }
+        );
+        let aspect = crop.width as f32 / crop.height as f32;
+        assert!((aspect - PREVIEW_TARGET_ASPECT).abs() < 0.01);
+        // Square also crops (ratio < target); 1700x1000 is just under target.
+        assert_eq!(
+            portrait_center_crop(1000, 1000),
+            Some(CenterCrop {
+                x: 0,
+                y: 219,
+                width: 1000,
+                height: 562
+            })
+        );
+        assert!(portrait_center_crop(1700, 1000).is_some());
+    }
+
+    #[test]
+    fn crop_and_pip_reject_unknown_sizes() {
+        assert_eq!(portrait_center_crop(0, 1080), None);
+        assert_eq!(portrait_center_crop(1920, 0), None);
+        assert_eq!(pip_rect_frac(0, 0), None);
+    }
+
+    #[test]
+    fn pip_rect_preserves_the_full_frame_aspect_within_caps() {
+        // Tall portrait: height cap binds (0.42), width follows the aspect.
+        let (w, h) = pip_rect_frac(720, 1280).expect("portrait must have a PiP");
+        assert!((h - PIP_MAX_HEIGHT_FRAC).abs() < 1e-6, "h={h}");
+        let pip_aspect = w * PREVIEW_TARGET_ASPECT / h;
+        assert!(
+            (pip_aspect - 720.0 / 1280.0).abs() < 1e-5,
+            "aspect={pip_aspect}"
+        );
+        assert!(w < PIP_WIDTH_FRAC && w > 0.0);
+
+        // Square: width binds (0.22), height follows the aspect, under cap.
+        let (w, h) = pip_rect_frac(1000, 1000).expect("square must have a PiP");
+        assert!((w - PIP_WIDTH_FRAC).abs() < 1e-6, "w={w}");
+        assert!(
+            (h - PIP_WIDTH_FRAC * PREVIEW_TARGET_ASPECT).abs() < 1e-6,
+            "h={h}"
+        );
+        assert!(h <= PIP_MAX_HEIGHT_FRAC);
+    }
+
+    fn tiny_render_image(w: u32, h: u32) -> std::sync::Arc<gpui::RenderImage> {
+        let buffer = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 255]));
+        std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)]))
+    }
+
+    #[test]
+    fn portrait_aware_picture_renders_both_paths_without_panicking() {
+        // Portrait path (crop + PiP) and fast path (plain Contain).
+        let _portrait = portrait_aware_picture(tiny_render_image(720, 1280), 720, 1280);
+        let _landscape = portrait_aware_picture(tiny_render_image(1280, 720), 1280, 720);
+        let _unknown = portrait_aware_picture(tiny_render_image(640, 480), 0, 0);
     }
 }
