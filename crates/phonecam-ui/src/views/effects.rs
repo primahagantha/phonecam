@@ -84,6 +84,7 @@ pub enum SideEffect {
     SelectPairingNetwork(usize),
     CopyPairingPayload,
     CheckForUpdates,
+    RunVcamDiagnostics,
     OpenUpdateUrl(String),
     OpenExternalUrl(String),
 }
@@ -202,6 +203,13 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn vcam_diagnostic_effect_queues_and_drains() {
+        drain_effects();
+        push_effect(SideEffect::RunVcamDiagnostics);
+        assert_eq!(drain_effects(), vec![SideEffect::RunVcamDiagnostics]);
     }
 
     #[test]

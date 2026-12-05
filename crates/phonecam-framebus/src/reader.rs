@@ -40,6 +40,27 @@ pub struct FrameSnapshot {
     pub rotation: u32,
 }
 
+/// Diagnostic header fields a plain [`FrameSnapshot`] does not carry: the raw
+/// seqlock counter, the raw state discriminant, the frame capacity, and the
+/// reader count. Read back by the one-click virtual camera diagnostic so it
+/// can report the framebus honestly (including a writer caught mid-publish)
+/// without touching the 68-byte header contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderSnapshot {
+    pub width: u32,
+    pub height: u32,
+    pub capacity: u32,
+    pub pts_us: u64,
+    pub frame_index: u64,
+    /// The `state` field exactly as stored (0=waiting/uninitialized, 1=live,
+    /// 2=stale, 3=disconnected); unknown values are kept, not collapsed.
+    pub state_raw: u32,
+    /// Seqlock counter: even means no write was in progress when read.
+    pub seq: u32,
+    /// Readers counter as stored; written only by readers, reported as-is.
+    pub readers: u32,
+}
+
 /// A reader attached to the shared-memory frame buffer.
 pub struct FrameReader {
     inner: imp::Inner,
@@ -93,6 +114,25 @@ impl FrameReader {
     /// Returns `Some(snapshot)` on success, or `None` if buffer is invalid.
     pub fn read(&mut self, out: &mut Vec<u8>) -> Option<FrameSnapshot> {
         self.inner.read(out)
+    }
+
+    /// The current seqlock counter (odd means a write is in progress).
+    pub fn seq(&self) -> u32 {
+        self.inner.seq()
+    }
+
+    /// The readers counter exactly as stored in the header.
+    pub fn readers(&self) -> u32 {
+        self.inner.readers()
+    }
+
+    /// Reads the diagnostic header fields (seq, raw state, capacity, readers)
+    /// under the seqlock. Purely a read: nothing is written back, and the
+    /// header layout is unchanged. If the writer stays mid-publish across
+    /// every retry, the last fields read are returned with their odd `seq`
+    /// so the caller can say so honestly instead of inventing a stable one.
+    pub fn header_snapshot(&self) -> HeaderSnapshot {
+        self.inner.header_snapshot()
     }
 }
 
@@ -456,6 +496,48 @@ mod imp {
             self.last_good
         }
 
+        pub fn seq(&self) -> u32 {
+            unsafe { std::ptr::read_unaligned(self.base.add(OFF_SEQ) as *const u32) }
+        }
+
+        pub fn readers(&self) -> u32 {
+            unsafe { std::ptr::read_unaligned(self.base.add(OFF_READERS) as *const u32) }
+        }
+
+        fn read_header_fields(&self) -> HeaderSnapshot {
+            unsafe {
+                let snapshot = self.read_snapshot_fields();
+                HeaderSnapshot {
+                    width: snapshot.width,
+                    height: snapshot.height,
+                    capacity: std::ptr::read_unaligned(self.base.add(OFF_CAPACITY) as *const u32),
+                    pts_us: snapshot.pts_us,
+                    frame_index: snapshot.frame_index,
+                    state_raw: std::ptr::read_unaligned(self.base.add(OFF_STATE) as *const u32),
+                    seq: self.seq(),
+                    readers: self.readers(),
+                }
+            }
+        }
+
+        pub fn header_snapshot(&self) -> HeaderSnapshot {
+            let seq = unsafe { &*(self.base.add(OFF_SEQ) as *const AtomicU32) };
+            let mut last = self.read_header_fields();
+            for _ in 0..4 {
+                let before = seq.load(Ordering::Acquire);
+                if before & 1 != 0 {
+                    continue;
+                }
+                last = self.read_header_fields();
+                let after = seq.load(Ordering::Acquire);
+                if before == after {
+                    last.seq = before;
+                    return last;
+                }
+            }
+            last
+        }
+
         pub fn read(&mut self, out: &mut Vec<u8>) -> Option<FrameSnapshot> {
             let capacity =
                 unsafe { std::ptr::read_unaligned(self.base.add(OFF_CAPACITY) as *const u32) }
@@ -559,6 +641,24 @@ mod imp {
         }
         pub fn peek(&self) -> Option<FrameSnapshot> {
             None
+        }
+        pub fn seq(&self) -> u32 {
+            0
+        }
+        pub fn readers(&self) -> u32 {
+            0
+        }
+        pub fn header_snapshot(&self) -> HeaderSnapshot {
+            HeaderSnapshot {
+                width: 0,
+                height: 0,
+                capacity: 0,
+                pts_us: 0,
+                frame_index: 0,
+                state_raw: 0,
+                seq: 0,
+                readers: 0,
+            }
         }
         pub fn read(&mut self, _out: &mut Vec<u8>) -> Option<FrameSnapshot> {
             None
@@ -695,6 +795,87 @@ mod tests {
         assert_eq!(writer.reader_count(), 0);
 
         drop(writer);
+        let _ = std::fs::remove_file(test_path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn header_snapshot_reports_seq_state_and_readers() {
+        let temp_dir = std::env::temp_dir();
+        let unique = format!(
+            "phonecam-header-snapshot-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let test_path = temp_dir.join(unique);
+        let test_path_str = test_path.to_string_lossy().to_string();
+
+        let (w, h) = (64u32, 48u32);
+        let mut writer = crate::FrameWriter::open_at(&test_path_str, w, h).unwrap();
+        let capacity = crate::nv12_size(w, h) as usize;
+        let frame_data = vec![7u8; capacity];
+        writer
+            .publish(&frame_data, 5_000, FrameState::Live)
+            .unwrap();
+
+        let reader = FrameReader::open(&test_path_str).unwrap();
+        let first = reader.header_snapshot();
+        let second = reader.header_snapshot();
+
+        assert_eq!(first.width, w);
+        assert_eq!(first.height, h);
+        assert_eq!(first.capacity as usize, capacity);
+        assert_eq!(first.frame_index, 1);
+        assert_eq!(first.state_raw, FrameState::Live as u32);
+        assert_eq!(first.seq % 2, 0, "seq must be even outside a publish");
+        assert_eq!(first.seq, second.seq, "seq must be stable with no writer");
+        assert_eq!(reader.seq(), first.seq);
+        assert_eq!(first.readers, writer.reader_count());
+        assert_eq!(reader.readers(), first.readers);
+
+        // A disconnected publish is reported as itself, not collapsed to a
+        // generic state: the diagnostic must tell Live and Disconnected apart.
+        drop(reader);
+        writer
+            .publish(&frame_data, 6_000, FrameState::Disconnected)
+            .unwrap();
+        let reader = FrameReader::open(&test_path_str).unwrap();
+        let snapshot = reader.header_snapshot();
+        assert_eq!(snapshot.state_raw, FrameState::Disconnected as u32);
+        assert_eq!(snapshot.frame_index, 2);
+
+        drop(reader);
+        drop(writer);
+        let _ = std::fs::remove_file(test_path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reader_open_rejects_a_garbage_header() {
+        let temp_dir = std::env::temp_dir();
+        let unique = format!(
+            "phonecam-garbage-header-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let test_path = temp_dir.join(unique);
+        std::fs::write(&test_path, vec![0xABu8; 256]).unwrap();
+        let test_path_str = test_path.to_string_lossy().to_string();
+
+        assert!(
+            matches!(
+                FrameReader::open(&test_path_str),
+                Err(ReaderError::BadHeader)
+            ),
+            "garbage bytes must be a bad header, not a readable framebus"
+        );
+
         let _ = std::fs::remove_file(test_path);
     }
 }

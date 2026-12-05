@@ -801,6 +801,7 @@ fn apply_effect(
             runtime.bump_state_version();
         }
         SideEffect::CheckForUpdates => runtime.check_for_updates(),
+        SideEffect::RunVcamDiagnostics => runtime.run_vcam_diagnostics(),
         SideEffect::OpenUpdateUrl(url) => runtime.open_update_url(&url),
         SideEffect::OpenExternalUrl(url) => runtime.open_external_url(&url),
     }
