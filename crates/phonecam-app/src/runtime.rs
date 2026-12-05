@@ -384,6 +384,20 @@ pub struct Runtime {
     usb_connecting: AtomicBool,
     /// Last USB serial auto-connected during the current plug-in session.
     last_auto_usb_serial: Mutex<Option<String>>,
+    /// Latest device list pushed by the persistent ADB `track-devices`
+    /// connection. `None` until the first push arrives (or while no track
+    /// connection has ever been established) — the only state in which
+    /// `poll_usb` may fall back to the `adb devices` subprocess.
+    pub tracked_devices: Mutex<Option<Vec<crate::adb::AdbDevice>>>,
+    /// Whether the track-devices reader thread is currently spawned.
+    track_devices_started: AtomicBool,
+    /// Latched while the subprocess fallback is in use, so the fallback is
+    /// logged once per episode instead of on every 2s poll.
+    track_fallback_logged: AtomicBool,
+    /// Last reverse-tunnel check, keyed by (serial, device list): `poll_usb`
+    /// reuses it while the list is unchanged instead of spawning
+    /// `adb reverse --list` on every poll. Invalidated by connect/disconnect.
+    forwarding_cache: Mutex<Option<(String, Vec<crate::adb::AdbDevice>, bool)>>,
 }
 
 impl Runtime {
@@ -500,6 +514,10 @@ impl Runtime {
             placeholder_published: AtomicBool::new(false),
             usb_connecting: AtomicBool::new(false),
             last_auto_usb_serial: Mutex::new(None),
+            tracked_devices: Mutex::new(None),
+            track_devices_started: AtomicBool::new(false),
+            track_fallback_logged: AtomicBool::new(false),
+            forwarding_cache: Mutex::new(None),
         })
     }
 
@@ -2561,7 +2579,10 @@ impl Runtime {
                     runtime.broadcast_beacon();
                 }
 
-                // --- live USB polling every 2 ticks when adb is located
+                // --- live USB polling every 2 ticks when adb is located.
+                // With track-devices connected this only re-reads the pushed
+                // cache (the push itself calls `poll_usb` immediately); the
+                // subprocess path runs only while no push has ever arrived.
                 if tick_count % 2 == 0 && runtime.adb.lock().is_some() {
                     runtime.poll_usb();
                 }
@@ -4064,6 +4085,17 @@ pub fn local_ipv4_addresses() -> Vec<String> {
     addresses
 }
 
+/// How long a successful adapter enumeration is reused. The beacon path asks
+/// every second (`BEACON_INTERVAL_MS`); adapter changes (Wi-Fi switch, cable)
+/// are picked up within this bound instead of re-running the Win32 syscall
+/// on every call. Failed/empty enumerations are never cached, so a machine
+/// whose adapters appear late is retried on the next call.
+#[cfg(windows)]
+const ADAPTER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(windows)]
+static ADAPTER_CACHE: Mutex<Option<(std::time::Instant, Vec<String>)>> = Mutex::new(None);
+
 #[cfg(windows)]
 fn windows_addresses() -> Vec<String> {
     use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
@@ -4073,6 +4105,12 @@ fn windows_addresses() -> Vec<String> {
         GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    if let Some((at, addresses)) = ADAPTER_CACHE.lock().as_ref() {
+        if at.elapsed() < ADAPTER_CACHE_TTL {
+            return addresses.clone();
+        }
+    }
 
     /// Adapter descriptions that are never reachable from a phone.
     ///
@@ -4173,6 +4211,9 @@ fn windows_addresses() -> Vec<String> {
         current = adapter.Next;
     }
 
+    if !out.is_empty() {
+        *ADAPTER_CACHE.lock() = Some((std::time::Instant::now(), out.clone()));
+    }
     out
 }
 
@@ -4223,6 +4264,96 @@ impl Runtime {
         }
     }
 
+    /// Starts the persistent ADB `track-devices` reader, once.
+    ///
+    /// The reader thread owns one TCP connection to the local ADB server:
+    /// the server pushes the device list on every change, so steady-state
+    /// USB detection involves no `adb.exe` spawns and no 2s polling
+    /// latency. Each push is applied through `poll_usb`, the same path the
+    /// subprocess poll used, so `usb.available` (a phone is listed) and
+    /// `usb.adbAvailable` (the tools were located) keep their existing
+    /// meanings — `sync_usb_state` derives the second from the located
+    /// handle, never from the pushed list.
+    fn spawn_track_devices(&self) {
+        if self
+            .track_devices_started
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let Some(runtime) = self.self_weak.upgrade() else {
+            self.track_devices_started.store(false, Ordering::Relaxed);
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("phonecam-adb-track".to_string())
+            .spawn(move || {
+                runtime.run_track_devices();
+                runtime
+                    .track_devices_started
+                    .store(false, Ordering::Relaxed);
+            });
+        if spawned.is_err() {
+            self.track_devices_started.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn run_track_devices(&self) {
+        let mut established = false;
+        let mut outage_warned = false;
+        while self.running.load(Ordering::Relaxed) {
+            match crate::adb::TrackDevices::connect() {
+                Ok(mut track) => {
+                    established = true;
+                    outage_warned = false;
+                    tracing::info!(
+                        "adb track-devices connected; USB device updates are push-based"
+                    );
+                    loop {
+                        if !self.running.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        match track.next_update() {
+                            Ok(devices) => {
+                                *self.tracked_devices.lock() = Some(devices);
+                                self.poll_usb();
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    "adb track-devices connection lost ({error}); reconnecting, keeping last known device list"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    if !outage_warned {
+                        outage_warned = true;
+                        if !established {
+                            // Server unreachable at connect: the one case where
+                            // `poll_usb` falls back to the subprocess, logged
+                            // there once per episode. Retrying this
+                            // process-free connect keeps the fallback window
+                            // bounded to the outage instead of the app's
+                            // lifetime (a later `adb devices` poll may be what
+                            // starts the server).
+                            tracing::warn!(
+                                "adb server unreachable for track-devices ({error}); subprocess fallback until it connects"
+                            );
+                        } else {
+                            tracing::warn!(
+                                "adb track-devices reconnect failed ({error}); retrying"
+                            );
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2_000));
+                }
+            }
+        }
+    }
+
     /// Locates adb, once, and remembers why it failed if it did.
     ///
     /// Called at startup and again by `refresh_usb`, because a developer build can
@@ -4239,32 +4370,68 @@ impl Runtime {
                 tracing::info!("adb found at {}", adb.path().display());
                 *self.adb.lock() = Some(adb);
                 *self.adb_error.lock() = None;
+                self.spawn_track_devices();
                 self.poll_usb();
             }
             Err(error) => {
                 tracing::warn!("{error}");
                 *self.adb.lock() = None;
                 *self.adb_error.lock() = Some(error);
+                *self.tracked_devices.lock() = None;
                 self.sync_usb_state(Vec::new(), false);
             }
         }
     }
 
     /// Reads the cable state and publishes it.
+    ///
+    /// Steady state is push-based: the track-devices thread owns the ADB
+    /// server connection and applies every list change by calling this
+    /// method with the pushed list already cached. The `adb devices`
+    /// subprocess below is only the fallback for while that connection has
+    /// never been established (server unreachable at connect), and the
+    /// fallback is logged once per episode.
     pub fn poll_usb(&self) {
         let adb = self.adb.lock().clone();
-        let devices = match adb.as_ref() {
-            Some(adb) => match adb.devices() {
-                Ok(devices) => {
-                    *self.adb_error.lock() = None;
-                    devices
+        let tracked = if adb.is_some() {
+            self.tracked_devices.lock().clone()
+        } else {
+            None
+        };
+        let devices = match tracked {
+            Some(devices) => {
+                self.track_fallback_logged.store(false, Ordering::Relaxed);
+                *self.adb_error.lock() = None;
+                devices
+            }
+            None => {
+                if adb.is_some()
+                    && self
+                        .track_fallback_logged
+                        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    tracing::warn!(
+                        "adb track-devices unavailable; falling back to subprocess `adb devices -l` polling"
+                    );
+                    self.log_info(
+                        "USB device tracking fallback: polling `adb devices` (ADB server not reachable for track-devices)",
+                    );
                 }
-                Err(error) => {
-                    *self.adb_error.lock() = Some(error);
-                    Vec::new()
+                match adb.as_ref() {
+                    Some(adb) => match adb.devices() {
+                        Ok(devices) => {
+                            *self.adb_error.lock() = None;
+                            devices
+                        }
+                        Err(error) => {
+                            *self.adb_error.lock() = Some(error);
+                            Vec::new()
+                        }
+                    },
+                    None => Vec::new(),
                 }
-            },
-            None => Vec::new(),
+            }
         };
 
         let target_serial = {
@@ -4289,13 +4456,29 @@ impl Runtime {
         };
 
         let port = self.service_port();
-        let forwarding = target_serial
-            .as_deref()
-            .and_then(|serial| {
-                adb.as_ref()
+        // Reuse the last `reverse --list` answer while the device list and
+        // target serial are unchanged; connect/disconnect invalidate it.
+        // Without this, every 2s poll spawns another adb subprocess just to
+        // re-ask a question whose inputs did not move.
+        let forwarding = target_serial.as_deref().is_some_and(|serial| {
+            let cached = {
+                let cache = self.forwarding_cache.lock();
+                cache
+                    .as_ref()
+                    .filter(|(cached_serial, cached_devices, _)| {
+                        cached_serial == serial && *cached_devices == devices
+                    })
+                    .map(|(_, _, value)| *value)
+            };
+            cached.unwrap_or_else(|| {
+                let value = adb
+                    .as_ref()
                     .map(|adb| adb.is_reverse_active(port, Some(serial)))
+                    .unwrap_or(false);
+                *self.forwarding_cache.lock() = Some((serial.to_string(), devices.clone(), value));
+                value
             })
-            .unwrap_or(false);
+        });
 
         let auto_usb_serial = devices
             .iter()
@@ -4697,6 +4880,7 @@ impl Runtime {
             }
         }
 
+        *self.forwarding_cache.lock() = None;
         self.poll_usb();
         self.broadcast_state();
     }
@@ -5065,6 +5249,7 @@ impl Runtime {
                 self.log_info("cable tunnel closed");
             }
         }
+        *self.forwarding_cache.lock() = None;
         self.poll_usb();
         self.broadcast_state();
     }
