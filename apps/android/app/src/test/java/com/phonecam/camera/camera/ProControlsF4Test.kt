@@ -114,4 +114,115 @@ class ProControlsF4Test {
         assertNull(isoSurvives?.exposureTimeNs)
         assertEquals(200, isoSurvives?.sensitivityIso)
     }
+
+    // ------------------------------------------------------- tap-to-focus --
+
+    private fun tapRect(
+        u: Float,
+        v: Float,
+        mirror: Boolean = false,
+        displayRotation: Int = 0,
+        sensorOrientation: Int = 90,
+        frame: SensorMeteringRect = SensorMeteringRect(0, 0, 4000, 3000),
+        active: SensorMeteringRect = SensorMeteringRect(0, 0, 4000, 3000),
+    ): SensorMeteringRect = CameraController.tapNormalizedToSensorRect(
+        tapU = u,
+        tapV = v,
+        mirror = mirror,
+        displayRotationDegrees = displayRotation,
+        sensorOrientationDegrees = sensorOrientation,
+        frameLeft = frame.left,
+        frameTop = frame.top,
+        frameRight = frame.right,
+        frameBottom = frame.bottom,
+        activeLeft = active.left,
+        activeTop = active.top,
+        activeRight = active.right,
+        activeBottom = active.bottom,
+    )
+
+    @Test
+    fun `quarter turns round to nearest clockwise quarter`() {
+        assertEquals(0, CameraController.quarterTurnsClockwise(0))
+        assertEquals(1, CameraController.quarterTurnsClockwise(90))
+        assertEquals(2, CameraController.quarterTurnsClockwise(180))
+        assertEquals(3, CameraController.quarterTurnsClockwise(270))
+        assertEquals(3, CameraController.quarterTurnsClockwise(-90))
+        assertEquals(1, CameraController.quarterTurnsClockwise(-270))
+        assertEquals(1, CameraController.quarterTurnsClockwise(450))
+        assertEquals(0, CameraController.quarterTurnsClockwise(359))
+    }
+
+    @Test
+    fun `center tap maps to the frame center under every rotation`() {
+        for (display in listOf(0, 90, 180, 270)) {
+            for (sensor in listOf(0, 90, 180, 270)) {
+                for (mirror in listOf(false, true)) {
+                    val rect = tapRect(0.5f, 0.5f, mirror, display, sensor)
+                    assertEquals("display=$display sensor=$sensor mirror=$mirror", 1600, rect.left)
+                    assertEquals("display=$display sensor=$sensor mirror=$mirror", 1200, rect.top)
+                    assertEquals(2400, rect.right)
+                    assertEquals(1800, rect.bottom)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `portrait rear tap corners map through sensor orientation 90`() {
+        // Displayed top-left is the sensor's bottom-left when the platform
+        // rotates the landscape sensor buffer 90 CW into portrait.
+        val topLeft = tapRect(0f, 0f, displayRotation = 0, sensorOrientation = 90)
+        assertEquals(SensorMeteringRect(0, 2400, 800, 3000), topLeft)
+
+        val bottomRight = tapRect(1f, 1f, displayRotation = 0, sensorOrientation = 90)
+        assertEquals(SensorMeteringRect(3200, 0, 4000, 600), bottomRight)
+    }
+
+    @Test
+    fun `landscape display rotation composes with sensor orientation`() {
+        // Holding the phone rotated 90: displayed top-left lands on the
+        // sensor top-left for a 90-degree rear sensor.
+        val rect = tapRect(0f, 0f, displayRotation = 90, sensorOrientation = 90)
+        assertEquals(SensorMeteringRect(0, 0, 800, 600), rect)
+    }
+
+    @Test
+    fun `front camera mirror flips the tap before rotation`() {
+        // Front sensor (270), mirrored preview, tap at displayed top-left:
+        // mirror moves it to the right edge, then -270 rotation lands it on
+        // the sensor bottom-right corner.
+        val rect = tapRect(0f, 0f, mirror = true, displayRotation = 0, sensorOrientation = 270)
+        assertEquals(SensorMeteringRect(3200, 2400, 4000, 3000), rect)
+    }
+
+    @Test
+    fun `tap inside a crop frame is offset by the crop origin`() {
+        val crop = SensorMeteringRect(1000, 500, 3000, 2000)
+        val rect = tapRect(0.5f, 0.5f, frame = crop)
+        assertEquals(SensorMeteringRect(1800, 1100, 2200, 1400), rect)
+    }
+
+    @Test
+    fun `tap rects stay even-aligned and inside the active array`() {
+        val taps = listOf(0f to 0f, 1f to 0f, 0f to 1f, 1f to 1f, 0.37f to 0.73f, -0.5f to 2f)
+        for ((u, v) in taps) {
+            for (display in listOf(0, 90, 180, 270)) {
+                for (sensor in listOf(0, 90, 180, 270)) {
+                    val rect = tapRect(u, v, mirror = display == 180, displayRotation = display, sensorOrientation = sensor)
+                    val ctx = "tap=($u,$v) display=$display sensor=$sensor rect=$rect"
+                    assertTrue(ctx, rect.left >= 0 && rect.top >= 0)
+                    assertTrue(ctx, rect.right <= 4000 && rect.bottom <= 3000)
+                    assertTrue(ctx, rect.width >= 2 && rect.height >= 2)
+                    assertEquals(ctx, 0, rect.width % 2)
+                    assertEquals(ctx, 0, rect.height % 2)
+                    assertEquals(ctx, 0, rect.left % 2)
+                    assertEquals(ctx, 0, rect.top % 2)
+                }
+            }
+        }
+        // Non-finite taps fall back to the frame center instead of propagating NaN.
+        val nanRect = tapRect(Float.NaN, Float.NaN)
+        assertEquals(SensorMeteringRect(1600, 1200, 2400, 1800), nanRect)
+    }
 }

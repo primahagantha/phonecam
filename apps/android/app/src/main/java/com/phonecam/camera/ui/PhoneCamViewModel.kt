@@ -51,6 +51,20 @@ data class IdentitySnapshot(
 )
 
 /**
+ * A tap on the preview stage, normalized (0..1) in the displayed frame,
+ * plus the display rotation / mirror state at tap time. The camera layer
+ * converts this to sensor metering coordinates
+ * (`CameraController.focusAtPreviewTap`); the stage ratio follows the
+ * active stream, so no aspect ratio is baked in here.
+ */
+data class PreviewTapFocusRequest(
+    val u: Float,
+    val v: Float,
+    val displayRotationDegrees: Int,
+    val mirror: Boolean,
+)
+
+/**
  * The screen's view of the session.
  *
  * It holds no session state of its own: [state] is the service's state, so the
@@ -292,6 +306,32 @@ class PhoneCamViewModel(application: Application) : AndroidViewModel(application
      */
     fun setPreviewSurface(surface: android.view.Surface?) {
         CameraStreamService.previewSurface(surface)
+    }
+
+    private val _previewTapFocus = MutableStateFlow<PreviewTapFocusRequest?>(null)
+
+    /**
+     * The latest tap-to-focus request from the preview stage.
+     *
+     * The stage reports normalized coordinates only; converting them to
+     * sensor metering regions needs the active camera's characteristics
+     * (active array, crop, sensor orientation, region limits), which the
+     * session-owned `CameraController` holds. This flow is the handoff
+     * point for that bridge — the same shape as the static
+     * `CameraStreamService.previewSurface` handoff above, which this change
+     * does not extend because the service/session files are owned elsewhere.
+     */
+    val previewTapFocus: StateFlow<PreviewTapFocusRequest?> = _previewTapFocus.asStateFlow()
+
+    /** Records a preview tap (normalized u/v, display rotation, mirror). */
+    fun onPreviewTap(u: Float, v: Float, displayRotationDegrees: Int, mirror: Boolean) {
+        _previewTapFocus.value = PreviewTapFocusRequest(
+            u = u,
+            v = v,
+            displayRotationDegrees = displayRotationDegrees,
+            mirror = mirror,
+        )
+        Log.i("preview tap-to-focus u=$u v=$v displayRotation=$displayRotationDegrees mirror=$mirror")
     }
 
     fun stopSession() {

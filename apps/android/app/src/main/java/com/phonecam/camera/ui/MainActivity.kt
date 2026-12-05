@@ -451,6 +451,7 @@ private fun PhoneCamScreen(viewModel: PhoneCamViewModel) {
                 previewEnabled = previewEnabled,
                 onPreviewEnabled = { enabled -> viewModel.setPreviewEnabled(enabled) },
                 onEnableBlackout = enableBlackout,
+                onPreviewTap = { u, v, rotation, mirror -> viewModel.onPreviewTap(u, v, rotation, mirror) },
             )
 
             ScreenDestination.Camera -> CameraScreen(
@@ -851,6 +852,7 @@ private fun StatusScreen(
     previewEnabled: Boolean,
     onPreviewEnabled: (Boolean) -> Unit,
     onEnableBlackout: () -> Unit,
+    onPreviewTap: (Float, Float, Int, Boolean) -> Unit = { _, _, _, _ -> },
 ) {
     val showStreamPanel = cameraGranted && state.phase == SessionState.Phase.STREAMING
 
@@ -877,6 +879,7 @@ private fun StatusScreen(
                     onSurfaceAvailable = onSurfaceAvailable,
                     onPreviewEnabled = onPreviewEnabled,
                     onEnableBlackout = onEnableBlackout,
+                    onPreviewTap = onPreviewTap,
                 )
             }
             Column(
@@ -944,6 +947,7 @@ private fun StatusScreen(
                     onSurfaceAvailable = onSurfaceAvailable,
                     onPreviewEnabled = onPreviewEnabled,
                     onEnableBlackout = onEnableBlackout,
+                    onPreviewTap = onPreviewTap,
                 )
             }
 
@@ -974,6 +978,7 @@ private fun StreamPreviewOrSaving(
     onPreviewEnabled: (Boolean) -> Unit,
     onEnableBlackout: () -> Unit,
     modifier: Modifier = Modifier,
+    onPreviewTap: ((Float, Float, Int, Boolean) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
@@ -1023,6 +1028,9 @@ private fun StreamPreviewOrSaving(
             orientationDegrees = sensorOrientation,
             displayRotationDegrees = displayRotation,
             scaleMode = PreviewScaleMode.FitCenter,
+            onPreviewTap = onPreviewTap?.let { handler ->
+                { u, v -> handler(u, v, displayRotation, state.mirror) }
+            },
             overlay = {
                 // Minimal semi-transparent studio controls anchored cleanly at bottom-right
                 // so the top center of the frame stays completely unobstructed.

@@ -7,6 +7,7 @@ import android.view.Surface
 import android.view.TextureView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.aspectRatio
@@ -17,6 +18,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -98,6 +100,13 @@ fun CameraPreview(
     displayRotationDegrees: Int = 0,
     /** Scale mode inside the TextureView. Defaults to FitCenter on obsidian stage. */
     scaleMode: PreviewScaleMode = PreviewScaleMode.FitCenter,
+    /**
+     * Tap-to-focus: receives the tap as normalized `(u, v)` in 0..1 within
+     * this stage. The stage ratio follows the active stream, so the
+     * normalized coordinates always describe the displayed frame (never a
+     * hardcoded 16:9). Null (the default) leaves taps inert.
+     */
+    onPreviewTap: ((Float, Float) -> Unit)? = null,
     /** Optional compact overlay anchored inside the stage bounds. */
     overlay: @Composable BoxScope.() -> Unit = {},
 ) {
@@ -150,7 +159,21 @@ fun CameraPreview(
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, PhoneCamShapes.Stage)
     }
 
-    Box(modifier = stageModifier) {
+    val tapModifier = if (onPreviewTap != null) {
+        Modifier.pointerInput(onPreviewTap) {
+            detectTapGestures { offset ->
+                val w = size.width
+                val h = size.height
+                if (w > 0 && h > 0) {
+                    onPreviewTap(offset.x / w, offset.y / h)
+                }
+            }
+        }
+    } else {
+        Modifier
+    }
+
+    Box(modifier = stageModifier.then(tapModifier)) {
         AndroidView(
             modifier = Modifier.matchParentSize(),
             factory = { viewContext ->

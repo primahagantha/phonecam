@@ -12,6 +12,7 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
@@ -62,6 +63,24 @@ data class ManualExposureValues(
     val exposureTimeNs: Long?,
     val sensitivityIso: Int?,
 )
+
+/**
+ * A metering rectangle in sensor active-array coordinates, right/bottom
+ * exclusive. Plain ints (not `android.graphics.Rect`) so the tap geometry
+ * is unit-testable on the JVM.
+ */
+data class SensorMeteringRect(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+) {
+    val width: Int get() = right - left
+    val height: Int get() = bottom - top
+
+    fun toMeteringRectangle(): MeteringRectangle =
+        MeteringRectangle(left, top, width, height, MeteringRectangle.METERING_WEIGHT_MAX)
+}
 
 /**
  * Camera2 capture into a Surface.
@@ -176,6 +195,13 @@ class CameraController(private val context: Context) {
 
     @Volatile
     private var afLocked = false
+
+    /** Tap-to-focus metering regions in sensor coordinates, kept across rebuilds. */
+    @Volatile
+    private var tapAfRegion: SensorMeteringRect? = null
+
+    @Volatile
+    private var tapAeRegion: SensorMeteringRect? = null
 
     /** Latest focus distance / exposure / sensitivity reported by the HAL. */
     @Volatile
@@ -875,6 +901,11 @@ class CameraController(private val context: Context) {
                         set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
                     }
                 }
+                // Tap-to-focus metering areas survive session rebuilds. With
+                // a manual focus distance the AF region is inert (AF OFF)
+                // and the AE region still meters that area under auto AE.
+                tapAfRegion?.let { set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it.toMeteringRectangle())) }
+                tapAeRegion?.let { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it.toMeteringRectangle())) }
                 set(
                     CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                     // A floor below the target, not a lock at it.
@@ -1326,6 +1357,100 @@ class CameraController(private val context: Context) {
     }
 
     /**
+     * Focuses (and meters exposure) at a normalized preview tap.
+     *
+     * [tapU]/[tapV] are 0..1 within the displayed preview stage, whose
+     * aspect ratio follows the active stream (see `CameraPreview`), so no
+     * ratio is hardcoded here. The tap is converted through the same
+     * rotation model the preview transform uses (mirror, then undo the
+     * display rotation, then undo `SENSOR_ORIENTATION`) into sensor
+     * active-array coordinates — see [tapNormalizedToSensorRect].
+     *
+     * The displayed field of view ("frame") is the explicit
+     * `SCALER_CROP_REGION` when zoom uses one; under `CONTROL_ZOOM_RATIO`
+     * (API 30+) metering coordinates represent the zoomed field of view
+     * over the active array, so the frame is the active array itself;
+     * otherwise a computed center crop for the current zoom.
+     *
+     * Regions are only set where the camera advertises them
+     * (`CONTROL_MAX_REGIONS_AF/AE > 0`). A tap supersedes an AF lock (the
+     * lock froze the old point); with a manual focus distance set, the AF
+     * region is inert and only AE metering follows the tap. Returns true
+     * when at least one region was applied to the live request.
+     */
+    fun focusAtPreviewTap(
+        tapU: Float,
+        tapV: Float,
+        displayRotationDegrees: Int,
+        mirror: Boolean,
+    ): Boolean {
+        val cameraId = device?.id ?: return false
+        val characteristics = getCharacteristics(cameraId) ?: return false
+        val active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return false
+        val maxAf = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        val maxAe = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        if (maxAf <= 0 && maxAe <= 0) {
+            Log.i(TAG, "Tap-to-focus unsupported on camera $cameraId (maxRegionsAf=$maxAf maxRegionsAe=$maxAe)")
+            return false
+        }
+        val frame = effectiveMeteringFrame(characteristics, active)
+        val rect = tapNormalizedToSensorRect(
+            tapU = tapU,
+            tapV = tapV,
+            mirror = mirror,
+            displayRotationDegrees = displayRotationDegrees,
+            sensorOrientationDegrees = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
+            frameLeft = frame.left,
+            frameTop = frame.top,
+            frameRight = frame.right,
+            frameBottom = frame.bottom,
+            activeLeft = active.left,
+            activeTop = active.top,
+            activeRight = active.right,
+            activeBottom = active.bottom,
+        )
+        if (maxAf > 0) tapAfRegion = rect
+        if (maxAe > 0) tapAeRegion = rect
+        afLocked = false
+        val builder = requestBuilder ?: return true
+        val applied = runCatching {
+            if (tapAfRegion != null) {
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect.toMeteringRectangle()))
+                if (manualFocusDistance == null) {
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, selectAfMode(characteristics))
+                }
+            }
+            if (tapAeRegion != null) {
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect.toMeteringRectangle()))
+            }
+            applyRequest(builder)
+        }.isSuccess
+        Log.i(
+            TAG,
+            "Tap-to-focus ($tapU,$tapV) -> sensor rect ${rect.left},${rect.top}-${rect.right},${rect.bottom} applied=$applied",
+        )
+        return applied
+    }
+
+    /** The rect of the active array the preview currently shows (see [focusAtPreviewTap]). */
+    private fun effectiveMeteringFrame(
+        characteristics: CameraCharacteristics,
+        active: Rect,
+    ): SensorMeteringRect {
+        val activeRect = SensorMeteringRect(active.left, active.top, active.right, active.bottom)
+        requestBuilder?.get(CaptureRequest.SCALER_CROP_REGION)?.let { crop ->
+            return SensorMeteringRect(crop.left, crop.top, crop.right, crop.bottom)
+        }
+        if (zoom <= 1.001f) return activeRect
+        val usesZoomRatio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null
+        if (usesZoomRatio) return activeRect
+        return computeCropRect(characteristics, zoom)?.let { crop ->
+            SensorMeteringRect(crop.left, crop.top, crop.right, crop.bottom)
+        } ?: activeRect
+    }
+
+    /**
      * Resolves the stored manual exposure against [characteristics]: each
      * dimension falls back to the HAL's last reported value, then is clamped
      * to the sensor range. Returns null when auto exposure is requested, or
@@ -1699,6 +1824,95 @@ class CameraController(private val context: Context) {
             }
             if (timeNs == null && iso == null) return null
             return ManualExposureValues(exposureTimeNs = timeNs, sensitivityIso = iso)
+        }
+
+        /** Rounds an angle to the nearest quarter turn (0..3 clockwise quarter turns). */
+        internal fun quarterTurnsClockwise(degrees: Int): Int {
+            val normalized = ((degrees % 360) + 360) % 360
+            return ((normalized + 45) / 90) % 4
+        }
+
+        /**
+         * Rotates normalized (u,v) in [0,1]x[0,1] (x right, y down) clockwise
+         * by a multiple of 90 degrees. Quarter-turn permutations: 90 CW maps
+         * (u,v) -> (1-v, u); 180 -> (1-u, 1-v); 270 -> (v, 1-u).
+         */
+        internal fun rotateNormalizedClockwise(u: Float, v: Float, clockwiseDegrees: Int): Pair<Float, Float> =
+            when (quarterTurnsClockwise(clockwiseDegrees)) {
+                0 -> u to v
+                1 -> (1f - v) to u
+                2 -> (1f - u) to (1f - v)
+                else -> v to (1f - u)
+            }
+
+        /**
+         * Converts a normalized tap in the displayed preview frame to a
+         * metering rect in sensor active-array coordinates.
+         *
+         * Inverse of the preview pipeline documented in `CameraPreview`
+         * (the `TextureView` transform is Mirror * Rotate(-displayRotation)
+         * * Scale over a buffer the platform already rotated by
+         * `SENSOR_ORIENTATION`): undo the mirror, rotate clockwise by
+         * [displayRotationDegrees] (the inverse of the preview's
+         * -displayRotation), then clockwise by -[sensorOrientationDegrees].
+         * The result is interpreted inside the displayed field of view
+         * ([frameLeft]..[frameBottom]: the crop region, or the active array
+         * under zoom-ratio metering semantics), centered on the tap, sized
+         * [regionFraction] of the frame, even-aligned, and shifted to stay
+         * fully inside the active array.
+         */
+        internal fun tapNormalizedToSensorRect(
+            tapU: Float,
+            tapV: Float,
+            mirror: Boolean,
+            displayRotationDegrees: Int,
+            sensorOrientationDegrees: Int,
+            frameLeft: Int,
+            frameTop: Int,
+            frameRight: Int,
+            frameBottom: Int,
+            activeLeft: Int,
+            activeTop: Int,
+            activeRight: Int,
+            activeBottom: Int,
+            regionFraction: Float = 0.2f,
+        ): SensorMeteringRect {
+            fun normalizedOr(value: Float, fallback: Float): Float =
+                if (value.isFinite()) value.coerceIn(0f, 1f) else fallback
+
+            var u = normalizedOr(tapU, 0.5f)
+            val v = normalizedOr(tapV, 0.5f)
+            if (mirror) u = 1f - u
+            val (afterU, afterV) = rotateNormalizedClockwise(u, v, displayRotationDegrees)
+            val (sensorU, sensorV) = rotateNormalizedClockwise(
+                afterU,
+                afterV,
+                -sensorOrientationDegrees,
+            )
+
+            val frameWidth = (frameRight - frameLeft).coerceAtLeast(1)
+            val frameHeight = (frameBottom - frameTop).coerceAtLeast(1)
+            val activeWidth = (activeRight - activeLeft).coerceAtLeast(1)
+            val activeHeight = (activeBottom - activeTop).coerceAtLeast(1)
+            val fraction = if (regionFraction.isFinite()) regionFraction.coerceIn(0.01f, 1f) else 0.2f
+
+            fun evenSize(frameDim: Int, activeDim: Int): Int {
+                var size = ((frameDim * fraction).toInt() / 2) * 2
+                size = size.coerceIn(2, activeDim)
+                if (size % 2 != 0) size -= 1
+                return size.coerceAtLeast(2)
+            }
+
+            val width = evenSize(frameWidth, activeWidth)
+            val height = evenSize(frameHeight, activeHeight)
+            val centerX = frameLeft + sensorU * frameWidth
+            val centerY = frameTop + sensorV * frameHeight
+
+            var left = ((centerX - width / 2f).toInt() / 2) * 2
+            var top = ((centerY - height / 2f).toInt() / 2) * 2
+            left = left.coerceIn(activeLeft, (activeRight - width).coerceAtLeast(activeLeft))
+            top = top.coerceIn(activeTop, (activeBottom - height).coerceAtLeast(activeTop))
+            return SensorMeteringRect(left = left, top = top, right = left + width, bottom = top + height)
         }
 
         internal fun supportsNormalAe60ForDuration(aeMaxFps: Int, minFrameDurationNs: Long): Boolean =
