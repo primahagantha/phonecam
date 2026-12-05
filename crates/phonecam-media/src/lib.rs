@@ -42,8 +42,9 @@ pub use gesture::{
 };
 pub use ml_vision::{
     discover_model_file, discover_ort_dylib, AsyncVisionPipeline, GestureResult, LocalVisionEngine,
-    MlBackendStatus, SegmentationMatte, VisionConfig, VisionSnapshot, MATTE_BYTES, MATTE_HEIGHT,
-    MATTE_WIDTH, VISION_MAILBOX_HEIGHT, VISION_MAILBOX_WIDTH,
+    MlBackendStatus, SegmentationMatte, VisionConfig, VisionSnapshot, FALLBACK_OVAL_BOKEH_LABEL,
+    MATTE_BYTES, MATTE_HEIGHT, MATTE_WIDTH, SEGMENTATION_MATTE_ACTIVE_LABEL, VISION_MAILBOX_HEIGHT,
+    VISION_MAILBOX_WIDTH,
 };
 pub use sps::{parse_avc_dimensions, Dimensions};
 
