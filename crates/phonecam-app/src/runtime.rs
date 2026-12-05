@@ -1728,9 +1728,10 @@ impl Runtime {
                     }
 
                     if !fast_aligned {
-                        let start = usize::from(aligned_pcm.len() >= 2 && i > 1);
-                        // Copy any aligned body bytes after an optional leading stitched sample.
-                        let body_start = if start > 0 { 1 } else { 0 };
+                        // A stitched leading sample (leftover byte + slice[0]) is
+                        // already in aligned_pcm, so body bytes start after it even
+                        // when no further sample follows in this packet.
+                        let body_start = if aligned_pcm.len() >= 2 { 1 } else { 0 };
                         if i > body_start {
                             aligned_pcm.extend_from_slice(&slice[body_start..i]);
                         }
@@ -1874,14 +1875,43 @@ impl Runtime {
         };
         if needs_open {
             *writer = None;
+            // Prefix of the vcam_error messages mapped below; registrar errors
+            // (format_vcam_error) never carry it, which identifies our messages.
+            const FRAMEBUS_OPEN_ERROR_PREFIX: &str =
+                "Could not open the virtual camera frame bus: ";
             match FrameWriter::open(target_w, target_h) {
                 Ok(mut w) => {
                     w.set_transform(mirror, rotation);
                     tracing::info!("frame bus opened at {}x{}", w.width(), w.height());
                     *writer = Some(w);
+                    // Clear only a framebus-open error mapped here, never a
+                    // registration error that happens to share the slot.
+                    let mut slot = self.vcam_error.lock();
+                    if slot
+                        .as_deref()
+                        .is_some_and(|msg| msg.starts_with(FRAMEBUS_OPEN_ERROR_PREFIX))
+                    {
+                        *slot = None;
+                    }
                 }
                 Err(error) => {
                     tracing::warn!("could not open the frame bus: {error}");
+                    let msg = format!("{FRAMEBUS_OPEN_ERROR_PREFIX}{error}");
+                    let changed = {
+                        let mut slot = self.vcam_error.lock();
+                        if slot.as_deref() == Some(msg.as_str()) {
+                            false
+                        } else {
+                            *slot = Some(msg);
+                            true
+                        }
+                    };
+                    if changed {
+                        // broadcast_state() would deadlock here: callers hold the
+                        // writer lock across ensure_writer and it re-acquires that
+                        // lock. Bumping the version publishes on the next broadcast.
+                        self.bump_state_version();
+                    }
                 }
             }
         }

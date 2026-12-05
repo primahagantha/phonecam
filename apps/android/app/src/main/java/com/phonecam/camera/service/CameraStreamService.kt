@@ -248,14 +248,27 @@ class CameraStreamService : Service() {
         stateJob?.cancel()
         stateJob = null
         releaseStreamLocks()
-        synchronized(lock) {
-            session?.stop()
-            session = null
-        }
+        stopSessionOffMain()
         setRunning(false)
         scope.cancel()
         Log.i("stream service destroyed")
         super.onDestroy()
+    }
+
+    /**
+     * Stops the session off the main thread: `stop()` performs blocking
+     * camera/codec/socket teardown, which ANRs when run from a lifecycle
+     * callback. A detached scope is used because [onDestroy] cancels [scope]
+     * right after requesting teardown; the stop still has to run to completion.
+     * The session is stopped before the reference is dropped, under [lock].
+     */
+    private fun stopSessionOffMain() {
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            synchronized(lock) {
+                session?.stop()
+                session = null
+            }
+        }
     }
 
     // ------------------------------------------------------------------ session
@@ -284,10 +297,7 @@ class CameraStreamService : Service() {
         stateJob?.cancel()
         stateJob = null
         releaseStreamLocks()
-        synchronized(lock) {
-            session?.stop()
-            session = null
-        }
+        stopSessionOffMain()
         foregroundStarted = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         publish(idleState())
