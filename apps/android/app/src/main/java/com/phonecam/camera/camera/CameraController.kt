@@ -1434,7 +1434,10 @@ class CameraController(private val context: Context) {
         if (maxAf > 0) tapAfRegion = rect
         if (maxAe > 0) tapAeRegion = rect
         afLocked = false
-        val builder = requestBuilder ?: return true
+        // No live request to apply to: the tap was not applied, so say so
+        // instead of reporting a success nothing backed up. The stored
+        // regions above still take effect at the next session rebuild.
+        val builder = requestBuilder ?: return false
         val applied = runCatching {
             if (tapAfRegion != null) {
                 builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect.toMeteringRectangle()))
@@ -1598,9 +1601,18 @@ class CameraController(private val context: Context) {
      * then back to `IDLE` — which locks AF where it converges. Unlock
      * cancels the trigger and restores manual distance or the continuous
      * mode this camera would otherwise use, without tearing the session down.
+     *
+     * In a constrained high-speed session the request is stored and deferred
+     * exactly like manual exposure ([setManualExposure]): the persisted lock
+     * applies when the session is rebuilt as a normal session, where the
+     * builder already freezes AF from the stored [afLocked] state.
      */
     fun setAfLocked(locked: Boolean) {
         afLocked = locked
+        if (isHighSpeedSession) {
+            Log.i(TAG, "AF lock deferred: high-speed session; stored locked=$locked applies in a normal session")
+            return
+        }
         val builder = requestBuilder ?: return
         val characteristics = device?.id?.let { getCharacteristics(it) }
         val maxFocus = characteristics?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f

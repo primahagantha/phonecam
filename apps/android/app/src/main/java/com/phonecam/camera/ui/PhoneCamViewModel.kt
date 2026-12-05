@@ -14,6 +14,7 @@ import com.phonecam.camera.protocol.CameraInfo
 import com.phonecam.camera.protocol.Log
 import com.phonecam.camera.session.NoticeKind
 import com.phonecam.camera.session.PreviewTapFocusBridge
+import com.phonecam.camera.session.ProControlBridge
 import com.phonecam.camera.session.SessionIntents
 import com.phonecam.camera.session.SessionState
 import com.phonecam.camera.session.connectedTransport
@@ -337,6 +338,46 @@ class PhoneCamViewModel(application: Application) : AndroidViewModel(application
         _previewTapFocus.value = request
         PreviewTapFocusBridge.dispatch(request)
         Log.i("preview tap-to-focus u=$u v=$v displayRotation=$displayRotationDegrees mirror=$mirror")
+    }
+
+    /**
+     * Sets or clears manual exposure (shutter / ISO) from the phone UI.
+     *
+     * Forwarded over `ProControlBridge` to the live session's
+     * `setManualExposure` delegation — the same local-bridge shape as
+     * [onPreviewTap] above, so no new wire message and no service change is
+     * needed to reach the session-owned camera. Either dimension may be
+     * `null` (that dimension keeps the HAL's last reported value, clamped
+     * by the controller); both `null` restores auto exposure. No pro-control
+     * widget renders these yet (`CameraControlCard` has no manual/lock
+     * controls) — these functions are the entry points such a control calls,
+     * and the bridge drops-and-logs the command when no session is live.
+     */
+    fun setManualExposure(exposureTimeNs: Long?, sensitivityIso: Int?) {
+        ProControlBridge.dispatch(
+            ProControlBridge.Command.SetManualExposure(exposureTimeNs, sensitivityIso),
+        )
+        Log.i("user set manual exposure on the phone timeNs=$exposureTimeNs iso=$sensitivityIso")
+    }
+
+    /**
+     * Locks or unlocks auto exposure from the phone UI. Forwarded over
+     * `ProControlBridge` to the live session's `setAeLocked` delegation;
+     * see [setManualExposure] for the bridge shape.
+     */
+    fun setAeLocked(locked: Boolean) {
+        ProControlBridge.dispatch(ProControlBridge.Command.SetAeLocked(locked))
+        Log.i("user set AE lock on the phone locked=$locked")
+    }
+
+    /**
+     * Locks or unlocks autofocus from the phone UI. Forwarded over
+     * `ProControlBridge` to the live session's `setAfLocked` delegation;
+     * see [setManualExposure] for the bridge shape.
+     */
+    fun setAfLocked(locked: Boolean) {
+        ProControlBridge.dispatch(ProControlBridge.Command.SetAfLocked(locked))
+        Log.i("user set AF lock on the phone locked=$locked")
     }
 
     fun stopSession() {

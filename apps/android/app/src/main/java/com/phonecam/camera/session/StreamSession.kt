@@ -389,7 +389,64 @@ object PreviewTapFocusBridge {
 
     /** Publishes one preview tap for the live session, if it is collecting. */
     fun dispatch(request: PreviewTapFocusRequest) {
-        _taps.tryEmit(request)
+        // `tryEmit` dropping the tap (buffer full, or no collector at all) must
+        // be visible in the log: a tap that silently went nowhere reads on the
+        // phone as "tap-to-focus is broken" with nothing to diagnose.
+        if (!_taps.tryEmit(request)) {
+            Log.w(
+                "preview tap-to-focus dropped (no live session collecting): " +
+                    "u=${request.u} v=${request.v}",
+            )
+        }
+    }
+}
+
+/**
+ * Process-wide handoff for the phone UI's manual-exposure / AE-lock / AF-lock
+ * commands, published by the view model and collected by the live
+ * [StreamSession], which forwards each one to its existing delegations
+ * ([StreamSession.setManualExposure], [StreamSession.setAeLocked],
+ * [StreamSession.setAfLocked]) and on to `CameraController`.
+ *
+ * This is the same local bridge shape as [PreviewTapFocusBridge]: no wire
+ * message and no service change is needed to reach the session-owned camera,
+ * there is one session in this process, and a command issued with no live
+ * session has no camera to apply to — hence no replay, so a stale command
+ * from before the session started is dropped (and logged) rather than fired
+ * at whatever camera opens next.
+ */
+object ProControlBridge {
+
+    /** One phone-UI pro-control command for the live session. */
+    sealed interface Command {
+        /** Sets or clears manual exposure (shutter / ISO); both null = auto. */
+        data class SetManualExposure(
+            val exposureTimeNs: Long?,
+            val sensitivityIso: Int?,
+        ) : Command
+
+        /** Locks or unlocks auto exposure. */
+        data class SetAeLocked(val locked: Boolean) : Command
+
+        /** Locks or unlocks autofocus. */
+        data class SetAfLocked(val locked: Boolean) : Command
+    }
+
+    private val _commands = MutableSharedFlow<Command>(
+        replay = 0,
+        extraBufferCapacity = 8,
+    )
+
+    /** Every command published since collection started, in order. */
+    val commands: SharedFlow<Command> = _commands.asSharedFlow()
+
+    /** Publishes one pro-control command for the live session, if collecting. */
+    fun dispatch(command: Command) {
+        // Same rule as the tap bridge: a dropped command must be visible, not
+        // a silent no-op the user cannot tell apart from a broken control.
+        if (!_commands.tryEmit(command)) {
+            Log.w("pro control command dropped (no live session collecting): $command")
+        }
     }
 }
 
@@ -573,6 +630,25 @@ class StreamSession(
                     "preview tap-to-focus forwarded u=${request.u} v=${request.v} " +
                         "displayRotation=${request.displayRotationDegrees} mirror=${request.mirror} applied=$applied",
                 )
+            }
+        }
+        // Manual-exposure / AE-lock / AF-lock commands arrive from the view
+        // model over [ProControlBridge]; forward each one to the session
+        // delegations below, which is where the desktop-driven pro controls
+        // do not reach (they have no wire message for these). Collected for
+        // the session's lifetime, like the tap bridge above.
+        scope.launch {
+            ProControlBridge.commands.collect { command ->
+                when (command) {
+                    is ProControlBridge.Command.SetManualExposure ->
+                        setManualExposure(command.exposureTimeNs, command.sensitivityIso)
+
+                    is ProControlBridge.Command.SetAeLocked ->
+                        setAeLocked(command.locked)
+
+                    is ProControlBridge.Command.SetAfLocked ->
+                        setAfLocked(command.locked)
+                }
             }
         }
     }
