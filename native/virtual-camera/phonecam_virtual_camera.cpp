@@ -468,8 +468,55 @@ HRESULT PhoneCamMediaStream::DeliverFrame(IUnknown* pToken) {
           const uint64_t sourceBytes64 = phonecam::shm::Nv12Size64(snap.width, snap.height);
           if (sourceBytes64 > 0 && sourceBytes64 <= shmBuffer_.size()) {
             scaledNv12_.resize(expectedBytes);
-            phonecam::nv12::Scale(shmBuffer_.data(), snap.width, snap.height, scaledNv12_.data(),
-                                  width_, height_);
+            // Fit the source inside the requested format preserving aspect
+            // ratio (e.g. a portrait phone frame in a landscape format is
+            // pillarboxed, not stretched). Same fit-then-pad approach as
+            // `phonecam::nv12::Transform`: scale into the fitted rectangle
+            // with the existing `Scale`, then blit it centred over black
+            // (luma 16, chroma 128).
+            uint32_t fitW = width_;
+            uint32_t fitH = height_;
+            if (static_cast<uint64_t>(width_) * snap.height <=
+                static_cast<uint64_t>(height_) * snap.width) {
+              fitH = static_cast<uint32_t>(static_cast<uint64_t>(snap.height) * width_ /
+                                             snap.width);
+            } else {
+              fitW = static_cast<uint32_t>(static_cast<uint64_t>(snap.width) * height_ /
+                                             snap.height);
+            }
+            fitW &= ~1u;
+            fitH &= ~1u;
+            if (fitW == 0 && width_ >= 2u) fitW = 2u;
+            if (fitH == 0 && height_ >= 2u) fitH = 2u;
+            if (fitW == width_ && fitH == height_) {
+              phonecam::nv12::Scale(shmBuffer_.data(), snap.width, snap.height,
+                                    scaledNv12_.data(), width_, height_);
+            } else if (fitW > 0 && fitH > 0 && fitW <= width_ && fitH <= height_) {
+              const size_t lumaBytes = static_cast<size_t>(width_) * height_;
+              std::memset(scaledNv12_.data(), 16, lumaBytes);
+              std::memset(scaledNv12_.data() + lumaBytes, 128, lumaBytes / 2);
+              const size_t fitBytes =
+                  static_cast<size_t>(phonecam::shm::Nv12Size64(fitW, fitH));
+              // Scratch only: the transform step below reuses this buffer at
+              // the full output size and overwrites it completely.
+              transformedNv12_.resize(fitBytes);
+              phonecam::nv12::Scale(shmBuffer_.data(), snap.width, snap.height,
+                                    transformedNv12_.data(), fitW, fitH);
+              const uint32_t offsetX = (width_ - fitW) / 2u;
+              const uint32_t offsetY = (height_ - fitH) / 2u;
+              uint8_t* dst = scaledNv12_.data();
+              const uint8_t* fit = transformedNv12_.data();
+              for (uint32_t y = 0; y < fitH; ++y) {
+                std::memcpy(dst + static_cast<size_t>(y + offsetY) * width_ + offsetX,
+                            fit + static_cast<size_t>(y) * fitW, fitW);
+              }
+              uint8_t* dstUv = dst + lumaBytes;
+              const uint8_t* fitUv = fit + static_cast<size_t>(fitW) * fitH;
+              for (uint32_t y = 0; y < fitH / 2u; ++y) {
+                std::memcpy(dstUv + static_cast<size_t>(y + offsetY / 2u) * width_ + offsetX,
+                            fitUv + static_cast<size_t>(y) * fitW, fitW);
+              }
+            }
             nv12Ptr = scaledNv12_.data();
           }
         }

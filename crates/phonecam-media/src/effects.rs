@@ -1973,8 +1973,11 @@ impl AutoFramingTracker {
     }
 
     /// Updates the auto-framing target from an optional detected face, using explicit upright
-    /// face height (pre-`unrotate` height so 90°/270° rotated feeds compute true vertical scale)
-    /// and elapsed milliseconds `dt_ms` for lost-face smooth return.
+    /// face height (pre-`unrotate` height so 90°/270° rotated feeds compute true vertical scale
+    /// for the desired zoom) and elapsed milliseconds `dt_ms` for lost-face smooth return.
+    /// The `face` itself is already in raw source space (post-`unrotate`), so the headroom
+    /// offsets below must use `face.height` — the height along the face's own y axis — not
+    /// the upright height; mixing the two skews the offsets on 90°/270° feeds.
     pub fn update_face_with_dt(
         &mut self,
         face: Option<crate::face_detect::FaceRect>,
@@ -2019,11 +2022,13 @@ impl AutoFramingTracker {
 
                 // Head-and-shoulders headroom bias: shift framing center downward so eyes sit in
                 // the upper ~38-42% of the crop with shoulders visible, while clamping so the top
-                // of the head (`f.y - 0.12 * face_h`) is never clipped above the crop window.
+                // of the head (`f.y - 0.12 * f.height`) is never clipped above the crop window.
+                // `f` is in raw source space, so these y-axis offsets use `f.height`; the
+                // upright `face_h` above is only for the zoom scale (see `update_face_with_dt`).
                 let eff_zoom = self.target_zoom.max(1.0);
-                let head_top = (f.y - 0.12 * face_h).max(0.0);
+                let head_top = (f.y - 0.12 * f.height).max(0.0);
                 let max_target_y = (head_top + 0.5 / eff_zoom).clamp(0.15, 0.85);
-                let desired_y = (f.center_y + face_h * 0.24).clamp(0.15, max_target_y);
+                let desired_y = (f.center_y + f.height * 0.24).clamp(0.15, max_target_y);
 
                 // Apply 1.5% deadband to eliminate micro-jitter
                 let dx = (f.center_x - self.target_center_x).abs();

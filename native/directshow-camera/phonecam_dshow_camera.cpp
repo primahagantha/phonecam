@@ -1160,8 +1160,18 @@ void PhoneCamDShowPin::WorkerLoop() {
             snap.width <= 7680u && snap.height <= 4320u) {
           const uint64_t srcBytes = phonecam::shm::Nv12Size64(snap.width, snap.height);
           if (srcBytes > 0 && srcBytes <= shmBuffer_.size()) {
+            // Only a genuinely new frame counts as live for the fail-safe
+            // hold below. Re-reading the same frameIndex on every paced
+            // delivery must not refresh `lastLiveTickMs_`, or the 3s hold
+            // would never expire while the stale frame stays in the buffer.
+            const bool isNewFrame = snap.frameIndex != lastDeliveredFrameIndex;
             lastDeliveredFrameIndex = snap.frameIndex;
-            if (snap.width == outW && snap.height == outH && shmBuffer_.size() >= nv12OutBytes) {
+            if (!isNewFrame) {
+              // Duplicate of the last live frame: leave `nv12Ptr` null so
+              // the fail-safe slate replays `lastLiveNv12_` (identical
+              // pixels) until `kFailSafeHoldMs` elapses, then solid black.
+            } else if (snap.width == outW && snap.height == outH &&
+                       shmBuffer_.size() >= nv12OutBytes) {
               nv12Ptr = shmBuffer_.data();
             } else {
               scaledNv12_.resize(nv12OutBytes);
