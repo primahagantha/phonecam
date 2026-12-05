@@ -698,23 +698,150 @@ pub fn stage_gesture_feedback(state: &AppState) -> AnyElement {
         items.push(chip(label, Tone::Ok));
     }
 
-    if items.is_empty() {
+    if items.is_empty() && !has_framing_overlay(state) {
+        return div().into_any_element();
+    }
+
+    // The stage container in the window is `relative`, so an absolute
+    // inset-0 wrapper fills the picture: framing guides anchor to the
+    // picture edges and the gesture chips keep their top-centre row.
+    let mut overlay = div().absolute().inset_0().child(stage_framing_overlay(state));
+
+    if !items.is_empty() {
+        overlay = overlay.child(
+            div()
+                .absolute()
+                .top(px(Space::MD))
+                .left(px(0.0))
+                .right(px(0.0))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(Space::SM))
+                .px(px(Space::MD))
+                .children(items),
+        );
+    }
+
+    overlay.into_any_element()
+}
+
+/// Whether any framing guide should be drawn over the picture right now.
+pub(crate) fn has_framing_overlay(state: &AppState) -> bool {
+    if state.settings.show_thirds_grid {
+        return true;
+    }
+    state.settings.show_zebra_clipping
+        && state
+            .zebra_report
+            .map(|report| report.overexposed_ratio > 0.0 || report.underexposed_ratio > 0.0)
+            .unwrap_or(false)
+}
+
+/// Over-exposed share at or above this ratio is drawn as danger, below as warn.
+const ZEBRA_OVER_RATIO_DANGER: f32 = 0.05;
+
+/// `Clipping 12%` label for a zebra report, or `None` when nothing is clipped.
+pub(crate) fn zebra_over_label(report: &phonecam_media::effects::ZebraReport) -> Option<String> {
+    (report.overexposed_ratio > 0.0).then(|| {
+        format!("Clipping {:.0}%", report.overexposed_ratio * 100.0)
+    })
+}
+
+/// `Crushed 3%` label for a zebra report, or `None` when nothing is crushed.
+pub(crate) fn zebra_under_label(report: &phonecam_media::effects::ZebraReport) -> Option<String> {
+    (report.underexposed_ratio > 0.0).then(|| {
+        format!("Crushed {:.0}%", report.underexposed_ratio * 100.0)
+    })
+}
+
+fn zebra_over_tone(report: &phonecam_media::effects::ZebraReport) -> Tone {
+    if report.overexposed_ratio >= ZEBRA_OVER_RATIO_DANGER {
+        Tone::Danger
+    } else {
+        Tone::Warn
+    }
+}
+
+fn grid_line(vertical: bool, at: f32) -> AnyElement {
+    let color = gpui::hsla(0.0, 0.0, 1.0, 0.35);
+    if vertical {
+        div()
+            .absolute()
+            .left(gpui::relative(at))
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .w(px(1.0))
+            .bg(color)
+            .into_any_element()
+    } else {
+        div()
+            .absolute()
+            .top(gpui::relative(at))
+            .left(px(0.0))
+            .right(px(0.0))
+            .h(px(1.0))
+            .bg(color)
+            .into_any_element()
+    }
+}
+
+/// Rule-of-thirds lines over the whole picture.
+pub fn thirds_grid_overlay() -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .child(grid_line(true, 1.0 / 3.0))
+        .child(grid_line(true, 2.0 / 3.0))
+        .child(grid_line(false, 1.0 / 3.0))
+        .child(grid_line(false, 2.0 / 3.0))
+        .into_any_element()
+}
+
+/// Zebra/clipping indicator chips, anchored bottom-left of the picture.
+///
+/// Counts come from `AppState::zebra_report` (filled by the runtime via
+/// `phonecam_media::effects::analyze_zebra`); with no report there is
+/// nothing honest to show, so the indicator stays hidden.
+pub fn zebra_overlay(state: &AppState) -> AnyElement {
+    if !state.settings.show_zebra_clipping {
+        return div().into_any_element();
+    }
+    let Some(report) = state.zebra_report else {
+        return div().into_any_element();
+    };
+
+    let mut chips: Vec<AnyElement> = Vec::new();
+    if let Some(label) = zebra_over_label(&report) {
+        chips.push(chip(label, zebra_over_tone(&report)));
+    }
+    if let Some(label) = zebra_under_label(&report) {
+        chips.push(chip(label, Tone::Warn));
+    }
+    if chips.is_empty() {
         return div().into_any_element();
     }
 
     div()
         .absolute()
-        .top(px(Space::MD))
-        .left(px(0.0))
-        .right(px(0.0))
+        .left(px(Space::MD))
+        .bottom(px(Space::MD))
         .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_center()
+        .flex_col()
         .gap(px(Space::SM))
-        .px(px(Space::MD))
-        .children(items)
+        .children(chips)
+        .into_any_element()
+}
+
+/// All framing guides (thirds grid and zebra indicator) for the picture.
+pub fn stage_framing_overlay(state: &AppState) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .children(state.settings.show_thirds_grid.then(thirds_grid_overlay))
+        .child(zebra_overlay(state))
         .into_any_element()
 }
 
@@ -1381,6 +1508,58 @@ mod tests {
             clean_gesture_text("✌ V-Sign: 2.0x Zoom"),
             "V-Sign: 2.0x Zoom"
         );
+    }
+
+    fn zebra_report(over: f32, under: f32) -> phonecam_media::effects::ZebraReport {
+        phonecam_media::effects::ZebraReport {
+            total_pixels: 100,
+            overexposed_pixels: (over * 100.0) as u32,
+            underexposed_pixels: (under * 100.0) as u32,
+            overexposed_ratio: over,
+            underexposed_ratio: under,
+        }
+    }
+
+    #[test]
+    fn framing_overlay_is_off_by_default_and_follows_toggles() {
+        let mut state = AppState::default();
+        assert!(!has_framing_overlay(&state));
+        let _off = stage_framing_overlay(&state);
+        let _off_zebra = zebra_overlay(&state);
+        let _grid = thirds_grid_overlay();
+
+        state.settings.show_thirds_grid = true;
+        assert!(has_framing_overlay(&state));
+        let _on_grid = stage_framing_overlay(&state);
+        let _feedback = stage_gesture_feedback(&state);
+
+        // Zebra alone needs an actual report with clipped/crushed pixels.
+        state.settings.show_thirds_grid = false;
+        state.settings.show_zebra_clipping = true;
+        assert!(!has_framing_overlay(&state));
+        state.zebra_report = Some(zebra_report(0.0, 0.0));
+        assert!(!has_framing_overlay(&state));
+        state.zebra_report = Some(zebra_report(0.12, 0.03));
+        assert!(has_framing_overlay(&state));
+        let _on_zebra = stage_framing_overlay(&state);
+        let _feedback_zebra = stage_gesture_feedback(&state);
+    }
+
+    #[test]
+    fn zebra_labels_name_the_clipped_and_crushed_shares() {
+        let report = zebra_report(0.12, 0.03);
+        assert_eq!(zebra_over_label(&report).as_deref(), Some("Clipping 12%"));
+        assert_eq!(zebra_under_label(&report).as_deref(), Some("Crushed 3%"));
+        assert_eq!(zebra_over_tone(&report), Tone::Danger);
+
+        let mild = zebra_report(0.01, 0.0);
+        assert_eq!(zebra_over_label(&mild).as_deref(), Some("Clipping 1%"));
+        assert_eq!(zebra_over_tone(&mild), Tone::Warn);
+        assert_eq!(zebra_under_label(&mild), None);
+
+        let clean = zebra_report(0.0, 0.0);
+        assert_eq!(zebra_over_label(&clean), None);
+        assert_eq!(zebra_under_label(&clean), None);
     }
 
     #[test]
