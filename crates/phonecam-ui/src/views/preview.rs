@@ -604,17 +604,31 @@ pub(crate) fn resolved_gesture_chip_label(state: &AppState) -> Option<String> {
         if state.toast.as_ref() == Some(action) {
             let cleaned = clean_gesture_text(action);
             if !cleaned.is_empty() {
+                // Open Palm tracking lock only has an effect while Auto-Framing
+                // is active; never surface a Locked/Unlocked claim when it is off.
+                if !state.settings.auto_framing
+                    && (cleaned.contains("Tracking Locked")
+                        || cleaned.contains("Tracking Unlocked"))
+                {
+                    return Some("Palm: tracking lock needs Auto-Framing".to_string());
+                }
                 return Some(cleaned);
             }
         }
     }
     state.active_gesture.and_then(|gesture| match gesture {
-        phonecam_media::HandGesture::OpenPalm => Some("Palm: Lock tracking".to_string()),
+        phonecam_media::HandGesture::OpenPalm => Some(if state.settings.auto_framing {
+            "Palm: Lock tracking".to_string()
+        } else {
+            "Palm: tracking lock needs Auto-Framing".to_string()
+        }),
         phonecam_media::HandGesture::PeaceV => Some("V-Sign: Zoom 2.0x".to_string()),
         phonecam_media::HandGesture::IndexPoint => Some("Index: 1.5x zoom".to_string()),
         phonecam_media::HandGesture::ShakaCall => Some("Shaka: Reset framing".to_string()),
         phonecam_media::HandGesture::PinchOk => Some("Pinch: 2.2x macro".to_string()),
-        phonecam_media::HandGesture::ThumbsUp => Some("Thumbs up: Confirmed".to_string()),
+        phonecam_media::HandGesture::ThumbsUp => {
+            Some("Thumbs up: Zoom toggled (1.0x / 2.0x)".to_string())
+        }
         phonecam_media::HandGesture::None => None,
     })
 }
@@ -1355,8 +1369,8 @@ mod tests {
         let _feedback_pinch = stage_gesture_feedback(&state);
 
         state.active_gesture = Some(phonecam_media::HandGesture::ThumbsUp);
-        state.gesture_action = Some("👍 Thumbs Up: Confirmed".into());
-        state.toast = Some("👍 Thumbs Up: Confirmed".into());
+        state.gesture_action = Some("👍 Thumbs Up: Zoom Toggled (1.0x / 2.0x)".into());
+        state.toast = Some("👍 Thumbs Up: Zoom Toggled (1.0x / 2.0x)".into());
         let _feedback_thumbs = stage_gesture_feedback(&state);
 
         assert_eq!(
@@ -1406,6 +1420,7 @@ mod tests {
     #[test]
     fn stale_gesture_action_does_not_shadow_new_live_gesture() {
         let mut state = AppState::default();
+        state.settings.auto_framing = true;
         state.gesture_action = Some("Old: 2.0x Zoom".into());
         state.toast = None; // Toast has expired
         state.active_gesture = Some(phonecam_media::HandGesture::OpenPalm);
@@ -1420,6 +1435,21 @@ mod tests {
         assert_eq!(
             resolved_gesture_chip_label(&state).as_deref(),
             Some("Old: 2.0x Zoom")
+        );
+
+        // Open Palm lock claims must stay honest while Auto-Framing is off:
+        // neither a live palm nor a stale Locked toast may claim an active lock.
+        state.settings.auto_framing = false;
+        state.toast = None;
+        assert_eq!(
+            resolved_gesture_chip_label(&state).as_deref(),
+            Some("Palm: tracking lock needs Auto-Framing")
+        );
+        state.gesture_action = Some("✋ Tracking Locked".into());
+        state.toast = Some("✋ Tracking Locked".into());
+        assert_eq!(
+            resolved_gesture_chip_label(&state).as_deref(),
+            Some("Palm: tracking lock needs Auto-Framing")
         );
     }
 

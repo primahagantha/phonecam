@@ -6,7 +6,7 @@
 //! - Single Index Pointing Up (☝): Sets zoom to 1.5x medium zoom.
 //! - Shaka / Hang Loose (🤙): Resets framing to center (0.50, 0.50) and zoom to 1.0x.
 //! - Pinch / OK Sign (🤏): Sets zoom to 2.2x close-up macro focal target.
-//! - Thumbs Up gesture (👍): Quick confirm / toggles zoom.
+//! - Thumbs Up gesture (👍): Toggles zoom (1.0x <-> 2.0x) in `AllSix`; rejected in `CoreThree`.
 //!
 //! Architecture:
 //! - Head & neck exclusion below `face` (plus upper-center portrait guard when `face == None`).
@@ -27,8 +27,9 @@ use std::f32::consts::{FRAC_PI_2, PI};
 ///
 /// - [`GestureMode::CoreThree`] restricts classification to the 3 most reliable,
 ///   unambiguous gestures (Open Palm = Lock/Unlock, Peace V = 2.0x Zoom Toggle,
-///   Shaka / Thumbs-Up = Framing & Zoom Reset) with stricter confidence gating to
-///   minimize false triggers during normal calls.
+///   Shaka = Framing & Zoom Reset) with stricter confidence gating to
+///   minimize false triggers during normal calls. IndexPoint, PinchOk and
+///   ThumbsUp are rejected (`None`) in this mode — there is no silent remap.
 /// - [`GestureMode::AllSix`] enables the full 6-gesture OBSBOT-style repertoire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -36,7 +37,7 @@ pub enum GestureMode {
     /// Full 6-gesture repertoire (OpenPalm, PeaceV, IndexPoint, ShakaCall, PinchOk, ThumbsUp).
     #[default]
     AllSix,
-    /// High-reliability 3-gesture mode (OpenPalm, PeaceV, ShakaCall/ThumbsUp->Reset).
+    /// High-reliability 3-gesture mode (OpenPalm, PeaceV, ShakaCall).
     CoreThree,
 }
 
@@ -56,7 +57,7 @@ pub enum HandGesture {
     ShakaCall,
     /// Pinch / OK sign (🤏) - sets zoom to 2.2x macro close-up.
     PinchOk,
-    /// Thumbs Up gesture (👍) - quick confirm / toggles zoom.
+    /// Thumbs Up gesture (👍) - toggles zoom (1.0x <-> 2.0x) in `AllSix`; rejected in `CoreThree`.
     ThumbsUp,
 }
 
@@ -404,6 +405,10 @@ impl Default for GestureDetector {
 
 impl GestureDetector {
     /// Creates a new `GestureDetector` with pre-allocated scratch buffers in [`GestureMode::AllSix`].
+    ///
+    /// The application’s active repertoire is [`GestureMode::CoreThree`] (via
+    /// `VisionConfig::default()` in `ml_vision`); this library default is retained
+    /// for `AllSix` callers and tests.
     pub fn new() -> Self {
         Self::with_mode(GestureMode::AllSix)
     }
@@ -1546,10 +1551,12 @@ fn classify_from_probs(probs: &[f32; N_CLASSES], mode: GestureMode) -> (HandGest
     }
 
     let mapped = match (mode, raw_gesture) {
-        (GestureMode::CoreThree, HandGesture::IndexPoint | HandGesture::PinchOk) => {
+        (
+            GestureMode::CoreThree,
+            HandGesture::IndexPoint | HandGesture::PinchOk | HandGesture::ThumbsUp,
+        ) => {
             return (HandGesture::None, 0.0);
         }
-        (GestureMode::CoreThree, HandGesture::ThumbsUp) => HandGesture::ShakaCall,
         (_, g) => g,
     };
 
@@ -2099,8 +2106,32 @@ mod tests {
         draw_skin_rect(&mut thumbs_bgra, w, 130, 190, 120, 175);
         draw_skin_rect(&mut thumbs_bgra, w, 130, 145, 90, 120);
         let ev_thumbs = det.detect_with_dt(&thumbs_bgra, w, h, None, 500);
-        assert_eq!(ev_thumbs.gesture, HandGesture::ShakaCall);
-        assert!(ev_thumbs.triggered);
+        assert_eq!(ev_thumbs.gesture, HandGesture::None);
+        assert!(!ev_thumbs.triggered);
+    }
+
+    #[test]
+    fn core_three_rejects_thumbs_up_without_remapping_to_shaka() {
+        // CLASS_LABELS indexes: None=0, OpenPalm=1, PeaceV=2, IndexPoint=3,
+        // ShakaCall=4, PinchOk=5, ThumbsUp=6.
+        for (idx, gesture) in [
+            (3usize, HandGesture::IndexPoint),
+            (5usize, HandGesture::PinchOk),
+            (6usize, HandGesture::ThumbsUp),
+        ] {
+            let mut probs = [0.01f32; N_CLASSES];
+            probs[idx] = 0.9;
+            assert_eq!(
+                classify_from_probs(&probs, GestureMode::CoreThree),
+                (HandGesture::None, 0.0),
+                "{gesture:?} must be rejected in CoreThree, not remapped"
+            );
+            assert_eq!(
+                classify_from_probs(&probs, GestureMode::AllSix).0,
+                gesture,
+                "{gesture:?} stays available in AllSix"
+            );
+        }
     }
 
     /* ------------------------------------------------------------------ */
@@ -2729,10 +2760,10 @@ mod tests {
 
         for s in samples {
             let expected = match (mode, s.label) {
-                (GestureMode::CoreThree, HandGesture::IndexPoint | HandGesture::PinchOk) => {
-                    continue
-                }
-                (GestureMode::CoreThree, HandGesture::ThumbsUp) => HandGesture::ShakaCall,
+                (
+                    GestureMode::CoreThree,
+                    HandGesture::IndexPoint | HandGesture::PinchOk | HandGesture::ThumbsUp,
+                ) => continue,
                 (_, g) => g,
             };
 

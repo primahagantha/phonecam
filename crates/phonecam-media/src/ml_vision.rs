@@ -44,6 +44,13 @@ pub const MATTE_HEIGHT: usize = 144;
 /// Byte count of one canonical segmentation matte (`256 * 144 = 36,864` bytes).
 pub const MATTE_BYTES: usize = MATTE_WIDTH * MATTE_HEIGHT;
 
+/// Explicit status label shown while Portrait Bokeh has no segmentation model:
+/// blur still runs, but only as the oval fallback — never as segmented Portrait.
+pub const FALLBACK_OVAL_BOKEH_LABEL: &str = "Fallback oval — segmentation unavailable";
+
+/// Status label shown while a real segmentation matte is being produced.
+pub const SEGMENTATION_MATTE_ACTIVE_LABEL: &str = "Segmentation matte active";
+
 /// Default YuNet dynamic-input dimensions (exact multiples of FPN stride 32, ~16:9 aspect).
 const YUNET_DEFAULT_WIDTH: usize = 320;
 const YUNET_DEFAULT_HEIGHT: usize = 192;
@@ -180,6 +187,10 @@ pub struct VisionSnapshot {
     pub has_face_model: bool,
     /// True when local MediaPipe Selfie Segmentation ONNX matting is active.
     pub has_segmentation_model: bool,
+    /// Honest Portrait Bokeh status for UI/status surfaces: the segmentation
+    /// matte label while a segmenter is loaded, otherwise
+    /// [`FALLBACK_OVAL_BOKEH_LABEL`] (oval fallback blur, not segmented Portrait).
+    pub portrait_bokeh_status: &'static str,
     /// Monotonic counter incremented each time the vision worker finishes a frame.
     pub frame_seq: u64,
     /// Clockwise rotation degrees (`0 | 90 | 180 | 270`) that was applied to make the analyzed
@@ -199,6 +210,7 @@ impl Default for VisionSnapshot {
             status_label: MlBackendStatus::FastCpuFallback.status_label(),
             has_face_model: false,
             has_segmentation_model: false,
+            portrait_bokeh_status: FALLBACK_OVAL_BOKEH_LABEL,
             frame_seq: 0,
             source_rotation_deg: 0,
         }
@@ -718,6 +730,77 @@ struct SelfieSegmenterModel {
     input_h: usize,
     layout: TensorLayout,
     input_buf: Vec<f32>,
+    /// Reusable scratch holding the decoded model-space matte before an
+    /// orientation (letterbox) remap back into canonical matte coordinates.
+    matte_scratch: Vec<u8>,
+}
+
+/// Aspect-preserving content rectangle of a source frame fitted inside the
+/// (landscape) segmenter input. Portrait sources are letterboxed with padding
+/// instead of being stretched, so the model always sees undistorted geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LetterboxRect {
+    off_x: usize,
+    off_y: usize,
+    w: usize,
+    h: usize,
+}
+
+fn fit_letterbox(src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> LetterboxRect {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return LetterboxRect {
+            off_x: 0,
+            off_y: 0,
+            w: dst_w,
+            h: dst_h,
+        };
+    }
+    let scale = (dst_w as f32 / src_w as f32).min(dst_h as f32 / src_h as f32);
+    let w = (((src_w as f32 * scale).round() as usize).clamp(1, dst_w)).max(1);
+    let h = (((src_h as f32 * scale).round() as usize).clamp(1, dst_h)).max(1);
+    LetterboxRect {
+        off_x: (dst_w - w) / 2,
+        off_y: (dst_h - h) / 2,
+        w,
+        h,
+    }
+}
+
+/// Remaps a decoded model-space matte (canonical `256×144`, sampled in model
+/// input coordinates) back over a letterboxed content rect, so the returned
+/// canonical matte again maps 1:1 onto the full source frame.
+fn remap_letterboxed_matte(
+    model_matte: &[u8],
+    dst_matte: &mut [u8],
+    rect: LetterboxRect,
+    input_w: usize,
+    input_h: usize,
+) -> bool {
+    if model_matte.len() < MATTE_BYTES
+        || dst_matte.len() < MATTE_BYTES
+        || rect.w == 0
+        || rect.h == 0
+        || input_w == 0
+        || input_h == 0
+    {
+        return false;
+    }
+    for y in 0..MATTE_HEIGHT {
+        let model_y_frac = (rect.off_y as f32
+            + ((y as f32 + 0.5) / MATTE_HEIGHT as f32) * rect.h as f32)
+            / input_h as f32;
+        let sy = ((model_y_frac * MATTE_HEIGHT as f32) as usize).min(MATTE_HEIGHT - 1);
+        let src_row = &model_matte[sy * MATTE_WIDTH..(sy + 1) * MATTE_WIDTH];
+        let dst_row = &mut dst_matte[y * MATTE_WIDTH..(y + 1) * MATTE_WIDTH];
+        for x in 0..MATTE_WIDTH {
+            let model_x_frac = (rect.off_x as f32
+                + ((x as f32 + 0.5) / MATTE_WIDTH as f32) * rect.w as f32)
+                / input_w as f32;
+            let sx = ((model_x_frac * MATTE_WIDTH as f32) as usize).min(MATTE_WIDTH - 1);
+            dst_row[x] = src_row[sx];
+        }
+    }
+    true
 }
 
 impl SelfieSegmenterModel {
@@ -730,6 +813,7 @@ impl SelfieSegmenterModel {
             input_h,
             layout,
             input_buf,
+            matte_scratch: vec![0u8; MATTE_BYTES],
         }
     }
 
@@ -780,7 +864,29 @@ impl SelfieSegmenterModel {
             return false;
         };
         let dims: &[i64] = out_shape;
-        decode_selfie_matte_tensor(dims, out_data, dst_matte)
+        if !decode_selfie_matte_tensor(dims, out_data, dst_matte) {
+            return false;
+        }
+        // Orientation-aware input: portrait (or otherwise non-model-aspect)
+        // frames were letterboxed into the landscape model input by the fill
+        // helpers, so map the decoded matte back onto the full source frame.
+        let rect = fit_letterbox(width, height, self.input_w, self.input_h);
+        let full_frame =
+            rect.off_x == 0 && rect.off_y == 0 && rect.w == self.input_w && rect.h == self.input_h;
+        if full_frame {
+            return true;
+        }
+        if self.matte_scratch.len() < MATTE_BYTES {
+            self.matte_scratch.resize(MATTE_BYTES, 0);
+        }
+        self.matte_scratch[..MATTE_BYTES].copy_from_slice(&dst_matte[..MATTE_BYTES]);
+        remap_letterboxed_matte(
+            &self.matte_scratch[..MATTE_BYTES],
+            dst_matte,
+            rect,
+            self.input_w,
+            self.input_h,
+        )
     }
 }
 
@@ -988,19 +1094,23 @@ fn fill_nchw_rgb_01(
     out: &mut [f32],
 ) {
     let plane = dst_w * dst_h;
-    if out.len() < plane * 3 {
+    if out.len() < plane * 3 || src_w == 0 || src_h == 0 {
         return;
     }
+    // Orientation-aware: letterbox the source into the model input instead of
+    // stretching (portrait frames keep their aspect; padding reads as background).
+    let rect = fit_letterbox(src_w, src_h, dst_w, dst_h);
+    out[..plane * 3].fill(0.0);
     let inv = 1.0f32 / 255.0;
     let (ch_r, rest) = out.split_at_mut(plane);
     let (ch_g, ch_b) = rest.split_at_mut(plane);
 
-    for dy in 0..dst_h {
-        let sy = (((dy * src_h) + (dst_h / 2)) / dst_h).min(src_h - 1);
+    for dy in 0..rect.h {
+        let sy = (((dy * src_h) + (rect.h / 2)) / rect.h).min(src_h - 1);
         let src_row = sy * src_w * 4;
-        let dst_row = dy * dst_w;
-        for dx in 0..dst_w {
-            let sx = (((dx * src_w) + (dst_w / 2)) / dst_w).min(src_w - 1);
+        let dst_row = (rect.off_y + dy) * dst_w + rect.off_x;
+        for dx in 0..rect.w {
+            let sx = (((dx * src_w) + (rect.w / 2)) / rect.w).min(src_w - 1);
             let si = src_row + sx * 4;
             let di = dst_row + dx;
             ch_b[di] = bgra[si] as f32 * inv;
@@ -1018,17 +1128,21 @@ fn fill_nhwc_rgb_01(
     dst_h: usize,
     out: &mut [f32],
 ) {
-    if out.len() < dst_w * dst_h * 3 {
+    if out.len() < dst_w * dst_h * 3 || src_w == 0 || src_h == 0 {
         return;
     }
+    // Orientation-aware: letterbox the source into the model input instead of
+    // stretching (portrait frames keep their aspect; padding reads as background).
+    let rect = fit_letterbox(src_w, src_h, dst_w, dst_h);
+    out[..dst_w * dst_h * 3].fill(0.0);
     let inv = 1.0f32 / 255.0;
 
-    for dy in 0..dst_h {
-        let sy = (((dy * src_h) + (dst_h / 2)) / dst_h).min(src_h - 1);
+    for dy in 0..rect.h {
+        let sy = (((dy * src_h) + (rect.h / 2)) / rect.h).min(src_h - 1);
         let src_row = sy * src_w * 4;
-        let dst_row = dy * dst_w * 3;
-        for dx in 0..dst_w {
-            let sx = (((dx * src_w) + (dst_w / 2)) / dst_w).min(src_w - 1);
+        let dst_row = ((rect.off_y + dy) * dst_w + rect.off_x) * 3;
+        for dx in 0..rect.w {
+            let sx = (((dx * src_w) + (rect.w / 2)) / rect.w).min(src_w - 1);
             let si = src_row + sx * 4;
             let di = dst_row + dx * 3;
             out[di] = bgra[si + 2] as f32 * inv;
@@ -1168,16 +1282,35 @@ pub struct LocalVisionEngine {
     gesture: GestureDetector,
     last_face: Option<FaceRect>,
     frames_without_face: usize,
+    /// Retained so each ONNX session can be built lazily on first need (PM-3 = B).
+    config: VisionConfig,
+    ort_env: Option<Environment>,
+    ort_env_attempted: bool,
+    yunet_attempted: bool,
+    segmenter_attempted: bool,
+}
+
+/// Backend precedence when models load one at a time: DirectML wins over CPU,
+/// and any ONNX backend wins over the CPU fallback.
+fn promote_backend(current: MlBackendStatus, loaded: MlBackendStatus) -> MlBackendStatus {
+    if loaded == MlBackendStatus::OnnxDirectMl || current == MlBackendStatus::FastCpuFallback {
+        loaded
+    } else {
+        current
+    }
 }
 
 impl LocalVisionEngine {
-    /// Initializes the local vision engine, probing for `onnxruntime.dll` and ONNX models.
+    /// Initializes the local vision engine **without probing ONNX Runtime or
+    /// loading any session**: each model session is built lazily on its first
+    /// actual need (first face request loads YuNet only, first matte request
+    /// loads the segmenter only), and a failed/absent load is attempted once.
     ///
     /// **Never panics or fails startup**: if ONNX Runtime or any model file is absent or cannot
-    /// load, cleanly initializes with [`MlBackendStatus::FastCpuFallback`] (or partial ONNX
+    /// load, inference cleanly uses [`MlBackendStatus::FastCpuFallback`] (or partial ONNX
     /// coverage if only one model is present).
     pub fn new(config: &VisionConfig) -> Self {
-        let mut engine = Self {
+        Self {
             backend: MlBackendStatus::FastCpuFallback,
             yunet: None,
             segmenter: None,
@@ -1185,84 +1318,106 @@ impl LocalVisionEngine {
             gesture: GestureDetector::with_mode(config.gesture_mode),
             last_face: None,
             frames_without_face: 100,
-        };
-
-        if config.disable_onnx {
-            return engine;
+            config: config.clone(),
+            ort_env: None,
+            ort_env_attempted: false,
+            yunet_attempted: false,
+            segmenter_attempted: false,
         }
+    }
 
-        let Some(dylib_path) = discover_ort_dylib(config.ort_dylib_path.as_deref()) else {
+    /// Lazily initializes the shared ONNX Runtime environment (once per engine,
+    /// on top of the process-global cached environment).
+    fn ort_environment(&mut self) -> Option<Environment> {
+        if let Some(env) = self.ort_env.as_ref() {
+            return Some(env.clone());
+        }
+        if self.ort_env_attempted || self.config.disable_onnx {
+            return None;
+        }
+        self.ort_env_attempted = true;
+        let Some(dylib_path) = discover_ort_dylib(self.config.ort_dylib_path.as_deref()) else {
             tracing::debug!("ONNX Runtime library not found; using Fast CPU Fallback");
-            return engine;
+            return None;
         };
-
-        let yunet_path = discover_model_file(
-            config.model_dir.as_deref(),
-            &["yunet.onnx", "face_detection_yunet_2023mar.onnx"],
-        );
-        let seg_path = discover_model_file(
-            config.model_dir.as_deref(),
-            &["selfie_segmenter.onnx", "selfie_segmenter_landscape.onnx"],
-        );
-
-        if yunet_path.is_none() && seg_path.is_none() {
-            tracing::debug!(
-                ort = %dylib_path.display(),
-                "ONNX Runtime found but no local .onnx models staged; using Fast CPU Fallback"
-            );
-            return engine;
-        }
-
-        let env = match get_or_init_ort_env(&dylib_path) {
-            Ok(env) => env,
+        match get_or_init_ort_env(&dylib_path) {
+            Ok(env) => {
+                self.ort_env = Some(env.clone());
+                Some(env)
+            }
             Err(err) => {
                 tracing::warn!("{err}; falling back to Fast CPU Fallback");
-                return engine;
+                None
             }
+        }
+    }
+
+    /// Builds the YuNet session on first face-detection need; no-op afterwards.
+    fn ensure_yunet(&mut self) {
+        if self.yunet.is_some() || self.yunet_attempted {
+            return;
+        }
+        self.yunet_attempted = true;
+        if self.config.disable_onnx {
+            return;
+        }
+        let Some(path) = discover_model_file(
+            self.config.model_dir.as_deref(),
+            &["yunet.onnx", "face_detection_yunet_2023mar.onnx"],
+        ) else {
+            return;
         };
-
-        let mut active_backend = MlBackendStatus::FastCpuFallback;
-
-        if let Some(path) = yunet_path {
-            match build_session_with_best_ep(&env, &path) {
-                Ok((session, backend)) => {
-                    tracing::info!(
-                        model = %path.display(),
-                        backend = backend.status_label(),
-                        "Loaded local YuNet face detection model"
-                    );
-                    engine.yunet = Some(YunetModel::new(session, config.face_score_threshold));
-                    active_backend = backend;
-                }
-                Err(err) => {
-                    tracing::warn!("{err}; face detection will use Fast CPU Fallback");
-                }
+        let Some(env) = self.ort_environment() else {
+            return;
+        };
+        match build_session_with_best_ep(&env, &path) {
+            Ok((session, backend)) => {
+                tracing::info!(
+                    model = %path.display(),
+                    backend = backend.status_label(),
+                    "Loaded local YuNet face detection model"
+                );
+                self.backend = promote_backend(self.backend, backend);
+                self.yunet = Some(YunetModel::new(session, self.config.face_score_threshold));
+            }
+            Err(err) => {
+                tracing::warn!("{err}; face detection will use Fast CPU Fallback");
             }
         }
+    }
 
-        if let Some(path) = seg_path {
-            match build_session_with_best_ep(&env, &path) {
-                Ok((session, backend)) => {
-                    tracing::info!(
-                        model = %path.display(),
-                        backend = backend.status_label(),
-                        "Loaded local MediaPipe Selfie Segmentation model"
-                    );
-                    engine.segmenter = Some(SelfieSegmenterModel::new(session));
-                    if active_backend == MlBackendStatus::FastCpuFallback
-                        || backend == MlBackendStatus::OnnxDirectMl
-                    {
-                        active_backend = backend;
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!("{err}; portrait segmentation matte disabled");
-                }
+    /// Builds the selfie-segmentation session on first matte need; no-op afterwards.
+    fn ensure_segmenter(&mut self) {
+        if self.segmenter.is_some() || self.segmenter_attempted {
+            return;
+        }
+        self.segmenter_attempted = true;
+        if self.config.disable_onnx {
+            return;
+        }
+        let Some(path) = discover_model_file(
+            self.config.model_dir.as_deref(),
+            &["selfie_segmenter.onnx", "selfie_segmenter_landscape.onnx"],
+        ) else {
+            return;
+        };
+        let Some(env) = self.ort_environment() else {
+            return;
+        };
+        match build_session_with_best_ep(&env, &path) {
+            Ok((session, backend)) => {
+                tracing::info!(
+                    model = %path.display(),
+                    backend = backend.status_label(),
+                    "Loaded local MediaPipe Selfie Segmentation model"
+                );
+                self.backend = promote_backend(self.backend, backend);
+                self.segmenter = Some(SelfieSegmenterModel::new(session));
+            }
+            Err(err) => {
+                tracing::warn!("{err}; portrait segmentation matte disabled");
             }
         }
-
-        engine.backend = active_backend;
-        engine
     }
 
     /// Returns the active inference backend status.
@@ -1286,6 +1441,16 @@ impl LocalVisionEngine {
         self.segmenter.is_some()
     }
 
+    /// Honest Portrait Bokeh status: a loaded segmenter produces real mattes;
+    /// without one, bokeh blur is the explicitly labelled oval fallback.
+    pub fn portrait_bokeh_status_label(&self) -> &'static str {
+        if self.segmenter.is_some() {
+            SEGMENTATION_MATTE_ACTIVE_LABEL
+        } else {
+            FALLBACK_OVAL_BOKEH_LABEL
+        }
+    }
+
     /// Updates the gesture classifier repertoire (`CoreThree` vs `AllSix`).
     pub fn set_gesture_mode(&mut self, mode: GestureMode) {
         self.gesture.set_mode(mode);
@@ -1307,6 +1472,7 @@ impl LocalVisionEngine {
         width: usize,
         height: usize,
     ) -> Option<FaceRect> {
+        self.ensure_yunet();
         if let Some(yunet) = self.yunet.as_mut() {
             let detected = yunet.detect(upright_bgra, width, height, self.last_face);
             if let Some(f) = detected {
@@ -1340,6 +1506,7 @@ impl LocalVisionEngine {
         height: usize,
         rotation_deg: u32,
     ) -> Option<FaceRect> {
+        self.ensure_yunet();
         if self.yunet.is_none() {
             let face = self
                 .fallback_face
@@ -1361,6 +1528,7 @@ impl LocalVisionEngine {
         height: usize,
         dst_matte: &mut [u8],
     ) -> bool {
+        self.ensure_segmenter();
         let Some(seg) = self.segmenter.as_mut() else {
             return false;
         };
@@ -1637,6 +1805,7 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
         snap.status_label = backend.status_label();
         snap.has_face_model = has_face;
         snap.has_segmentation_model = has_seg;
+        snap.portrait_bokeh_status = engine.portrait_bokeh_status_label();
     }
     shared.ready.store(true, Ordering::Release);
 
@@ -1723,7 +1892,9 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
             None
         };
 
-        let matte = if consumer.want_matte && engine.has_segmentation_model() {
+        // Lazy per-model: asking for a matte is the segmenter's first-need
+        // trigger (`segment_person_upright` builds the session on demand).
+        let matte = if consumer.want_matte {
             // Find an exclusively owned slot in the 3-slot matte ring for zero-allocation reuse.
             let mut target_idx = None;
             for offset in 0..matte_pool.len() {
@@ -1777,7 +1948,27 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
 
         frame_seq = frame_seq.wrapping_add(1);
 
+        // Lazy loads above may have changed backend/model availability this
+        // frame; republish so snapshot + lock-free flags stay truthful.
+        let engine_backend = engine.backend_status();
+        let engine_has_face = engine.has_face_model();
+        let engine_has_seg = engine.has_segmentation_model();
+        shared
+            .backend
+            .store(engine_backend.to_u8(), Ordering::Release);
+        shared
+            .has_face_model
+            .store(engine_has_face, Ordering::Release);
+        shared
+            .has_segmentation_model
+            .store(engine_has_seg, Ordering::Release);
+
         if let Ok(mut snap) = shared.snapshot.lock() {
+            snap.backend = engine_backend;
+            snap.status_label = engine_backend.status_label();
+            snap.has_face_model = engine_has_face;
+            snap.has_segmentation_model = engine_has_seg;
+            snap.portrait_bokeh_status = engine.portrait_bokeh_status_label();
             snap.face = if consumer.want_face { face } else { None };
             snap.matte = matte;
             snap.gesture = gesture;
@@ -1866,6 +2057,111 @@ mod tests {
 
         let mut matte = vec![0u8; MATTE_BYTES];
         assert!(!engine.segment_person_upright(&bgra, 320, 180, &mut matte));
+    }
+
+    #[test]
+    fn local_vision_engine_loads_models_lazily_per_model_on_first_need() {
+        let cfg = VisionConfig {
+            disable_onnx: true,
+            ..VisionConfig::default()
+        };
+        let mut engine = LocalVisionEngine::new(&cfg);
+        // Construction alone must not probe ORT or build any session.
+        assert!(!engine.ort_env_attempted);
+        assert!(!engine.yunet_attempted);
+        assert!(!engine.segmenter_attempted);
+        assert!(!engine.has_face_model());
+        assert!(!engine.has_segmentation_model());
+        assert_eq!(
+            engine.portrait_bokeh_status_label(),
+            FALLBACK_OVAL_BOKEH_LABEL
+        );
+
+        // First face need attempts only YuNet; the segmenter stays untouched.
+        let bgra = make_synthetic_face_bgra(320, 180);
+        let _ = engine.detect_face_upright(&bgra, 320, 180);
+        assert!(engine.yunet_attempted);
+        assert!(!engine.segmenter_attempted);
+
+        // First matte need attempts only the segmenter.
+        let mut matte = vec![0u8; MATTE_BYTES];
+        assert!(!engine.segment_person_upright(&bgra, 320, 180, &mut matte));
+        assert!(engine.segmenter_attempted);
+    }
+
+    #[test]
+    fn promote_backend_prefers_directml_then_any_onnx_over_fallback() {
+        use MlBackendStatus::{FastCpuFallback, OnnxCpu, OnnxDirectMl};
+        assert_eq!(promote_backend(FastCpuFallback, OnnxCpu), OnnxCpu);
+        assert_eq!(promote_backend(OnnxCpu, OnnxDirectMl), OnnxDirectMl);
+        assert_eq!(promote_backend(OnnxDirectMl, OnnxCpu), OnnxDirectMl);
+        assert_eq!(promote_backend(OnnxCpu, FastCpuFallback), OnnxCpu);
+    }
+
+    #[test]
+    fn segmenter_letterbox_preserves_portrait_aspect() {
+        // Portrait 180x320 into the landscape 256x144 model input: height binds.
+        let rect = fit_letterbox(180, 320, 256, 144);
+        assert_eq!(rect.h, 144);
+        assert_eq!(rect.w, 81);
+        assert_eq!(rect.off_x, 87);
+        assert_eq!(rect.off_y, 0);
+        // Matching landscape aspect fills the whole input (no padding/remap).
+        let full = fit_letterbox(320, 180, 256, 144);
+        assert_eq!(
+            full,
+            LetterboxRect {
+                off_x: 0,
+                off_y: 0,
+                w: 256,
+                h: 144
+            }
+        );
+    }
+
+    #[test]
+    fn fill_nhwc_letterboxes_portrait_with_zero_padding() {
+        // Solid BGRA (B=10, G=20, R=30) portrait 2x4 into an 8x8 input:
+        // content is 4x8 centered at off_x=2; padding stays zero.
+        let mut bgra = vec![0u8; 2 * 4 * 4];
+        for px in bgra.chunks_exact_mut(4) {
+            px.copy_from_slice(&[10, 20, 30, 255]);
+        }
+        let mut out = vec![0.5f32; 8 * 8 * 3];
+        fill_nhwc_rgb_01(&bgra, 2, 4, 8, 8, &mut out);
+        let px = |x: usize, y: usize| {
+            let i = (y * 8 + x) * 3;
+            [out[i], out[i + 1], out[i + 2]]
+        };
+        assert_eq!(px(0, 4), [0.0, 0.0, 0.0]);
+        assert_eq!(px(7, 4), [0.0, 0.0, 0.0]);
+        let inv = 1.0f32 / 255.0;
+        assert_eq!(px(4, 4), [30.0 * inv, 20.0 * inv, 10.0 * inv]);
+    }
+
+    #[test]
+    fn remap_letterboxed_matte_spans_full_frame_width() {
+        // Model-space matte lit only inside the portrait content columns.
+        let rect = fit_letterbox(180, 320, MATTE_WIDTH, MATTE_HEIGHT);
+        let mut model = vec![0u8; MATTE_BYTES];
+        for y in 0..MATTE_HEIGHT {
+            for x in rect.off_x..rect.off_x + rect.w {
+                model[y * MATTE_WIDTH + x] = 200;
+            }
+        }
+        let mut dst = vec![0u8; MATTE_BYTES];
+        assert!(remap_letterboxed_matte(
+            &model,
+            &mut dst,
+            rect,
+            MATTE_WIDTH,
+            MATTE_HEIGHT
+        ));
+        // After remap the lit region spans the full canonical matte width.
+        let mid = (MATTE_HEIGHT / 2) * MATTE_WIDTH;
+        assert_eq!(dst[mid], 200);
+        assert_eq!(dst[mid + MATTE_WIDTH - 1], 200);
+        assert_eq!(dst[0], 200);
     }
 
     #[test]
@@ -1985,6 +2281,8 @@ mod tests {
             snap.matte.is_none(),
             "matte must be None when no segmentation model is loaded"
         );
+        assert!(!snap.has_segmentation_model);
+        assert_eq!(snap.portrait_bokeh_status, FALLBACK_OVAL_BOKEH_LABEL);
         assert!(snap.gesture.is_some());
         assert_eq!(snap.active_candidate, None);
         assert_eq!(snap.hold_progress, 0.0);

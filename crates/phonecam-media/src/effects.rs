@@ -1320,6 +1320,10 @@ fn kawase_pass_bg_u16(src: &[u16], dst: &mut [u16], w: usize, h: usize, offset: 
 ///
 /// If `matte` is empty or has invalid dimensions, falls back cleanly to
 /// [`apply_portrait_blur_with_scratch`] (oval vignette) so callers never crash.
+/// That fallback is the explicitly labelled oval path — callers surface it via
+/// `VisionSnapshot::portrait_bokeh_status`
+/// (`Fallback oval — segmentation unavailable`) instead of claiming segmented
+/// Portrait Bokeh.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_portrait_bokeh_with_matte(
     bgra: &mut [u8],
@@ -2148,7 +2152,7 @@ impl AutoFramingTracker {
             }
             crate::gesture::HandGesture::ThumbsUp => {
                 self.toggle_zoom(1.0, 2.0);
-                Some("👍 Thumbs Up: Confirmed")
+                Some("👍 Thumbs Up: Zoom Toggled (1.0x / 2.0x)")
             }
             crate::gesture::HandGesture::None => None,
         }
@@ -3260,7 +3264,7 @@ mod tests {
         };
         assert_eq!(
             tracker.handle_gesture(&thumbs_event),
-            Some("👍 Thumbs Up: Confirmed")
+            Some("👍 Thumbs Up: Zoom Toggled (1.0x / 2.0x)")
         );
         assert_eq!(tracker.target_zoom, 2.0);
 
