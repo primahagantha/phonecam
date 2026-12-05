@@ -1387,18 +1387,37 @@ class CameraController(private val context: Context) {
         private fun identityColorTransform(): ColorSpaceTransform =
             ColorSpaceTransform(intArrayOf(1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1))
 
+        /**
+         * Converts a white-balance Kelvin preset to RGGB channel gains for
+         * manual WB (`COLOR_CORRECTION_TRANSFORM` identity +
+         * `COLOR_CORRECTION_GAINS`, the Camera2 manual-WB pattern used at the
+         * two application sites in this file).
+         *
+         * D65 daylight (6500 K) is the neutral anchor: gains (1, 1, 1, 1).
+         * Below it the illuminant is warm, so only blue rises; above it the
+         * illuminant is blue, so only red rises. Green stays at 1.0. The
+         * previous curve instead crossed neutral (red == blue) at ~5833 K
+         * with both gains above 1 at 5000 K, so a plain daylight preset
+         * visibly tinted the picture and pushed channels toward clipping for
+         * no reason. The endpoints keep the old curve's ratios
+         * (2000 K: blue 2.8x red; 10000 K: red 2.5x blue).
+         *
+         * No [CameraCharacteristics] key exposes a valid range for
+         * `COLOR_CORRECTION_GAINS`, so the long-standing positive sanity
+         * clamp (0.5..4.0) is retained rather than inventing device data.
+         */
         fun kelvinToColorGains(kelvin: Int): ColorGains {
             val k = kelvin.coerceIn(2000, 10000).toFloat()
             val rGain: Float
             val bGain: Float
-            if (k < 5000f) {
-                val t = (k - 2000f) / 3000f
-                rGain = 1.0f + 0.3f * t
-                bGain = 2.8f - 1.2f * t
+            if (k < 6500f) {
+                val t = (6500f - k) / 4500f
+                rGain = 1.0f
+                bGain = 1.0f + 1.8f * t
             } else {
-                val t = (k - 5000f) / 5000f
-                rGain = 1.3f + 1.2f * t
-                bGain = 1.6f - 0.6f * t
+                val t = (k - 6500f) / 3500f
+                rGain = 1.0f + 1.5f * t
+                bGain = 1.0f
             }
             return ColorGains(rGain.coerceIn(0.5f, 4.0f), 1.0f, 1.0f, bGain.coerceIn(0.5f, 4.0f))
         }
