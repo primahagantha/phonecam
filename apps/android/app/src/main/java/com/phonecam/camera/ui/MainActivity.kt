@@ -157,7 +157,7 @@ import kotlinx.coroutines.delay
 /**
  * PhoneCam Android Studio Control Panel.
  *
- * Adapts cleanly between Portrait (compact Studio Top Bar + crisp 16:9 preview +
+ * Adapts cleanly between Portrait (compact Studio Top Bar + stream-ratio preview +
  * bottom NavigationBar) and Landscape (68dp left NavigationRail + 44dp compact
  * Studio Top Bar + full-height two-column live monitor & scrollable controls).
  */
@@ -856,7 +856,7 @@ private fun StatusScreen(
 
     if (isLandscape && showStreamPanel) {
         // Two-column Landscape Studio layout:
-        // Left (weight 1.25f): full-height undistorted 16:9 camera stage.
+        // Left (weight 1.25f): full-height undistorted stream-ratio camera stage.
         // Right (weight 1f): independently scrollable banners + ConnectionCard.
         Row(
             modifier = Modifier
@@ -1004,7 +1004,14 @@ private fun StreamPreviewOrSaving(
             modifier = modifier,
             streamWidth = streamWidth,
             streamHeight = streamHeight,
-            aspectRatio = 16f / 9f,
+            // Dynamic stage ratio from the dimensions resolved above
+            // (actual/requested stream), not a forced 16:9: 4:3 and portrait
+            // streams keep their own shape and letterbox instead of stretching.
+            aspectRatio = aspectRatioOf(
+                resolution = "${streamWidth}x$streamHeight",
+                sensorOrientation = sensorOrientation,
+                displayRotation = displayRotation,
+            ),
             mirror = state.mirror,
             orientationDegrees = sensorOrientation,
             displayRotationDegrees = displayRotation,
