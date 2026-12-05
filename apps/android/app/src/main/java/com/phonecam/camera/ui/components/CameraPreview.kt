@@ -66,11 +66,14 @@ private class PreviewParamsHolder(
 /**
  * The on-screen viewfinder monitor.
  *
- * Displays the exact same Camera2 stream sent to the PC inside an aspect-locked
- * `16:9` obsidian stage (`#06080C`). Both the Compose frame and the underlying
+ * Displays the exact same Camera2 stream sent to the PC inside an obsidian
+ * stage (`#06080C`) whose aspect ratio follows the selected stream size (and
+ * the displayed orientation) instead of a forced `16:9`: a 4:3 or portrait
+ * stream gets a 4:3 / 9:16 stage. Both the Compose frame and the underlying
  * [TextureView] transform enforce strict 1:1 pixel geometry so subjects never
  * stretch or squish regardless of view dimensions, stream resolution, or phone
- * rotation (`0° / 90° / 180° / 270°`).
+ * rotation (`0° / 90° / 180° / 270°`); any stage/stream mismatch remaining is
+ * letterboxed by the FitCenter transform, never stretched.
  */
 @Composable
 fun CameraPreview(
@@ -80,8 +83,13 @@ fun CameraPreview(
     streamWidth: Int = DEFAULT_STREAM_WIDTH,
     /** Active stream buffer height (landscape sensor space, e.g. 720 or 1080). */
     streamHeight: Int = DEFAULT_STREAM_HEIGHT,
-    /** Container aspect ratio; defaults to true 16:9 studio monitor framing. */
-    aspectRatio: Float = 16f / 9f,
+    /**
+     * Container aspect ratio. `0f` (the default) derives it from
+     * [streamWidth] x [streamHeight] and the displayed orientation, so the
+     * stage follows the chosen stream (16:9, 4:3, 9:16 portrait, ...) instead
+     * of forcing 16:9; a positive value is honoured verbatim.
+     */
+    aspectRatio: Float = 0f,
     /** Whether the picture should be horizontally mirrored. */
     mirror: Boolean = false,
     /** The camera sensor's orientation in degrees (typically 90 rear, 270 front). */
@@ -90,14 +98,25 @@ fun CameraPreview(
     displayRotationDegrees: Int = 0,
     /** Scale mode inside the TextureView. Defaults to FitCenter on obsidian stage. */
     scaleMode: PreviewScaleMode = PreviewScaleMode.FitCenter,
-    /** Optional compact overlay anchored inside the 16:9 stage bounds. */
+    /** Optional compact overlay anchored inside the stage bounds. */
     overlay: @Composable BoxScope.() -> Unit = {},
 ) {
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val stageColor = PhoneCamStudioTheme.colors.stageBackground
     val safeBufferWidth = if (streamWidth > 0) streamWidth else DEFAULT_STREAM_WIDTH
     val safeBufferHeight = if (streamHeight > 0) streamHeight else DEFAULT_STREAM_HEIGHT
-    val safeAspect = if (aspectRatio > 0f && aspectRatio.isFinite()) aspectRatio else 16f / 9f
+    // No explicit ratio: derive the stage ratio from the stream size the
+    // caller selected, inverted when the displayed frame is portrait — the
+    // same convention as `aspectRatioOf` in MainActivity (net rotation
+    // 90°/270° shows the stream as height/width). Buffer dimensions are
+    // landscape-normalised first, so 1280x720 and 720x1280 agree.
+    val derivedAspect = run {
+        val longSide = maxOf(safeBufferWidth, safeBufferHeight).toFloat()
+        val shortSide = minOf(safeBufferWidth, safeBufferHeight).toFloat()
+        val netRotation = ((orientationDegrees - displayRotationDegrees) % 360 + 360) % 360
+        if (netRotation == 90 || netRotation == 270) shortSide / longSide else longSide / shortSide
+    }
+    val safeAspect = if (aspectRatio > 0f && aspectRatio.isFinite()) aspectRatio else derivedAspect
 
     val params = remember {
         PreviewParamsHolder(

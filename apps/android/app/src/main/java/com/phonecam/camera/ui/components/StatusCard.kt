@@ -30,9 +30,10 @@ import com.phonecam.camera.ui.theme.warningContainer
  * asked for 1080p60 and is sending 720p30 is working as designed (PRD §13), and
  * showing both numbers is how the user sees that instead of suspecting a fault.
  *
- * It lives on the Output screen because that is what it describes: the shape of
- * the stream the desktop receives. The camera's own facts are on the Camera
- * screen, so the same number is never on screen twice.
+ * It lives on the Status screen, next to the connection it describes: the
+ * shape of the stream the desktop receives, what the phone is sending, and
+ * the phone's own health. The camera's own facts are on the Camera screen,
+ * so the same number is never on screen twice.
  */
 @Composable
 fun StatusCard(state: SessionState, modifier: Modifier = Modifier) {

@@ -109,6 +109,14 @@ internal fun availableResolutionPills(camera: CameraInfo?): List<ResolutionPillO
 
 /**
  * Maximum verified FPS for the currently selected resolution on [camera].
+ *
+ * The per-size map is authoritative: a camera that reaches 60 fps at 720p does
+ * not reach it at 4K, so a missing entry for an explicit resolution must not
+ * fall back to the camera-wide maximum (which is exactly how the 60 fps pill
+ * stayed lit after the user switched to 4K). Keys are matched
+ * landscape-normalised in either orientation, because capability maps have
+ * been probed with both `3840x2160` and `2160x3840` spellings. Only an empty
+ * per-size map (no probe data at all) may fall back to the camera-wide list.
  */
 internal fun maxFpsForSelectedResolution(camera: CameraInfo?, requestedResolution: String): Int {
     if (camera == null) return 30
@@ -117,10 +125,41 @@ internal fun maxFpsForSelectedResolution(camera: CameraInfo?, requestedResolutio
     }
     val parsed = VideoPreset.parseResolution(requestedResolution)
     val key = if (parsed != null) "${maxOf(parsed.first, parsed.second)}x${minOf(parsed.first, parsed.second)}" else requestedResolution
-    return camera.resolutionMaxFps[key]
-        ?: camera.fps.maxOrNull()
-        ?: 30
+    val reversedKey = if (parsed != null) "${minOf(parsed.first, parsed.second)}x${maxOf(parsed.first, parsed.second)}" else requestedResolution
+    camera.resolutionMaxFps[key]?.let { return it }
+    camera.resolutionMaxFps[reversedKey]?.let { return it }
+    if (camera.resolutionMaxFps.isNotEmpty()) return 30
+    return camera.fps.maxOrNull() ?: 30
 }
+
+/**
+ * The frame rate the UI may honestly show as selected for the chosen resolution.
+ *
+ * While streaming, the negotiated [negotiatedFps] (`SessionState.actualFps`)
+ * wins: it is what the encoder really configured. Otherwise the request is
+ * capped at the verified maximum for this resolution, so a stale 60 fps
+ * request carried over from a lower resolution can never light the 60 fps
+ * pill at 4K (max 30 there) — it resolves to that cap instead.
+ */
+internal fun effectiveFpsForPill(
+    requestedFps: Int?,
+    selectedResMaxFps: Int,
+    negotiatedFps: Int? = null,
+): Int? {
+    if (negotiatedFps != null && negotiatedFps > 0) return negotiatedFps
+    val requested = requestedFps ?: return null
+    if (requested <= 0) return null
+    return minOf(requested, selectedResMaxFps.coerceAtLeast(1))
+}
+
+/**
+ * The fps to send when the user switches resolution: keep the request only
+ * when this resolution can actually do it, otherwise drop to auto (`null`)
+ * and let the resolver pick the best supported rate instead of re-asserting
+ * an impossible 60 fps at (say) 4K.
+ */
+internal fun cappedFpsForResolution(requestedFps: Int?, maxFpsForResolution: Int): Int? =
+    requestedFps?.takeIf { it > 0 && it <= maxFpsForResolution }
 
 /**
  * Highest standard resolution tier on [camera] that supports at least 60 fps, or `null` if none.
@@ -195,7 +234,16 @@ fun OutputCard(
                     enabled = true,
                     onClick = {
                         if (!isSelected) {
-                            onSetVideo(option.wireValue, state.requestedFps)
+                            // Do not carry a 60 fps request into a resolution whose
+                            // verified maximum is lower (e.g. 4K30): drop to auto
+                            // for this resolution instead of re-asserting 60.
+                            onSetVideo(
+                                option.wireValue,
+                                cappedFpsForResolution(
+                                    state.requestedFps,
+                                    maxFpsForSelectedResolution(camera, option.wireValue),
+                                ),
+                            )
                         }
                     },
                 )
@@ -222,13 +270,34 @@ fun OutputCard(
             }
         }
         val fpsCandidates = listOf<Int?>(null, 24, 30, 60)
+        // The pill reflects the negotiated fps for the selected resolution
+        // (actualFps while streaming, otherwise the request capped at that
+        // resolution's verified maximum), never a bare assumption of 60.
+        val negotiatedFps = if (
+            state.isStreaming &&
+            state.actualFps != null &&
+            (
+                selectedRes.equals("auto", ignoreCase = true) ||
+                    state.actualResolution.isNullOrBlank() ||
+                    state.actualResolution.equals(selectedRes, ignoreCase = true)
+                )
+        ) {
+            state.actualFps
+        } else {
+            null
+        }
+        val effectiveFps = effectiveFpsForPill(
+            requestedFps = state.requestedFps,
+            selectedResMaxFps = selectedResMaxFps,
+            negotiatedFps = negotiatedFps,
+        )
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             fpsCandidates.forEach { fpsOption ->
-                val isSelected = state.requestedFps == fpsOption
+                val isSelected = effectiveFps == fpsOption
                 val supported = when (fpsOption) {
                     null -> true
                     60 -> selectedResMaxFps >= 60
@@ -276,18 +345,21 @@ private fun VideoSelectPill(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
+    // A disabled pill must never look selected: enabled gates the lit style,
+    // so an unsupported 60 fps at the chosen resolution stays dim even if a
+    // stale request still names it.
     val container = when {
-        selected -> MaterialTheme.colorScheme.primaryContainer
+        selected && enabled -> MaterialTheme.colorScheme.primaryContainer
         enabled -> MaterialTheme.colorScheme.surfaceVariant
         else -> MaterialTheme.colorScheme.surface
     }
     val content = when {
-        selected -> MaterialTheme.colorScheme.onPrimaryContainer
+        selected && enabled -> MaterialTheme.colorScheme.onPrimaryContainer
         enabled -> MaterialTheme.colorScheme.onSurface
         else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
     }
     val borderColor = when {
-        selected -> MaterialTheme.colorScheme.primary
+        selected && enabled -> MaterialTheme.colorScheme.primary
         enabled -> MaterialTheme.colorScheme.outline
         else -> MaterialTheme.colorScheme.outlineVariant
     }
