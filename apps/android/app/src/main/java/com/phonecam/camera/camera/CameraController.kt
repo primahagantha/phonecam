@@ -9,6 +9,8 @@ import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
@@ -54,6 +56,12 @@ data class ColorGains(
 ) {
     fun toRggbVector(): RggbChannelVector = RggbChannelVector(red, greenEven, greenOdd, blue)
 }
+
+/** A manual-exposure request after fallback + range clamping (either may be null). */
+data class ManualExposureValues(
+    val exposureTimeNs: Long?,
+    val sensitivityIso: Int?,
+)
 
 /**
  * Camera2 capture into a Surface.
@@ -149,6 +157,55 @@ class CameraController(private val context: Context) {
     @Volatile
     private var lastCameraId: String? = null
 
+    /**
+     * Requested manual exposure time (ns) / sensitivity (ISO), or null per
+     * dimension for "not requested". Stored raw as requested; every value
+     * actually written to a request is first clamped to the active camera's
+     * [CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE] /
+     * [CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE] (see
+     * [resolvedManualExposure]), so an out-of-range request can never reach
+     * the HAL unclamped. Both null means auto exposure.
+     */
+    @Volatile
+    private var manualExposureTimeNs: Long? = null
+    @Volatile
+    private var manualSensitivityIso: Int? = null
+
+    @Volatile
+    private var aeLocked = false
+
+    @Volatile
+    private var afLocked = false
+
+    /** Latest focus distance / exposure / sensitivity reported by the HAL. */
+    @Volatile
+    private var lastFocusDistance: Float? = null
+
+    @Volatile
+    private var lastExposureTimeNs: Long? = null
+
+    @Volatile
+    private var lastSensitivityIso: Int? = null
+
+    /**
+     * Records the HAL-reported 3A values every capture. These feed the two
+     * places that need the camera's current truth instead of a guess: filling
+     * the unspecified dimension of a manual-exposure request (copy the last
+     * auto result, then override one dimension), and AF lock (freeze at the
+     * currently reported focus distance).
+     */
+    private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult,
+        ) {
+            result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { lastFocusDistance = it }
+            result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExposureTimeNs = it }
+            result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastSensitivityIso = it }
+        }
+    }
+
     /** Stored exposure compensation in clamped AE steps (see [setExposure]). */
     val currentExposure: Int
         get() = exposureCompensation
@@ -158,6 +215,20 @@ class CameraController(private val context: Context) {
 
     val currentFocusDistance: Float?
         get() = manualFocusDistance
+
+    /** Requested manual exposure time in ns, or null when auto. */
+    val currentManualExposureTimeNs: Long?
+        get() = manualExposureTimeNs
+
+    /** Requested manual sensitivity (ISO), or null when auto. */
+    val currentManualSensitivityIso: Int?
+        get() = manualSensitivityIso
+
+    val isAeLocked: Boolean
+        get() = aeLocked
+
+    val isAfLocked: Boolean
+        get() = afLocked
 
     @Volatile
     private var activeConfig: ResolvedVideoConfig? = null
@@ -531,11 +602,11 @@ class CameraController(private val context: Context) {
             if (current is CameraConstrainedHighSpeedCaptureSession) {
                 current.setRepeatingBurst(
                     current.createHighSpeedRequestList(builder.build()),
-                    null,
+                    captureCallback,
                     handler,
                 )
             } else {
-                current.setRepeatingRequest(builder.build(), null, handler)
+                current.setRepeatingRequest(builder.build(), captureCallback, handler)
             }
         }.onFailure { Log.w(TAG, "applyRequest rejected by camera session: ${it.message}") }
     }
@@ -758,6 +829,25 @@ class CameraController(private val context: Context) {
 
             val preferFastIsp = effectiveResolved.fps >= 60
 
+            // Manual exposure is resolved (and clamped to this camera's
+            // ranges) once per session build. A constrained high-speed
+            // session rejects the sensor keys, so a manual request there is
+            // deferred exactly like EV/WB: stored, applied in the next normal
+            // session. Antibanding below is untouched by this: the configured
+            // mode is still resolved and set in the non-high-speed block.
+            val manualResolved = if (!highSpeed && characteristics != null) {
+                resolvedManualExposure(characteristics)
+            } else {
+                null
+            }
+            if ((manualExposureTimeNs != null || manualSensitivityIso != null) && manualResolved == null) {
+                Log.w(
+                    TAG,
+                    "Manual exposure unavailable on camera ${camera.id} " +
+                        "(no MANUAL_SENSOR capability or no sensor ranges); keeping auto exposure",
+                )
+            }
+
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                 addTarget(targetSurface)
                 // The viewfinder is a second output of the same request. Adding it
@@ -771,8 +861,19 @@ class CameraController(private val context: Context) {
                     val maxFocus = characteristics?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f
                     val clamped = manualFocusDistance!!.coerceIn(0f, maxFocus)
                     set(CaptureRequest.LENS_FOCUS_DISTANCE, clamped)
+                } else if (afLocked && lastFocusDistance != null) {
+                    // AF lock across a session rebuild: freeze at the focus
+                    // distance the HAL last reported, instead of letting the
+                    // fresh session hunt again.
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    val maxFocus = characteristics?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f
+                    set(CaptureRequest.LENS_FOCUS_DISTANCE, lastFocusDistance!!.coerceIn(0f, maxFocus))
+                    set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
                 } else {
                     set(CaptureRequest.CONTROL_AF_MODE, afMode)
+                    if (afLocked) {
+                        set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                    }
                 }
                 set(
                     CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
@@ -794,7 +895,16 @@ class CameraController(private val context: Context) {
                     // timing error.
                     fpsRange,
                 )
-                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                // Manual exposure (Camera2 contract): SENSOR_EXPOSURE_TIME /
+                // SENSOR_SENSITIVITY are only effective with AE OFF, and the
+                // values here are already clamped to the sensor ranges.
+                if (manualResolved != null) {
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    manualResolved.exposureTimeNs?.let { set(CaptureRequest.SENSOR_EXPOSURE_TIME, it) }
+                    manualResolved.sensitivityIso?.let { set(CaptureRequest.SENSOR_SENSITIVITY, it) }
+                } else {
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                }
                 if (torchEnabled) {
                     set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
                 }
@@ -803,6 +913,11 @@ class CameraController(private val context: Context) {
                         val expRange = characteristics?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
                         val clamped = if (expRange != null) exposureCompensation.coerceIn(expRange.lower, expRange.upper) else exposureCompensation
                         set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clamped)
+                    }
+                    // AE lock is meaningless under manual exposure (AE is OFF
+                    // there); it takes effect again when auto is restored.
+                    if (aeLocked && manualResolved == null) {
+                        set(CaptureRequest.CONTROL_AE_LOCK, true)
                     }
                     // Anti-banding at 50 Hz: the mains frequency here is 50 Hz, and
                     // without this the camera's exposure beats against the lamps.
@@ -899,11 +1014,11 @@ class CameraController(private val context: Context) {
                             val speed = configured as CameraConstrainedHighSpeedCaptureSession
                             speed.setRepeatingBurst(
                                 speed.createHighSpeedRequestList(builder.build()),
-                                null,
+                                captureCallback,
                                 handler,
                             )
                         } else {
-                            configured.setRepeatingRequest(builder.build(), null, handler)
+                            configured.setRepeatingRequest(builder.build(), captureCallback, handler)
                         }
                         Log.i(
                             TAG,
@@ -1189,6 +1304,9 @@ class CameraController(private val context: Context) {
      * When [diopters] is null, returns CONTROL_AF_MODE to CONTINUOUS_PICTURE or best supported AF mode.
      */
     fun setFocusDistance(diopters: Float?) {
+        // An explicit manual/auto focus request supersedes an AF lock: the
+        // lock froze the previous distance, this call sets a new one.
+        afLocked = false
         manualFocusDistance = diopters
         val builder = requestBuilder ?: return
         val characteristics = device?.id?.let { getCharacteristics(it) }
@@ -1205,6 +1323,167 @@ class CameraController(private val context: Context) {
             applyRequest(builder)
             Log.i(TAG, "Applied focus distance: ${diopters?.let { "${it} diopters" } ?: "AUTO"}")
         }.onFailure { Log.d(TAG, "setFocusDistance failed: ${it.javaClass.simpleName}") }
+    }
+
+    /**
+     * Resolves the stored manual exposure against [characteristics]: each
+     * dimension falls back to the HAL's last reported value, then is clamped
+     * to the sensor range. Returns null when auto exposure is requested, or
+     * when neither dimension can be resolved on this camera.
+     */
+    private fun resolvedManualExposure(characteristics: CameraCharacteristics): ManualExposureValues? =
+        resolveManualExposure(
+            requestedTimeNs = manualExposureTimeNs,
+            requestedIso = manualSensitivityIso,
+            lastTimeNs = lastExposureTimeNs,
+            lastIso = lastSensitivityIso,
+            timeRangeNs = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+                ?.let { it.lower..it.upper },
+            isoRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                ?.let { it.lower..it.upper },
+        )
+
+    /** True when this camera advertises manual sensor control per Camera2. */
+    internal fun supportsManualExposure(characteristics: CameraCharacteristics): Boolean {
+        val caps = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+            ?: return false
+        if (!caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)) return false
+        return characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) != null &&
+            characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) != null
+    }
+
+    /**
+     * Sets or clears manual exposure (shutter / ISO).
+     *
+     * Either dimension may be null: the unspecified dimension keeps the
+     * HAL's last reported value (the lock-then-copy procedure Camera2
+     * documents for AE-to-manual switches), clamped to the sensor range.
+     * Both null restores auto exposure (`CONTROL_AE_MODE_ON`); EV
+     * compensation stored via [setExposure] applies again then. A camera
+     * without `MANUAL_SENSOR` capability or sensor ranges keeps auto
+     * exposure and the request is logged, never passed through raw.
+     *
+     * In a constrained high-speed session the sensor keys are rejected like
+     * the other ISP keys: the request is stored and deferred to the next
+     * normal session (see [proControlsLockedByHighSpeed]).
+     */
+    fun setManualExposure(exposureTimeNs: Long?, sensitivityIso: Int?) {
+        manualExposureTimeNs = exposureTimeNs
+        manualSensitivityIso = sensitivityIso
+        if (isHighSpeedSession) {
+            Log.i(
+                TAG,
+                "Manual exposure deferred: constrained 60fps high-speed session cannot apply sensor keys; " +
+                    "stored timeNs=$exposureTimeNs iso=$sensitivityIso applies in a normal session",
+            )
+            return
+        }
+        val builder = requestBuilder ?: return
+        val characteristics = device?.id?.let { getCharacteristics(it) }
+        val resolved = if (exposureTimeNs == null && sensitivityIso == null) {
+            null
+        } else if (characteristics != null) {
+            resolvedManualExposure(characteristics)
+        } else {
+            null
+        }
+        if ((exposureTimeNs != null || sensitivityIso != null) && resolved == null) {
+            Log.w(
+                TAG,
+                "Manual exposure unsupported here (timeNs=$exposureTimeNs iso=$sensitivityIso); " +
+                    "keeping the current AE mode instead of forwarding unclamped values",
+            )
+            return
+        }
+        runCatching {
+            if (resolved != null) {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                resolved.exposureTimeNs?.let { builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, it) }
+                resolved.sensitivityIso?.let { builder.set(CaptureRequest.SENSOR_SENSITIVITY, it) }
+            } else {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, null)
+                builder.set(CaptureRequest.SENSOR_SENSITIVITY, null)
+            }
+            applyRequest(builder)
+            Log.i(
+                TAG,
+                "Applied manual exposure: timeNs=${resolved?.exposureTimeNs} iso=${resolved?.sensitivityIso} " +
+                    "(requested timeNs=$exposureTimeNs iso=$sensitivityIso)",
+            )
+        }.onFailure { Log.d(TAG, "setManualExposure failed: ${it.javaClass.simpleName}") }
+    }
+
+    /**
+     * Locks or unlocks auto exposure ([CaptureRequest.CONTROL_AE_LOCK]).
+     * The lock holds the AE algorithm's latest parameters; it is inert while
+     * manual exposure is active (AE OFF) and applies again on auto restore.
+     * Stored across session rebuilds, like the other pro controls.
+     */
+    fun setAeLocked(locked: Boolean) {
+        aeLocked = locked
+        if (isHighSpeedSession) {
+            Log.i(TAG, "AE lock deferred: high-speed session; stored locked=$locked applies in a normal session")
+            return
+        }
+        val builder = requestBuilder ?: return
+        val characteristics = device?.id?.let { getCharacteristics(it) }
+        if (characteristics != null && resolvedManualExposure(characteristics) != null) {
+            Log.i(TAG, "AE lock stored (locked=$locked); inert while manual exposure is active")
+            return
+        }
+        runCatching {
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, locked)
+            applyRequest(builder)
+            Log.i(TAG, "Applied AE lock: $locked")
+        }.onFailure { Log.d(TAG, "setAeLocked failed: ${it.javaClass.simpleName}") }
+    }
+
+    /**
+     * Locks or unlocks autofocus.
+     *
+     * Lock prefers the deterministic freeze: `CONTROL_AF_MODE_OFF` at the
+     * focus distance the HAL last reported (or the stored manual distance).
+     * Before any result has reported a distance it falls back to the
+     * documented trigger sequence — one `CONTROL_AF_TRIGGER_START` capture,
+     * then back to `IDLE` — which locks AF where it converges. Unlock
+     * cancels the trigger and restores manual distance or the continuous
+     * mode this camera would otherwise use, without tearing the session down.
+     */
+    fun setAfLocked(locked: Boolean) {
+        afLocked = locked
+        val builder = requestBuilder ?: return
+        val characteristics = device?.id?.let { getCharacteristics(it) }
+        val maxFocus = characteristics?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f
+        runCatching {
+            if (locked) {
+                val dist = lastFocusDistance ?: manualFocusDistance
+                if (dist != null) {
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, dist.coerceIn(0f, maxFocus))
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                } else {
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    applyRequest(builder)
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                }
+            } else {
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                if (manualFocusDistance != null) {
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    builder.set(
+                        CaptureRequest.LENS_FOCUS_DISTANCE,
+                        manualFocusDistance!!.coerceIn(0f, maxFocus),
+                    )
+                } else {
+                    val defaultAfMode = characteristics?.let { selectAfMode(it) }
+                        ?: CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, defaultAfMode)
+                }
+            }
+            applyRequest(builder)
+            Log.i(TAG, "Applied AF lock: $locked")
+        }.onFailure { Log.d(TAG, "setAfLocked failed: ${it.javaClass.simpleName}") }
     }
 
     /** Re-applies the requested frame rate without tearing down the session. */
@@ -1380,6 +1659,47 @@ class CameraController(private val context: Context) {
 
         /** Clamps an AE-step count to the device's compensation range. */
         internal fun clampAeSteps(steps: Int, lower: Int, upper: Int): Int = steps.coerceIn(lower, upper)
+
+        /** Clamps an exposure time to `[minNs, maxNs]`; a degenerate range passes the value through. */
+        internal fun clampExposureTimeNs(requestedNs: Long, minNs: Long, maxNs: Long): Long =
+            if (minNs > maxNs) requestedNs else requestedNs.coerceIn(minNs, maxNs)
+
+        /** Clamps an ISO sensitivity to `[minIso, maxIso]`; a degenerate range passes the value through. */
+        internal fun clampSensitivityIso(requestedIso: Int, minIso: Int, maxIso: Int): Int =
+            if (minIso > maxIso) requestedIso else requestedIso.coerceIn(minIso, maxIso)
+
+        /**
+         * Pure manual-exposure resolution: both dimensions unrequested means
+         * auto ([ManualExposureValues] null); an unrequested dimension takes
+         * the HAL's last reported value; every resolved value is clamped to
+         * its sensor range; a dimension whose range the camera does not
+         * advertise is dropped instead of forwarded raw. Returns null when
+         * nothing can be resolved.
+         */
+        internal fun resolveManualExposure(
+            requestedTimeNs: Long?,
+            requestedIso: Int?,
+            lastTimeNs: Long?,
+            lastIso: Int?,
+            timeRangeNs: LongRange?,
+            isoRange: IntRange?,
+        ): ManualExposureValues? {
+            if (requestedTimeNs == null && requestedIso == null) return null
+            val timeNs = when {
+                timeRangeNs == null -> null
+                requestedTimeNs != null -> clampExposureTimeNs(requestedTimeNs, timeRangeNs.first, timeRangeNs.last)
+                lastTimeNs != null -> clampExposureTimeNs(lastTimeNs, timeRangeNs.first, timeRangeNs.last)
+                else -> null
+            }
+            val iso = when {
+                isoRange == null -> null
+                requestedIso != null -> clampSensitivityIso(requestedIso, isoRange.first, isoRange.last)
+                lastIso != null -> clampSensitivityIso(lastIso, isoRange.first, isoRange.last)
+                else -> null
+            }
+            if (timeNs == null && iso == null) return null
+            return ManualExposureValues(exposureTimeNs = timeNs, sensitivityIso = iso)
+        }
 
         internal fun supportsNormalAe60ForDuration(aeMaxFps: Int, minFrameDurationNs: Long): Boolean =
             aeMaxFps >= 60 && minFrameDurationNs in 1L..CameraCapabilityProbe.MAX_60FPS_FRAME_DURATION_NS

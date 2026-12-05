@@ -1,6 +1,7 @@
 package com.phonecam.camera.camera
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -53,5 +54,64 @@ class ProControlsF4Test {
         // no channel is pushed above neutral on both sides at once.
         assertEquals(1.0f, CameraController.kelvinToColorGains(5000).red, 0.0001f)
         assertEquals(1.0f, CameraController.kelvinToColorGains(8000).blue, 0.0001f)
+    }
+
+    // ------------------------------------------------- manual ISO/shutter --
+
+    @Test
+    fun `exposure time and ISO clamp to the advertised sensor ranges`() {
+        // Range as a SENSOR_INFO_EXPOSURE_TIME_RANGE would advertise (ns).
+        assertEquals(100_000L, CameraController.clampExposureTimeNs(1L, 100_000L, 100_000_000L))
+        assertEquals(100_000_000L, CameraController.clampExposureTimeNs(Long.MAX_VALUE, 100_000L, 100_000_000L))
+        assertEquals(8_333_333L, CameraController.clampExposureTimeNs(8_333_333L, 100_000L, 100_000_000L))
+        // Degenerate range passes the value through instead of throwing.
+        assertEquals(42L, CameraController.clampExposureTimeNs(42L, 10L, 1L))
+
+        assertEquals(50, CameraController.clampSensitivityIso(1, 50, 3200))
+        assertEquals(3200, CameraController.clampSensitivityIso(999_999, 50, 3200))
+        assertEquals(400, CameraController.clampSensitivityIso(400, 50, 3200))
+        assertEquals(7, CameraController.clampSensitivityIso(7, 10, 1))
+    }
+
+    @Test
+    fun `manual exposure resolution falls back to last HAL values and clamps`() {
+        val timeRange = 100_000L..100_000_000L
+        val isoRange = 50..3200
+
+        // Both unrequested = auto.
+        assertNull(
+            CameraController.resolveManualExposure(null, null, 8_333_333L, 400, timeRange, isoRange),
+        )
+
+        // ISO only: shutter keeps the last reported exposure time.
+        val isoOnly = CameraController.resolveManualExposure(null, 800, 8_333_333L, 400, timeRange, isoRange)
+        assertEquals(8_333_333L, isoOnly?.exposureTimeNs)
+        assertEquals(800, isoOnly?.sensitivityIso)
+
+        // Out-of-range requests are clamped, never forwarded raw.
+        val clamped = CameraController.resolveManualExposure(1L, 999_999, null, null, timeRange, isoRange)
+        assertEquals(100_000L, clamped?.exposureTimeNs)
+        assertEquals(3200, clamped?.sensitivityIso)
+    }
+
+    @Test
+    fun `manual exposure resolution drops dimensions the camera does not advertise`() {
+        val timeRange = 100_000L..100_000_000L
+
+        // No ISO range advertised: ISO dropped, shutter still manual.
+        val timeOnly = CameraController.resolveManualExposure(16_666_667L, 800, null, null, timeRange, null)
+        assertEquals(16_666_667L, timeOnly?.exposureTimeNs)
+        assertNull(timeOnly?.sensitivityIso)
+
+        // Neither dimension resolvable (no ranges, no last values) = auto.
+        assertNull(
+            CameraController.resolveManualExposure(16_666_667L, 800, null, null, null, null),
+        )
+
+        // Requested dimension without a last value and without... shutter
+        // requested but no time range: dropped, ISO from request survives.
+        val isoSurvives = CameraController.resolveManualExposure(16_666_667L, 200, null, null, null, 50..3200)
+        assertNull(isoSurvives?.exposureTimeNs)
+        assertEquals(200, isoSurvives?.sensitivityIso)
     }
 }
