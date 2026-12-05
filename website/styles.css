@@ -674,6 +674,29 @@ code {
   font-size: 0.95rem;
 }
 
+.guide-commands {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.guide-commands li + li {
+  margin-top: 6px;
+}
+
+.guide-commands code {
+  display: block;
+  overflow-x: auto;
+  white-space: nowrap;
+  padding: 8px 10px;
+}
+
+.guide-note {
+  margin: 16px 0 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
 .android-callout {
   display: grid;
   grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
