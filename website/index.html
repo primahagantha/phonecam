@@ -34,6 +34,8 @@
         <a href="#lab">Interactive Lab</a>
         <a href="#ads">Motion Ads</a>
         <a href="#architecture">Architecture</a>
+        <a href="#penggunaan">Penggunaan</a>
+        <a href="#pengembangan">Pengembangan</a>
         <a href="#download">Download</a>
       </nav>
 
@@ -64,6 +66,8 @@
         <a href="#lab">Interactive Lab</a>
         <a href="#ads">Motion Ads</a>
         <a href="#architecture">Architecture</a>
+        <a href="#penggunaan">Penggunaan</a>
+        <a href="#pengembangan">Pengembangan</a>
         <a href="#download">Download</a>
         <a href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
       </nav>
@@ -110,18 +114,10 @@
           </p>
 
           <div class="install-box reveal-item" style="--stagger: 240ms;">
-            <div class="install-tabs" role="tablist" aria-label="Package manager install commands">
-              <button type="button" class="install-tab is-active" role="tab" aria-selected="true" data-install="winget">WinGet</button>
-              <button type="button" class="install-tab" role="tab" aria-selected="false" data-install="scoop">Scoop</button>
-              <button type="button" class="install-tab" role="tab" aria-selected="false" data-install="obtainium">Obtainium (Android)</button>
-            </div>
             <div class="install-cmd-row">
-              <code class="mono install-cmd" id="install-command-text">winget install PhoneCam.PhoneCam</code>
-              <button type="button" class="btn-copy" id="copy-install-btn" aria-label="Copy install command">
-                <span id="copy-install-label">Copy</span>
-              </button>
+              <a class="btn btn-primary btn-sm" href="https://github.com/primahagantha/phonecam/releases/latest">Download from GitHub Releases</a>
             </div>
-            <p class="install-note" id="install-note-text">Installs phonecam.exe, Win10/11 user-mode virtual cameras, ADB, and PhoneCam.apk. Manifest staged in packaging/winget.</p>
+            <p class="install-note">WinGet &amp; Scoop: segera hadir setelah paketnya live.</p>
           </div>
         </div>
 
@@ -693,6 +689,138 @@
             </details>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- PENGGUNAAN -->
+    <section class="section section-alt" id="penggunaan">
+      <div class="container">
+        <div class="section-head reveal-item">
+          <h2 class="section-title">Penggunaan</h2>
+          <p class="section-sub">
+            Dari instalasi sampai <code>PhoneCam Camera</code> muncul di aplikasi panggilanmu — lewat USB atau Wi-Fi, dengan port TCP <code>48721</code> yang sama.
+          </p>
+        </div>
+
+        <div class="feature-asymmetric-grid">
+          <article class="pillar-card reveal-item">
+            <div class="pillar-header">
+              <h3>1. Instal di Windows</h3>
+            </div>
+            <p>
+              Unduh Windows installer dari GitHub Releases (bagian Download di bawah). Installer memasang <code>phonecam.exe</code>, virtual camera Win10/11, <code>adb.exe</code>, dan <code>PhoneCam.apk</code>, lalu mendaftarkan virtual camera yang sesuai dengan versi Windows-mu. Versi portabel: ekstrak ZIP, jalankan <code>phonecam-vcam-register.exe --register</code> sebagai Administrator, lalu buka <code>phonecam.exe</code>.
+            </p>
+          </article>
+
+          <article class="pillar-card reveal-item" style="--stagger: 70ms;">
+            <div class="pillar-header">
+              <h3>2. Pasangkan HP via QR pairing</h3>
+            </div>
+            <p>
+              Pasang <code>PhoneCam.apk</code> di Android 8.0+ (API 26+) — dari GitHub Releases, atau lewat tombol <strong>Install app on phone</strong> di tab Setup desktop saat HP terhubung via USB. Di aplikasi Android, pindai QR pairing yang ditampilkan desktop, lalu setujui di desktop. Token QR sekali pakai dengan TTL 5 menit; sesi berikutnya memakai secret perangkat yang tersimpan di desktop.
+            </p>
+          </article>
+
+          <article class="pillar-card reveal-item">
+            <div class="pillar-header">
+              <h3>3. USB atau Wi-Fi, port yang sama</h3>
+            </div>
+            <p>
+              <strong>USB:</strong> aktifkan USB debugging, hubungkan kabel data. PhoneCam otomatis menjalankan <code>adb reverse tcp:48721 tcp:48721</code>, sehingga HP menghubungi <code>127.0.0.1:48721</code>. <strong>Wi-Fi:</strong> sambungkan PC dan HP ke LAN yang sama, lalu pindai QR dari aplikasi Android. Kedua jalur memakai TCP <code>48721</code> dengan handshake yang sama.
+            </p>
+          </article>
+
+          <article class="pillar-card reveal-item" style="--stagger: 70ms;">
+            <div class="pillar-header">
+              <h3>4. Aktifkan di OBS, Zoom, Discord</h3>
+            </div>
+            <p>
+              Pilih <code>PhoneCam Camera</code> sebagai sumber kamera di OBS Studio, Zoom, atau Discord. Jika belum muncul, jalankan <code>phonecam-vcam-register.exe --status</code> atau <code>--register</code> dari terminal Administrator untuk memeriksa atau mendaftarkan virtual camera.
+            </p>
+          </article>
+
+          <article class="pillar-card pillar-wide reveal-item">
+            <div class="pillar-header">
+              <h3>5. Pengaturan dasar</h3>
+            </div>
+            <p>
+              Di tab Camera, pilih Resolution dan Frame Rate secara terpisah — misalnya 1080p60 atau 4K30 sesuai kemampuan sensor HP. Ganti lensa (<code>0.5x</code>, <code>1.0x</code>, <code>3.0x</code>, <code>Front</code>) dan sesuaikan Exposure EV, White Balance Kelvin, fokus manual, serta anti-flicker <code>50Hz</code>/<code>60Hz</code> langsung saat streaming, tanpa memutus sesi.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- PENGEMBANGAN -->
+    <section class="section" id="pengembangan">
+      <div class="container">
+        <div class="section-head reveal-item">
+          <h2 class="section-title">Pengembangan</h2>
+          <p class="section-sub">
+            Bangun dan uji PhoneCam dari source. Prasyarat ringkas: Rust 1.85+ (stable, MSVC di Windows); untuk Android perlu JDK 17 dan Android SDK/NDK.
+          </p>
+        </div>
+
+        <div class="feature-asymmetric-grid">
+          <article class="pillar-card reveal-item">
+            <div class="pillar-header">
+              <h3>Build desktop</h3>
+            </div>
+            <p>Jalankan aplikasi dari source, atau bangun binary rilis:</p>
+            <ul class="guide-commands">
+              <li><code>cargo run -p phonecam-app</code></li>
+              <li><code>cargo build --release -p phonecam-app</code></li>
+            </ul>
+          </article>
+
+          <article class="pillar-card reveal-item" style="--stagger: 70ms;">
+            <div class="pillar-header">
+              <h3>Test</h3>
+            </div>
+            <p>Suite Rust workspace, lalu JVM unit test Android:</p>
+            <ul class="guide-commands">
+              <li><code>cargo test --workspace</code></li>
+              <li><code>cd apps\android</code></li>
+              <li><code>.\gradlew.bat test</code></li>
+            </ul>
+          </article>
+
+          <article class="pillar-card reveal-item">
+            <div class="pillar-header">
+              <h3>Build Android</h3>
+            </div>
+            <p>Bangun ulang Rust JNI core, lalu assemble APK:</p>
+            <ul class="guide-commands">
+              <li><code>.\scripts\build-android-core.ps1</code></li>
+              <li><code>cd apps\android</code></li>
+              <li><code>.\gradlew.bat assembleRelease</code></li>
+            </ul>
+          </article>
+
+          <article class="pillar-card reveal-item" style="--stagger: 70ms;">
+            <div class="pillar-header">
+              <h3>Variabel lingkungan penting</h3>
+            </div>
+            <dl class="spec-list compact">
+              <div class="spec-row">
+                <dt><code>PHONECAM_PORT</code></dt>
+                <dd>Override port TCP layanan (default <code>48721</code>)</dd>
+              </div>
+              <div class="spec-row">
+                <dt><code>ANDROID_SERIAL</code></dt>
+                <dd>Serial device Android target untuk adb; bila tidak diisi, dideteksi dari adb</dd>
+              </div>
+              <div class="spec-row">
+                <dt><code>PHONECAM_ADB_PATH</code></dt>
+                <dd>Path <code>adb.exe</code> alternatif; fallback ke dist/unpacked/adb.exe, PATH, atau lokasi SDK standar</dd>
+              </div>
+            </dl>
+          </article>
+        </div>
+
+        <p class="guide-note reveal-item">
+          Dokumentasi di repo: <code>docs/architecture.md</code> · <code>CONTRIBUTING.md</code>
+        </p>
       </div>
     </section>
 

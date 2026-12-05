@@ -422,37 +422,6 @@ code {
   max-width: 100%;
 }
 
-.install-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 12px;
-}
-
-.install-tab {
-  min-height: 34px;
-  padding: 0 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-muted);
-  font-family: var(--font-sans);
-  font-size: 0.84rem;
-  font-weight: 600;
-  transition: color var(--dur-fast) var(--ease-studio), background-color var(--dur-fast) var(--ease-studio), border-color var(--dur-fast) var(--ease-studio);
-}
-
-.install-tab:hover {
-  color: var(--text);
-  background: var(--surface-well);
-}
-
-.install-tab.is-active {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--text);
-}
-
 .install-cmd-row {
   display: flex;
   align-items: center;
@@ -463,43 +432,6 @@ code {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 8px 10px 8px 12px;
-}
-
-.install-cmd {
-  background: transparent;
-  border: 0;
-  padding: 0;
-  min-width: 0;
-  flex: 1 1 auto;
-  font-size: 0.83rem;
-  color: var(--text);
-  overflow-x: auto;
-  white-space: nowrap;
-}
-
-.btn-copy {
-  flex-shrink: 0;
-  min-height: 34px;
-  padding: 0 12px;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--text);
-  font-family: var(--font-mono);
-  font-size: 0.78rem;
-  font-weight: 500;
-  transition: border-color var(--dur-fast) var(--ease-studio), background-color var(--dur-fast) var(--ease-studio);
-}
-
-.btn-copy:hover {
-  border-color: var(--accent);
-  background: var(--surface-well);
-}
-
-.btn-copy.is-copied {
-  border-color: var(--tally);
-  background: var(--tally-soft);
-  color: #ECFDF5;
 }
 
 .install-note {
@@ -740,6 +672,29 @@ code {
   margin: 0;
   color: var(--text-muted);
   font-size: 0.95rem;
+}
+
+.guide-commands {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.guide-commands li + li {
+  margin-top: 6px;
+}
+
+.guide-commands code {
+  display: block;
+  overflow-x: auto;
+  white-space: nowrap;
+  padding: 8px 10px;
+}
+
+.guide-note {
+  margin: 16px 0 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
 }
 
 .android-callout {

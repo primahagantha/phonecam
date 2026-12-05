@@ -58,7 +58,7 @@
     });
   }
 
-  // 3. Hero Preview Mode Toggle & Package Install Tabs
+  // 3. Hero Preview Mode Toggle
   function initHeroControls() {
     const modeButtons = document.querySelectorAll("[data-hero-media]");
     const heroImg = document.getElementById("hero-showcase-img");
@@ -91,78 +91,6 @@
       });
     });
 
-    const installData = {
-      winget: {
-        cmd: "winget install PhoneCam.PhoneCam",
-        note: "Installs phonecam.exe, Win10/11 user-mode virtual cameras, ADB, and PhoneCam.apk. Manifest staged in packaging/winget."
-      },
-      scoop: {
-        cmd: "scoop install https://raw.githubusercontent.com/primahagantha/phonecam/master/packaging/scoop/phonecam.json",
-        note: "Installs the portable archive (phonecam.exe + phonecam-vcam-register.exe). Register VCam once as Administrator."
-      },
-      obtainium: {
-        cmd: "https://github.com/primahagantha/phonecam",
-        note: "Paste into Obtainium (Add App) or import packaging/obtainium.json to auto-select arm64-v8a, armeabi-v7a, or x86_64 APKs."
-      }
-    };
-
-    const installTabs = document.querySelectorAll("[data-install]");
-    const cmdText = document.getElementById("install-command-text");
-    const noteText = document.getElementById("install-note-text");
-    const copyBtn = document.getElementById("copy-install-btn");
-    const copyLabel = document.getElementById("copy-install-label");
-    let copyTimer = null;
-
-    installTabs.forEach((tab) => {
-      tab.addEventListener("click", () => {
-        const key = tab.getAttribute("data-install");
-        const entry = installData[key];
-        if (!entry) return;
-
-        installTabs.forEach((other) => {
-          const selected = other === tab;
-          other.classList.toggle("is-active", selected);
-          other.setAttribute("aria-selected", String(selected));
-        });
-
-        if (cmdText) cmdText.textContent = entry.cmd;
-        if (noteText) noteText.textContent = entry.note;
-        if (copyBtn && copyLabel) {
-          copyBtn.classList.remove("is-copied");
-          copyLabel.textContent = "Copy";
-        }
-      });
-    });
-
-    if (copyBtn && cmdText && copyLabel) {
-      copyBtn.addEventListener("click", async () => {
-        const text = cmdText.textContent || "";
-        try {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(text);
-          } else {
-            const area = document.createElement("textarea");
-            area.value = text;
-            area.setAttribute("readonly", "");
-            area.style.position = "absolute";
-            area.style.left = "-9999px";
-            document.body.appendChild(area);
-            area.select();
-            document.execCommand("copy");
-            document.body.removeChild(area);
-          }
-          copyBtn.classList.add("is-copied");
-          copyLabel.textContent = "Copied";
-          clearTimeout(copyTimer);
-          copyTimer = setTimeout(() => {
-            copyBtn.classList.remove("is-copied");
-            copyLabel.textContent = "Copy";
-          }, 2000);
-        } catch {
-          copyLabel.textContent = "Select";
-        }
-      });
-    }
   }
 
   // 4. Interactive Studio Lab Simulator
