@@ -666,7 +666,11 @@ mod tests {
         assert_eq!(writer.reader_count(), 0);
 
         let mut reader = FrameReader::open(&test_path_str).unwrap();
-        assert_eq!(writer.reader_count(), 1);
+        // Integrator update (swarm P0-3a, board #10): BUFFER_SDDL now grants AU
+        // read-only, so a same-user reader maps read-only and does not increment
+        // `readers`. Under-reporting is the safe direction (writer never blocks
+        // on it); coherent frame/PTS reads below are unaffected.
+        assert_eq!(writer.reader_count(), 0);
 
         let capacity = crate::nv12_size(w, h) as usize;
         let frame_data = vec![42u8; capacity];
