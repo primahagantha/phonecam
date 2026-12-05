@@ -641,6 +641,8 @@ pub struct StoredDevice {
     pub preferred_fps: u32,
     #[serde(default = "default_connection")]
     pub preferred_connection: String,
+    #[serde(default, rename = "lastNonce")]
+    pub last_nonce: u64,
 }
 
 fn default_camera() -> String {

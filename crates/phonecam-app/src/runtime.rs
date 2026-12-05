@@ -415,6 +415,7 @@ impl Runtime {
                 name: stored.name,
                 secret_hex: stored.secret_hex,
                 last_seen_ms: stored.last_seen_ms,
+                last_nonce: stored.last_nonce,
                 ..DeviceRecord::new("", "", 0)
             })
             .collect();
@@ -5381,6 +5382,7 @@ fn persist_registry(registry: &[DeviceRecord]) {
             preferred_resolution: record.preferred_resolution.clone(),
             preferred_fps: record.preferred_fps,
             preferred_connection: record.preferred_connection.clone(),
+            last_nonce: record.last_nonce,
         })
         .collect();
     if let Err(error) = crate::settings::save_devices(&stored) {
