@@ -256,6 +256,14 @@ class CameraController(private val context: Context) {
     val isAfLocked: Boolean
         get() = afLocked
 
+    /**
+     * Physical camera id of the open device, falling back to the camera most
+     * recently started, or null before the first start. This is the id the
+     * session reports to the desktop as the active physical lens.
+     */
+    val currentCameraId: String?
+        get() = device?.id ?: lastCameraId
+
     @Volatile
     private var activeConfig: ResolvedVideoConfig? = null
 

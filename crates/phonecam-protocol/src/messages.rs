@@ -527,6 +527,13 @@ pub struct PhoneState {
         skip_serializing_if = "Option::is_none"
     )]
     pub actual_fps_mode: Option<String>,
+    /// Physical camera id in use on the phone (e.g. `"0"`, `"1"`).
+    #[serde(
+        default,
+        rename = "physicalCameraId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub physical_camera_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -1192,6 +1199,35 @@ mod tests {
         assert_eq!(new_state.actual_fps_mode.as_deref(), Some("high_speed"));
         let val = serde_json::to_value(&new_state).unwrap();
         assert_eq!(val["actualFpsMode"], "high_speed");
+        let rt: PhoneState = serde_json::from_value(val).unwrap();
+        assert_eq!(rt, new_state);
+    }
+
+    #[test]
+    fn phone_state_physical_camera_id_roundtrip_and_backward_compat() {
+        let old_json = r#"{"t":"state","streaming":true,"camera":"back","resolution":"1280x720",
+            "fps":60,"actualResolution":"1280x720","actualFps":60,"bitrate":6000000,
+            "mirror":false,"rotation":0,"torch":false,"zoom":1.0,"battery":85,
+            "charging":false,"thermal":"none"}"#;
+        let parsed: PhoneToDesktop = serde_json::from_str(old_json).unwrap();
+        let PhoneToDesktop::State(old_state) = parsed else {
+            panic!("expected state");
+        };
+        assert_eq!(old_state.physical_camera_id, None);
+        let old_val = serde_json::to_value(&old_state).unwrap();
+        assert!(old_val.get("physicalCameraId").is_none());
+
+        let new_json = r#"{"t":"state","streaming":true,"camera":"back","resolution":"1280x720",
+            "fps":60,"actualResolution":"1280x720","actualFps":60,"bitrate":6000000,
+            "mirror":false,"rotation":0,"torch":false,"zoom":1.0,"battery":85,
+            "charging":false,"thermal":"none","physicalCameraId":"0"}"#;
+        let parsed2: PhoneToDesktop = serde_json::from_str(new_json).unwrap();
+        let PhoneToDesktop::State(new_state) = parsed2 else {
+            panic!("expected state");
+        };
+        assert_eq!(new_state.physical_camera_id.as_deref(), Some("0"));
+        let val = serde_json::to_value(&new_state).unwrap();
+        assert_eq!(val["physicalCameraId"], "0");
         let rt: PhoneState = serde_json::from_value(val).unwrap();
         assert_eq!(rt, new_state);
     }

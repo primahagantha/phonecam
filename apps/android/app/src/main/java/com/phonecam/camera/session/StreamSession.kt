@@ -32,6 +32,7 @@ import com.phonecam.camera.transport.DiscoveredServer
 import com.phonecam.camera.transport.DiscoveryClient
 import com.phonecam.camera.transport.PeerConnection
 import com.phonecam.camera.transport.VideoChannel
+import com.phonecam.camera.ui.PreviewTapFocusRequest
 import com.phonecam.camera.ui.getDisplayRotationDegrees
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,8 +41,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -362,6 +366,34 @@ val SessionState.hasLiveHealth: Boolean
     get() = isStreaming
 
 /**
+ * Process-wide handoff for preview taps, published by the view model and
+ * collected by the live [StreamSession], which forwards each tap to
+ * `CameraController.focusAtPreviewTap`.
+ *
+ * This mirrors the static `CameraStreamService.previewSurface` bridge the
+ * viewfinder surface uses, but lives with the session consumer so no service
+ * change is needed to reach it: there is one session in this process, the
+ * stream is what makes a tap meaningful, and a tap with no live session has
+ * no camera to focus — hence no replay, so a tap from before the session
+ * started is dropped rather than fired at whatever camera opens next.
+ */
+object PreviewTapFocusBridge {
+
+    private val _taps = MutableSharedFlow<PreviewTapFocusRequest>(
+        replay = 0,
+        extraBufferCapacity = 8,
+    )
+
+    /** Every tap published since collection started, in order. */
+    val taps: SharedFlow<PreviewTapFocusRequest> = _taps.asSharedFlow()
+
+    /** Publishes one preview tap for the live session, if it is collecting. */
+    fun dispatch(request: PreviewTapFocusRequest) {
+        _taps.tryEmit(request)
+    }
+}
+
+/**
  * Orchestrates one phone↔desktop session.
  *
  * Owns the control connection, the video connection, the camera and the encoder,
@@ -523,6 +555,24 @@ class StreamSession(
             pendingCameraId?.let { requested ->
                 pendingCameraId = null
                 selectCameraLocally(requested)
+            }
+        }
+        // Preview taps arrive from the view model over [PreviewTapFocusBridge];
+        // forward each one to the session-owned camera controller. Collected
+        // for the session's lifetime (the scope is cancelled in `stop()`), and
+        // a tap while no camera is open is a harmless no-op in the controller.
+        scope.launch {
+            PreviewTapFocusBridge.taps.collect { request ->
+                val applied = focusAtPreviewTap(
+                    tapU = request.u,
+                    tapV = request.v,
+                    displayRotationDegrees = request.displayRotationDegrees,
+                    mirror = request.mirror,
+                )
+                Log.i(
+                    "preview tap-to-focus forwarded u=${request.u} v=${request.v} " +
+                        "displayRotation=${request.displayRotationDegrees} mirror=${request.mirror} applied=$applied",
+                )
             }
         }
     }
@@ -1136,6 +1186,7 @@ class StreamSession(
                 orientation = reportedOrientation,
                 audioSampleRate = audioStreamer.activeSampleRate,
                 actualFpsMode = current.actualFpsMode,
+                physicalCameraId = camera.currentCameraId,
             ),
         )
     }
@@ -2168,6 +2219,21 @@ class StreamSession(
     fun setExposure(compensation: Int) = camera.setExposure(compensation)
     fun setWhiteBalance(kelvin: Int?) = camera.setWhiteBalance(kelvin)
     fun setFocusDistance(diopters: Float?) = camera.setFocusDistance(diopters)
+    fun setManualExposure(exposureTimeNs: Long?, sensitivityIso: Int?) =
+        camera.setManualExposure(exposureTimeNs, sensitivityIso)
+    fun setAeLocked(locked: Boolean) = camera.setAeLocked(locked)
+    fun setAfLocked(locked: Boolean) = camera.setAfLocked(locked)
+    fun focusAtPreviewTap(
+        tapU: Float,
+        tapV: Float,
+        displayRotationDegrees: Int,
+        mirror: Boolean,
+    ): Boolean = camera.focusAtPreviewTap(
+        tapU = tapU,
+        tapV = tapV,
+        displayRotationDegrees = displayRotationDegrees,
+        mirror = mirror,
+    )
 
     private fun kotlinx.serialization.json.JsonPrimitive.contentOrNullSafe(): String? =
         runCatching { content }.getOrNull()

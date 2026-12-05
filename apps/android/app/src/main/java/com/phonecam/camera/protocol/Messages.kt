@@ -93,6 +93,7 @@ sealed class PhoneMessage {
         val orientation: Int? = null,
         val audioSampleRate: Int? = null,
         val actualFpsMode: String? = null,
+        val physicalCameraId: String? = null,
     ) : PhoneMessage()
 
     @Serializable

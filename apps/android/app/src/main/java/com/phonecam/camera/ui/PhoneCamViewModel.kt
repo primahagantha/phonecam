@@ -13,6 +13,7 @@ import com.phonecam.camera.protocol.Auth
 import com.phonecam.camera.protocol.CameraInfo
 import com.phonecam.camera.protocol.Log
 import com.phonecam.camera.session.NoticeKind
+import com.phonecam.camera.session.PreviewTapFocusBridge
 import com.phonecam.camera.session.SessionIntents
 import com.phonecam.camera.session.SessionState
 import com.phonecam.camera.session.connectedTransport
@@ -316,21 +317,25 @@ class PhoneCamViewModel(application: Application) : AndroidViewModel(application
      * The stage reports normalized coordinates only; converting them to
      * sensor metering regions needs the active camera's characteristics
      * (active array, crop, sensor orientation, region limits), which the
-     * session-owned `CameraController` holds. This flow is the handoff
-     * point for that bridge — the same shape as the static
-     * `CameraStreamService.previewSurface` handoff above, which this change
-     * does not extend because the service/session files are owned elsewhere.
+     * session-owned `CameraController` holds. This flow is the UI-readable
+     * record of the latest tap; [onPreviewTap] also publishes the same
+     * request to `PreviewTapFocusBridge`, which the live session collects
+     * and forwards to `CameraController.focusAtPreviewTap` — the same shape
+     * as the static `CameraStreamService.previewSurface` handoff above, with
+     * the bridge held by the session consumer rather than the service.
      */
     val previewTapFocus: StateFlow<PreviewTapFocusRequest?> = _previewTapFocus.asStateFlow()
 
     /** Records a preview tap (normalized u/v, display rotation, mirror). */
     fun onPreviewTap(u: Float, v: Float, displayRotationDegrees: Int, mirror: Boolean) {
-        _previewTapFocus.value = PreviewTapFocusRequest(
+        val request = PreviewTapFocusRequest(
             u = u,
             v = v,
             displayRotationDegrees = displayRotationDegrees,
             mirror = mirror,
         )
+        _previewTapFocus.value = request
+        PreviewTapFocusBridge.dispatch(request)
         Log.i("preview tap-to-focus u=$u v=$v displayRotation=$displayRotationDegrees mirror=$mirror")
     }
 
