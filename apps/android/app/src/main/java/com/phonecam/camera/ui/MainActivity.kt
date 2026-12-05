@@ -913,6 +913,9 @@ private fun StatusScreen(
                     onConnectManual = onConnectManual,
                     onForget = onForget,
                 )
+                // Status facts belong to the Status tab (requested vs actual
+                // quality, transport, battery/thermal) — moved here from Output.
+                StatusCard(state = state)
             }
         }
     } else {
@@ -955,6 +958,10 @@ private fun StatusScreen(
                 onConnectManual = onConnectManual,
                 onForget = onForget,
             )
+
+            // Status facts belong to the Status tab (requested vs actual
+            // quality, transport, battery/thermal) — moved here from Output.
+            StatusCard(state = state)
         }
     }
 }
@@ -1218,7 +1225,6 @@ private fun OutputScreen(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalAlignment = Alignment.Top,
         ) {
-            StatusCard(state = state, modifier = Modifier.weight(1f))
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1234,7 +1240,6 @@ private fun OutputScreen(
         }
     } else {
         ScreenScroll {
-            StatusCard(state = state)
             OutputCard(state = state, onSetVideo = onSetVideo)
             PreviewSettingsCard(
                 previewEnabled = previewEnabled,
