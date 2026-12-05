@@ -1870,6 +1870,76 @@ impl From<&CropRectF> for CropRectF {
     }
 }
 
+/// A named local crop/zoom starting point for the preview and virtual camera.
+///
+/// A preset is only a starting point for [`AutoFramingTracker`]: it sets the
+/// target crop the same way a gesture zoom override does, and the user can
+/// adjust framing manually afterwards. It does not change the wire protocol
+/// or the phone's lens zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FramingPreset {
+    /// Wide uncropped desk view: `1.0x` at the frame centre.
+    #[default]
+    DeskSetup,
+    /// Tight head-and-shoulders view: `1.8x`, centre slightly above middle.
+    Headshot,
+    /// Board-filling view: `1.3x` at the frame centre.
+    Whiteboard,
+}
+
+impl FramingPreset {
+    pub fn all() -> &'static [Self] {
+        &[Self::DeskSetup, Self::Headshot, Self::Whiteboard]
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::DeskSetup => "Desk Setup",
+            Self::Headshot => "Headshot",
+            Self::Whiteboard => "Whiteboard",
+        }
+    }
+
+    /// Stable string used in the persisted settings file.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DeskSetup => "desk_setup",
+            Self::Headshot => "headshot",
+            Self::Whiteboard => "whiteboard",
+        }
+    }
+
+    pub fn from_str_opt(value: &str) -> Option<Self> {
+        match value {
+            "desk_setup" => Some(Self::DeskSetup),
+            "headshot" => Some(Self::Headshot),
+            "whiteboard" => Some(Self::Whiteboard),
+            _ => None,
+        }
+    }
+
+    /// Local crop zoom for this preset, inside the tracker's `1.0..=2.5` range.
+    pub fn target_zoom(&self) -> f32 {
+        match self {
+            Self::DeskSetup => 1.0,
+            Self::Headshot => 1.8,
+            Self::Whiteboard => 1.3,
+        }
+    }
+
+    /// Normalised crop centre for this preset. The headshot centre sits
+    /// slightly above the middle so the eyes land in the upper third and
+    /// shoulders stay in frame, matching the tracker's headroom bias.
+    pub fn target_center(&self) -> (f32, f32) {
+        match self {
+            Self::DeskSetup => (0.50, 0.50),
+            Self::Headshot => (0.50, 0.42),
+            Self::Whiteboard => (0.50, 0.50),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoFramingTracker {
     pub target_center_x: f32,
@@ -2108,6 +2178,21 @@ impl AutoFramingTracker {
             self.set_zoom(low);
             low
         }
+    }
+
+    /// Applies a named framing preset as the crop starting point.
+    ///
+    /// Sets the target zoom (marked as a manual override, so face-size
+    /// auto-zoom does not immediately replace it) and the target centre,
+    /// clamped to the same `0.15..=0.85` bounds as [`Self::set_target`].
+    /// When tracking is locked the smoothed current centre stays frozen
+    /// until unlock, exactly as with a manual target change. This is a
+    /// starting point only: the user can move framing manually afterwards.
+    pub fn apply_framing_preset(&mut self, preset: FramingPreset) {
+        let (center_x, center_y) = preset.target_center();
+        self.target_center_x = center_x.clamp(0.15, 0.85);
+        self.target_center_y = center_y.clamp(0.15, 0.85);
+        self.set_zoom(preset.target_zoom());
     }
 
     /// Resets framing target to uncropped center (0.50, 0.50), zoom to 1.0x, and clears overrides.
@@ -2891,12 +2976,165 @@ pub fn bgra_to_nv12(bgra: &[u8], width: u32, height: u32, out_nv12: &mut [u8]) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Zebra / clipping analysis                                          */
+/* ------------------------------------------------------------------ */
+
+/// BT.709 luma at or above this value counts as clipped (over-exposed).
+pub const ZEBRA_OVEREXPOSED_LUMA_THRESHOLD: u8 = 250;
+/// BT.709 luma at or below this value counts as crushed (under-exposed).
+pub const ZEBRA_UNDEREXPOSED_LUMA_THRESHOLD: u8 = 8;
+
+/// Per-frame clipping summary for the zebra overlay.
+///
+/// Ratios are in `0.0..=1.0` over the pixels actually examined. An empty or
+/// short buffer yields zero counts and zero ratios rather than NaN.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ZebraReport {
+    pub total_pixels: u32,
+    pub overexposed_pixels: u32,
+    pub underexposed_pixels: u32,
+    pub overexposed_ratio: f32,
+    pub underexposed_ratio: f32,
+}
+
+/// Counts clipped and crushed pixels in a premultiplied BGRA buffer.
+///
+/// Pure analysis over the existing buffer: it allocates nothing, writes
+/// nothing (so the shared preview/virtual-camera frame is never marked up),
+/// and examines at most `width * height` pixels. Channel order is
+/// `[B, G, R, A]`; alpha is ignored.
+pub fn analyze_zebra(bgra: &[u8], width: u32, height: u32) -> ZebraReport {
+    let Some(wanted) = (width as usize).checked_mul(height as usize) else {
+        return ZebraReport::default();
+    };
+    let available = bgra.len() / 4;
+    let total = wanted.min(available);
+
+    let mut overexposed: u32 = 0;
+    let mut underexposed: u32 = 0;
+    for px in bgra[..total * 4].chunks_exact(4) {
+        let luma = bgra_luma_u8(px[0], px[1], px[2]);
+        if luma >= ZEBRA_OVEREXPOSED_LUMA_THRESHOLD {
+            overexposed += 1;
+        } else if luma <= ZEBRA_UNDEREXPOSED_LUMA_THRESHOLD {
+            underexposed += 1;
+        }
+    }
+
+    let total_u32 = total as u32;
+    let ratio = |count: u32| {
+        if total_u32 == 0 {
+            0.0
+        } else {
+            count as f32 / total_u32 as f32
+        }
+    };
+    ZebraReport {
+        total_pixels: total_u32,
+        overexposed_pixels: overexposed,
+        underexposed_pixels: underexposed,
+        overexposed_ratio: ratio(overexposed),
+        underexposed_ratio: ratio(underexposed),
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Unit Tests                                                         */
 /* ------------------------------------------------------------------ */
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zebra_counts_white_as_clipped_and_black_as_crushed() {
+        // 2x2: white (clipped), black (crushed), mid-grey (neither), near-white below threshold.
+        let bgra: Vec<u8> = vec![
+            255, 255, 255, 255, //
+            0, 0, 0, 255, //
+            128, 128, 128, 255, //
+            240, 240, 240, 255,
+        ];
+        let report = analyze_zebra(&bgra, 2, 2);
+        assert_eq!(report.total_pixels, 4);
+        assert_eq!(report.overexposed_pixels, 1);
+        assert_eq!(report.underexposed_pixels, 1);
+        assert!((report.overexposed_ratio - 0.25).abs() < 1e-6);
+        assert!((report.underexposed_ratio - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zebra_thresholds_are_inclusive_named_bounds() {
+        let at_over: Vec<u8> = vec![u8::from(ZEBRA_OVEREXPOSED_LUMA_THRESHOLD); 3]
+            .into_iter()
+            .chain([255])
+            .collect();
+        let at_under: Vec<u8> = vec![ZEBRA_UNDEREXPOSED_LUMA_THRESHOLD; 3]
+            .into_iter()
+            .chain([255])
+            .collect();
+        assert_eq!(analyze_zebra(&at_over, 1, 1).overexposed_pixels, 1);
+        assert_eq!(analyze_zebra(&at_under, 1, 1).underexposed_pixels, 1);
+    }
+
+    #[test]
+    fn zebra_empty_and_short_buffers_report_zero_without_panicking() {
+        let empty = analyze_zebra(&[], 4, 4);
+        assert_eq!(empty.total_pixels, 0);
+        assert_eq!(empty.overexposed_ratio, 0.0);
+        assert_eq!(empty.underexposed_ratio, 0.0);
+
+        // Only one whole pixel present although 4x4 was requested.
+        let short = analyze_zebra(&[255, 255, 255, 255, 9], 4, 4);
+        assert_eq!(short.total_pixels, 1);
+        assert_eq!(short.overexposed_pixels, 1);
+        assert_eq!(short.overexposed_ratio, 1.0);
+    }
+
+    #[test]
+    fn zebra_leaves_the_shared_frame_untouched() {
+        let mut bgra: Vec<u8> = vec![255, 255, 255, 255, 0, 0, 0, 255];
+        let before = bgra.clone();
+        let _ = analyze_zebra(&bgra, 2, 1);
+        assert_eq!(bgra, before);
+        bgra[0] = 254;
+        assert_ne!(bgra, before);
+    }
+
+    #[test]
+    fn framing_preset_applies_zoom_and_centre_as_starting_point() {
+        let mut tracker = AutoFramingTracker::default();
+
+        tracker.apply_framing_preset(FramingPreset::Headshot);
+        assert_eq!(tracker.target_zoom, FramingPreset::Headshot.target_zoom());
+        assert!(tracker.is_zoom_overridden());
+        assert_eq!(tracker.target_center_x, 0.50);
+        assert_eq!(tracker.target_center_y, 0.42);
+
+        tracker.apply_framing_preset(FramingPreset::DeskSetup);
+        assert_eq!(tracker.target_zoom, 1.0);
+        assert_eq!(tracker.target_center_x, 0.50);
+        assert_eq!(tracker.target_center_y, 0.50);
+
+        tracker.apply_framing_preset(FramingPreset::Whiteboard);
+        assert_eq!(tracker.target_zoom, 1.3);
+        assert_eq!(tracker.target_center_x, 0.50);
+        assert_eq!(tracker.target_center_y, 0.50);
+    }
+
+    #[test]
+    fn framing_preset_names_round_trip_and_unknown_is_none() {
+        for preset in FramingPreset::all() {
+            assert_eq!(FramingPreset::from_str_opt(preset.as_str()), Some(*preset));
+            assert!(!preset.display_name().is_empty());
+            let (x, y) = preset.target_center();
+            assert!((0.15..=0.85).contains(&x));
+            assert!((0.15..=0.85).contains(&y));
+            assert!((1.0..=2.5).contains(&preset.target_zoom()));
+        }
+        assert_eq!(FramingPreset::from_str_opt("sideways"), None);
+        assert_eq!(FramingPreset::default(), FramingPreset::DeskSetup);
+    }
 
     #[test]
     fn lut_none_leaves_pixels_unchanged() {
