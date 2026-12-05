@@ -1186,6 +1186,7 @@ class StreamSession(
                 orientation = reportedOrientation,
                 audioSampleRate = audioStreamer.activeSampleRate,
                 actualFpsMode = current.actualFpsMode,
+                physicalCameraId = camera.currentCameraId,
             ),
         )
     }
