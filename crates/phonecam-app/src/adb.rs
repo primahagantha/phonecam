@@ -627,6 +627,89 @@ pub fn active_adb_server_version() -> Option<u32> {
     u32::from_str_radix(hex.get(..4)?, 16).ok()
 }
 
+/// One persistent `host:track-devices` connection to the local ADB server.
+///
+/// The server answers `OKAY`, then pushes the device list as repeated
+/// 4-hex-length-framed payloads — once immediately, then on every change —
+/// so one connection replaces a subprocess `adb devices` spawn per poll.
+/// The `-l` variant is tried first because its payload carries the same
+/// `model:` field [`parse_devices`] reads from `devices -l`; a server that
+/// rejects it with `FAIL` gets a fresh connection with the plain service.
+pub struct TrackDevices {
+    stream: std::net::TcpStream,
+}
+
+impl TrackDevices {
+    /// Connects to the ADB server on `127.0.0.1:<ANDROID_ADB_SERVER_PORT|5037>`
+    /// and subscribes to device-list pushes.
+    pub fn connect() -> Result<Self, String> {
+        match Self::connect_service("host:track-devices-l") {
+            Ok(stream) => Ok(Self { stream }),
+            Err(long_error) => match Self::connect_service("host:track-devices") {
+                Ok(stream) => Ok(Self { stream }),
+                Err(plain_error) => Err(format!("{long_error}; {plain_error}")),
+            },
+        }
+    }
+
+    fn connect_service(service: &str) -> Result<std::net::TcpStream, String> {
+        use std::io::Read;
+        use std::net::{SocketAddr, TcpStream};
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], adb_server_port()));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1_000))
+            .map_err(|e| format!("adb server at {addr} unreachable: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        write_service_frame(&mut stream, service)?;
+        let mut status = [0u8; 4];
+        stream
+            .read_exact(&mut status)
+            .map_err(|e| format!("adb server closed during {service}: {e}"))?;
+        if status != *b"OKAY" {
+            // `FAIL` is followed by one framed reason, then the server closes.
+            let reason = read_frame(&mut stream).unwrap_or_default();
+            return Err(format!(
+                "adb server rejected {service}: {}",
+                String::from_utf8_lossy(&reason).trim()
+            ));
+        }
+        Ok(stream)
+    }
+
+    /// Blocks until the server pushes the next device list.
+    pub fn next_update(&mut self) -> Result<Vec<AdbDevice>, String> {
+        let payload = read_frame(&mut self.stream)?;
+        Ok(parse_devices(&String::from_utf8_lossy(&payload)))
+    }
+}
+
+/// Writes one ADB host-service request: 4-hex length prefix plus service name.
+fn write_service_frame<W: std::io::Write>(writer: &mut W, service: &str) -> Result<(), String> {
+    writer
+        .write_all(format!("{:04x}{service}", service.len()).as_bytes())
+        .map_err(|e| format!("could not write to adb server: {e}"))
+}
+
+/// Reads one ADB framed payload (4-hex length plus that many bytes).
+fn read_frame<R: std::io::Read>(reader: &mut R) -> Result<Vec<u8>, String> {
+    let mut header = [0u8; 4];
+    reader
+        .read_exact(&mut header)
+        .map_err(|e| format!("adb server frame truncated: {e}"))?;
+    let header = std::str::from_utf8(&header)
+        .map_err(|_| "adb server frame header is not text".to_string())?;
+    let len = usize::from_str_radix(header, 16)
+        .map_err(|_| format!("adb server frame header is not hex: {header}"))?;
+    if len > 1_000_000 {
+        return Err(format!("adb server frame too large: {len}"));
+    }
+    let mut payload = vec![0u8; len];
+    reader
+        .read_exact(&mut payload)
+        .map_err(|e| format!("adb server frame truncated: {e}"))?;
+    Ok(payload)
+}
+
 /// Parses `Android Debug Bridge version X.Y.<proto>` from `adb --version` output.
 pub fn parse_adb_protocol_version(output: &str) -> Option<u32> {
     for line in output.lines() {
@@ -1077,6 +1160,45 @@ mod tests {
             validate_adb_arg("  192.168.1.50:5555  ", "device address").unwrap(),
             "192.168.1.50:5555"
         );
+    }
+
+    #[test]
+    fn service_frame_is_length_prefixed_hex() {
+        let mut buf: Vec<u8> = Vec::new();
+        write_service_frame(&mut buf, "host:track-devices").unwrap();
+        assert_eq!(buf, b"0012host:track-devices");
+        let mut buf: Vec<u8> = Vec::new();
+        write_service_frame(&mut buf, "host:track-devices-l").unwrap();
+        assert_eq!(buf, b"0014host:track-devices-l");
+    }
+
+    #[test]
+    fn read_frame_parses_track_devices_payloads() {
+        // Plain track-devices push: `serial<TAB>state` lines, no header.
+        let mut data: &[u8] = b"000eserial\tdevice\n";
+        let payload = read_frame(&mut data).unwrap();
+        let devices = parse_devices(&String::from_utf8_lossy(&payload));
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].serial, "serial");
+        assert_eq!(devices[0].state, "device");
+        assert_eq!(devices[0].model, "");
+
+        // The `-l` push carries the same extra fields as `devices -l`.
+        let mut data: &[u8] = b"0017abc device model:Pixel\n";
+        let payload = read_frame(&mut data).unwrap();
+        let devices = parse_devices(&String::from_utf8_lossy(&payload));
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].model, "Pixel");
+
+        // An empty push is an empty list, not an error.
+        let mut data: &[u8] = b"0000";
+        assert!(read_frame(&mut data).unwrap().is_empty());
+
+        // Garbage headers and oversized frames are errors, not panics.
+        let mut data: &[u8] = b"zzzz";
+        assert!(read_frame(&mut data).is_err());
+        let mut data: &[u8] = b"fffff";
+        assert!(read_frame(&mut data).is_err());
     }
 
     #[test]
