@@ -3939,6 +3939,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "windows 0.61.3",
