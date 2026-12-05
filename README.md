@@ -5,11 +5,11 @@
 <h1 align="center">PhoneCam</h1>
 
 <p align="center">
-  <strong>Free, 100% Open-Source Android Webcam for Windows 10/11 &amp; Linux — Native Rust + GPUI Alternative to DroidCam, Iriun &amp; Camo</strong>
+  <strong>Free, 100% Open-Source Android Webcam for Windows 10/11 &amp; Android (officially supported); Linux experimental — Native Rust + GPUI Alternative to DroidCam, Iriun &amp; Camo</strong>
 </p>
 
 <p align="center">
-  Turn your Android phone into a low-latency PC webcam (up to <strong>1080p@60</strong> &amp; <strong>4K@30</strong>) over USB or Wi-Fi. Built as a <strong>single native Rust + GPUI binary (~10.5 MB, ~50 MB RAM)</strong> paired with a <strong>100% open-source C++17 user-mode virtual camera</strong> for both Windows 10 (DirectShow) and Windows 11 (Media Foundation) — no 480p paywall, no watermark, no ads, and zero telemetry.
+  Turn your Android phone into a low-latency PC webcam (up to <strong>1080p@60</strong> &amp; <strong>4K@30</strong>) over USB or Wi-Fi. Built as a <strong>single native Rust + GPUI binary</strong> (release v1.5.3 artifacts: installer 18,198,851 bytes, portable ZIP 18,396,246 bytes) paired with a <strong>100% open-source C++17 user-mode virtual camera</strong> for both Windows 10 (DirectShow) and Windows 11 (Media Foundation) — no 480p paywall, no watermark, no ads, and zero telemetry.
 </p>
 
 <p align="center">
@@ -36,7 +36,7 @@
 
 Most Android-to-PC webcam apps lock 1080p/60fps behind subscriptions, stamp watermarks on free streams, bundle heavy Electron runtimes, or install closed-source kernel drivers. PhoneCam is built around two core engineering choices:
 
-1. **Single-Process Native Rust + GPUI (`~10.5 MB` binary, `~50 MB` RAM)**
+1. **Single-Process Native Rust + GPUI (one `phonecam.exe`; release v1.5.3 installer/ZIP sizes in the metrics table below)**
    - One native executable (`phonecam.exe`) with `lto = "thin"`, hardware-accelerated DirectX 11 UI powered by Zed's GPUI, bundled **Inter** & **JetBrains Mono** fonts, and zero Electron/Chromium/background-daemon bloat.
    - Single in-process `openh264` decode with AVX2/SSE2 SIMD color conversion feeds both the live GPUI preview and the virtual camera simultaneously — zero double-decoding, zero preview/output drift.
 2. **100% Open-Source Windows 10 & 11 User-Mode Virtual Camera (`C++17` + 68-Byte Seqlock)**
@@ -50,7 +50,7 @@ Most Android-to-PC webcam apps lock 1080p/60fps behind subscriptions, stamp wate
 ## Quick Start (Windows 10 / 11 + Android)
 
 ### 1. Install PhoneCam Desktop (Windows 10 1809+ or Windows 11 x64)
-Download from [GitHub Releases](https://github.com/primahagantha/phonecam/releases) (packaging manifests for WinGet and Scoop are staged in [`packaging/`](packaging/) — see [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md)):
+Download from [GitHub Releases](https://github.com/primahagantha/phonecam/releases). WinGet/Scoop manifests are staged in [`packaging/`](packaging/) with the real v1.5.3 SHA-256, but those packages are **not yet live in the WinGet/Scoop registries** — install from GitHub Releases for now (see [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md)):
 - **Installer (`PhoneCam-Setup-<version>.exe`)**: installs `phonecam.exe`, both user-mode virtual cameras (`PhoneCamVirtualCamera.dll` + `PhoneCamDirectShowCam.dll`), `adb.exe`, and `PhoneCam.apk`, auto-registers the right virtual camera for Windows 10 or Windows 11, and configures local Windows Firewall rules (`TCP 48721`, `UDP 48720`).
 - **Portable Zip (`PhoneCam-<version>-windows-x64.zip`)**: extract, run `phonecam-vcam-register.exe --register` (or right-click `install-virtual-camera.bat` -> **Run as administrator**), then launch `phonecam.exe`.
 
@@ -71,7 +71,7 @@ Download from [GitHub Releases](https://github.com/primahagantha/phonecam/releas
 - **Decoupled Resolution & Frame Rate (Up to 4K@30 & 1080p@60)**: Pick Resolution (`Auto`, `4K`, `1440p`, `1080p`, `720p`, `480p`) and Frame Rate (`Auto`, `24`, `30`, `60 fps`) independently from either Desktop or Android. Camera2 probes per-size maximum FPS (`StreamConfigurationMap` + High-Speed sessions) and reports honest fallback notices if a lens caps a resolution to 30 fps. *(Note: H.264 decoding currently runs on CPU via `openh264`, so 4K@30 benefits from a modern multi-core CPU; DXVA2/D3D11VA hardware decode is on the roadmap.)*
 - **Manual Pro Camera2 Controls & OLED Blackout**: Switch physical lenses (`0.5x`, `1.0x`, `3.0x`, `Front`) and adjust Exposure EV, White Balance Kelvin, Manual Focus diopter, `50Hz`/`60Hz`/`Auto` Anti-Flicker, rotation/mirror, and true `#000000` (0-nit) burn-in-safe OLED blackout mode live without dropping the stream.
 - **Real 3D `.cube` Color LUTs with Intensity Control (`0–100%`)**: Zero-allocation tetrahedral `17×17×17` 3D LUT engine supporting 5 crafted built-in presets (`Natural`, `Warm Studio`, `Cool Corporate`, `Vibrant Streamer`, `Monochrome`) plus standard DaVinci Resolve / OBS `.cube` files with continuous strength blending.
-- **One-Euro Auto-Framing & Optional Pure-Rust Labs**: Smooth, jitter-free One-Euro temporal PTZ framing with sub-pixel crop and downsampled continuous portrait blur. All Labs effects are **off by default**, run 100% locally in pure Rust with SIMD `bgra_to_nv12` parity (Preview + Virtual Camera match), and are clearly marked as optional CPU Labs (no external ONNX/OpenCV runtimes).
+- **One-Euro Auto-Framing, Optional Labs & Experimental Hand Gestures**: Smooth, jitter-free One-Euro temporal PTZ framing with sub-pixel crop and downsampled continuous portrait blur. All Labs effects are **off by default** and run 100% locally, with SIMD `bgra_to_nv12` parity (Preview + Virtual Camera match). The pure-Rust face detector is the fallback; `phonecam-media` also depends on the **`ort` crate** for optional local ONNX enhancement (YuNet face detection and MediaPipe selfie segmentation in `ml_vision.rs`): the `ort` crate is always compiled in, while the ONNX Runtime library and models are discovered and loaded dynamically at runtime (DirectML on Windows when present, CPU otherwise) and the engine falls back to pure Rust when they are absent. Hand-gesture control (`phonecam-media::gesture`) is **experimental and off by default** (`settings.hand_gestures = false`, opt-in) pending the PM-1 hardening work. No OpenCV.
 - **Audio Monitor & WinMM `waveOut` / VB-Cable Routing (Transparent Scope)**: Streams uncompressed 16-bit PCM (`48 kHz` / `16 kHz`) over `ChannelRole::Audio = 3` to a 16-segment logarithmic dBFS LED VU meter and routes via WinMM `waveOut` to **VB-Audio Virtual Cable (`CABLE Input`)** or Windows playback devices (defaults to Monitor Only to prevent feedback). *A native Windows kernel virtual microphone driver and explicit A/V audio timestamp sync remain on the roadmap.*
 - **Zero Telemetry & Cryptographic Local Pairing**: Works 100% offline on air-gapped LANs or USB. Pairing uses a 128-bit single-use QR token (5-minute TTL), persistent 256-bit device secrets (`%APPDATA%\PhoneCam\devices.json`), `HMAC-SHA256`, strictly monotonic `u64` replay nonces, hex-secret log redaction, and a strictly opt-in GitHub Release update checker.
 
@@ -86,7 +86,7 @@ Download from [GitHub Releases](https://github.com/primahagantha/phonecam/releas
 | **100% Open Source (incl. VCam)** | **Yes (MIT / Apache-2.0)** | Partial (proprietary driver/client) | No | No | Yes (Apache-2.0) |
 | **Windows 10 & 11 User-Mode VCam** | **Win10 DirectShow + Win11 MF** | Kernel / OBS plugin | Closed driver | Closed driver | V4L2 Linux only |
 | **Watermark-Free & No Resolution Paywall** | **Always (up to 1080p60 / 4K30)** | 480p free; HD/60fps paid | Paid for unwatermarked HD | 720p free; 1080p/4K paid | Always (CLI) |
-| **Desktop Footprint (Verified)** | **~10.5 MB exe · ~50 MB RAM** | Native / OBS plugin | Light native | Heavy desktop studio | Minimal CLI |
+| **Desktop Footprint** | **Installer v1.5.3: 18,198,851 bytes · Portable ZIP: 18,396,246 bytes · RAM: belum diukur otomatis** | Native / OBS plugin | Light native | Heavy desktop studio | Minimal CLI |
 | **Manual Camera2 & 3D `.cube` LUTs** | **EV, WB, Focus, Anti-Flicker, `.cube` LUTs** | Pro / limited | Limited | Pro tier | CLI flags only |
 | **Audio Routing** | **VU Meter + WinMM `waveOut` / VB-Cable** | Built-in virtual mic | Built-in virtual mic | Built-in virtual mic | Audio forwarding |
 | **Telemetry / Account Required** | **Zero (offline-first)** | Ads on free tier | Free tier ads | Account / telemetry | Zero |
@@ -95,12 +95,14 @@ Download from [GitHub Releases](https://github.com/primahagantha/phonecam/releas
 
 | Metric | Value | Status / Notes |
 | :--- | :--- | :--- |
-| **Desktop Binary Size (`phonecam.exe`)** | **~10.5 MB** | Verified release build (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, bundled fonts) |
-| **Desktop Memory Usage (RSS)** | **~50 MB** | Verified single-process GPUI + `openh264` footprint (bounded double-buffered frame ring) |
+| **Release Installer Size (v1.5.3)** | **18,198,851 bytes** | `PhoneCam-Setup-1.5.3.exe` GitHub Release asset (verified via `gh release view v1.5.3 --json assets`) |
+| **Release Portable ZIP Size (v1.5.3)** | **18,396,246 bytes** | `PhoneCam-v1.5.3-windows-x64.zip` GitHub Release asset (verified the same way) |
+| **Desktop Memory Usage (RSS)** | *belum diukur otomatis* | Not measured automatically in this documentation pass; bounded double-buffered frame ring by design (see AGENTS.md §1.14) |
+| **`publish_bench` conversion (dev profile, this machine)** | allocate-every-frame 107.07 ms/frame · reuse-buffers 193.89 ms/frame · 1080p NV12+BGRA 148.09 ms/frame | Measured this session: `cargo run -p phonecam-media --example publish_bench` (dev profile, unoptimized, 200 iterations) on Intel i5-12500H / 23.7 GB RAM / Windows 11 Home. Dev-profile numbers only — release-profile benchmark: *belum diukur otomatis* |
 | **Shared Memory Framebus Header** | **68 bytes packed** | Verified `#[repr(C, packed)]` lock-free seqlock (`framebuffer-v2.bin`) |
 | **Transport Buffer Tuning** | **`TCP_NODELAY` · 256 KiB `SO_RCVBUF`** | Verified in `phonecam-core`; 3-packet bounded ingest queue with drop-to-latest-IDR catch-up |
-| **Glass-to-Glass Latency (1080p60 USB)** | *Pending standardized benchmark run* | Reproduce locally: point phone at a millisecond stopwatch on screen, photograph monitor + phone together, subtract timestamps |
-| **Host CPU Usage (1080p60 Decode)** | *Pending standardized benchmark run* | Uses CPU `openh264` + AVX2/SSE2 YUV→NV12/BGRA; hardware DXVA2/D3D11VA decode planned |
+| **Glass-to-Glass Latency (1080p60 USB)** | *belum diukur otomatis* | Not measured automatically; reproduce locally: point phone at a millisecond stopwatch on screen, photograph monitor + phone together, subtract timestamps |
+| **Host CPU Usage (1080p60 Decode)** | *belum diukur otomatis* | Not measured automatically; uses CPU `openh264` + AVX2/SSE2 YUV→NV12/BGRA; hardware DXVA2/D3D11VA decode planned |
 
 ---
 
@@ -111,8 +113,8 @@ Download from [GitHub Releases](https://github.com/primahagantha/phonecam/releas
 | **Windows 11 (`22H2 / Build 22621+` x64)** | **Supported** | GPUI (DirectX 11) + `openh264` + open-source C++17 Media Foundation VCam (`PhoneCamVirtualCamera.dll`, `MFCreateVirtualCamera`) + WinMM `waveOut`. |
 | **Windows 10 (`1809 / Build 17763+` x64)** | **Supported** | GPUI (DirectX 11) + `openh264` + open-source C++17 DirectShow user-mode VCam (`PhoneCamDirectShowCam.dll`, YUY2/NV12/RGB24) + WinMM `waveOut`. |
 | **Android (`8.0 / API 26+`)** | **Supported** | Kotlin + Jetpack Compose + Camera2 + hardware `MediaCodec` H.264 + `phonecam-android-core` Rust JNI (`arm64-v8a`, `armeabi-v7a`, `x86_64`). |
-| **Linux (`v4l2loopback`, x64)** | **Experimental** | CI-compiled; `phonecam-framebus` writes NV12 (with software mirror/rotation) to `/dev/video10` (`PHONECAM_V4L2_DEVICE`). Live hardware validation, audio output, and tray parity are still in progress — PRs welcome! |
-| **macOS / iOS** | **Roadmap** | Core Rust crates compile on macOS CI; CoreMediaIO camera extension and iOS client are planned. See [docs/platform-support.md](docs/platform-support.md). |
+| **Linux (`v4l2loopback`, x64)** | **Experimental (belum resmi / not officially supported)** | CI-compiled; `phonecam-framebus` writes NV12 (with software mirror/rotation) to `/dev/video10` (`PHONECAM_V4L2_DEVICE`). Live hardware validation, audio output, and tray parity are still in progress — PRs welcome! |
+| **macOS / iOS** | **Roadmap (belum resmi / not supported yet)** | Core Rust crates compile on macOS CI; CoreMediaIO camera extension and iOS client are planned (per docs/platform-support.md). See [docs/platform-support.md](docs/platform-support.md). |
 
 ---
 
@@ -121,7 +123,7 @@ Download from [GitHub Releases](https://github.com/primahagantha/phonecam/releas
 ```text
 Android (Camera2 + MediaCodec H.264 + AudioRecord PCM)
    └──► TCP 48721 (Wi-Fi LAN or USB adb reverse, TCP_NODELAY)
-           └──► phonecam.exe (Single Native Rust + GPUI Process, ~10.5 MB / ~50 MB RAM)
+           └──► phonecam.exe (Single Native Rust + GPUI Process)
                    ├── openh264 Single In-Process Decode (BT.709 HD / BT.601 SD)
                    ├── NV12 (direct or SIMD Labs FX) ──► 68B Seqlock SHM ──┬─► PhoneCamVirtualCamera.dll (Win11 MF)
                    │                                                       └─► PhoneCamDirectShowCam.dll (Win10 DirectShow)
