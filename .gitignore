@@ -39,6 +39,16 @@ phone_installed.apk
 .agents/
 skills-lock.json
 promos/
+
+# Website assets deduplicated from root assets/ (copied in by pages.yml at deploy)
+website/assets/ads/
+website/assets/demo.gif
+website/assets/hero-showcase.png
+website/assets/logo.png
+website/assets/logo.svg
+website/assets/screenshot-android.png
+website/assets/screenshot-desktop.png
+
 __pycache__/
 *.pyc
 

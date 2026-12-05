@@ -32,7 +32,6 @@
       <nav class="primary-nav" aria-label="Primary">
         <a href="#features">Features</a>
         <a href="#lab">Interactive Lab</a>
-        <a href="#ads">Motion Ads</a>
         <a href="#architecture">Architecture</a>
         <a href="#penggunaan">Penggunaan</a>
         <a href="#pengembangan">Pengembangan</a>
@@ -64,7 +63,6 @@
       <nav aria-label="Mobile navigation">
         <a href="#features">Features</a>
         <a href="#lab">Interactive Lab</a>
-        <a href="#ads">Motion Ads</a>
         <a href="#architecture">Architecture</a>
         <a href="#penggunaan">Penggunaan</a>
         <a href="#pengembangan">Pengembangan</a>
@@ -434,78 +432,6 @@
       </div>
     </section>
 
-    <!-- MOTION ADS THEATER -->
-    <section class="section" id="ads">
-      <div class="container">
-        <div class="ads-header-row reveal-item">
-          <div>
-            <h2 class="section-title">Motion Design Ad Theater</h2>
-            <p class="section-sub">
-              Format-native launch reels rendered directly from PhoneCam's studio screenshots, brand typography, and optical aperture assets.
-            </p>
-          </div>
-          <div class="ads-tabs" role="tablist" aria-label="Motion ad aspect ratios">
-            <button type="button" class="ad-tab is-active" role="tab" aria-selected="true" data-ad-format="16x9">16:9 Launch Promo</button>
-            <button type="button" class="ad-tab" role="tab" aria-selected="false" data-ad-format="1x1">1:1 Social Feed</button>
-            <button type="button" class="ad-tab" role="tab" aria-selected="false" data-ad-format="9x16">9:16 Vertical Reels</button>
-          </div>
-        </div>
-
-        <div class="ads-theater-grid reveal-item">
-          <div class="ads-player-shell ratio-16x9" id="ads-player-shell">
-            <video
-              id="ads-video-player"
-              class="ads-video"
-              controls
-              playsinline
-              preload="metadata"
-              poster="assets/hero-showcase.png"
-              width="1280"
-              height="720"
-            >
-              <source id="ads-video-source" src="assets/ads/phonecam-ad-launch-16x9.mp4" type="video/mp4" />
-            </video>
-
-            <div class="ads-fallback-overlay" id="ads-fallback-overlay" hidden>
-              <img
-                src="assets/demo.gif"
-                alt="PhoneCam 60 FPS desktop webcam streaming fallback motion clip"
-                width="960"
-                height="600"
-                loading="lazy"
-              />
-              <div class="ads-fallback-caption">
-                <span class="mono" id="ads-fallback-status">Clip pending sync into website/assets/ads/. Showing live desktop capture demo.gif.</span>
-              </div>
-            </div>
-          </div>
-
-          <aside class="ads-meta-card">
-            <h3 id="ads-meta-title">Product Launch Promo (16:9)</h3>
-            <p id="ads-meta-desc">
-              1280x720 at 60 FPS H.264 showcase opening with the concentric optical lens reveal, live desktop and Android studio views, and direct feature specs.
-            </p>
-            <dl class="spec-list compact">
-              <div class="spec-row">
-                <dt>Format</dt>
-                <dd class="mono" id="ads-meta-spec">1280x720 · 60 fps · MP4 / GIF</dd>
-              </div>
-              <div class="spec-row">
-                <dt>Target placement</dt>
-                <dd id="ads-meta-channel">GitHub README, YouTube, Product Hunt</dd>
-              </div>
-            </dl>
-            <div class="ads-asset-links">
-              <a class="btn btn-secondary btn-sm" id="ads-download-mp4" href="assets/ads/phonecam-ad-launch-16x9.mp4" download>Download MP4</a>
-              <a class="btn btn-secondary btn-sm" id="ads-download-gif" href="assets/ads/phonecam-ad-launch-16x9.gif" download>Download 16:9 GIF</a>
-            </div>
-            <p class="ads-kit-note">
-              Looking for ad copy variations and launch post drafts? Read <a href="https://github.com/primahagantha/phonecam/tree/master/ads" target="_blank" rel="noopener noreferrer">ads/CAMPAIGN_CREATIVE.md</a> in the repository.
-            </p>
-          </aside>
-        </div>
-      </div>
-    </section>
 
     <!-- SINGLE-DECODE ARCHITECTURE PIPELINE -->
     <section class="section section-alt" id="architecture">

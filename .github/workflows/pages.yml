@@ -6,6 +6,7 @@ on:
       - master
     paths:
       - "website/**"
+      - "assets/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -28,6 +29,11 @@ jobs:
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
+
+      - name: Copy root assets into website
+        run: |
+          mkdir -p website/assets
+          cp assets/demo.gif assets/hero-showcase.png assets/logo.png assets/logo.svg assets/screenshot-android.png assets/screenshot-desktop.png website/assets/
 
       - name: Upload website artifact
         uses: actions/upload-pages-artifact@v3
