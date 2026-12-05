@@ -49,6 +49,15 @@ import com.phonecam.camera.ui.theme.PhoneCamShapes
 import com.phonecam.camera.ui.theme.PhoneCamStudioTheme
 
 /**
+ * Loopback host for the USB cable path. USB is not a separate protocol: the
+ * desktop runs `adb reverse tcp:48721 tcp:48721`, so this phone simply dials
+ * `127.0.0.1` on [Proto.SERVICE_PORT] through the existing manual-connect
+ * intent, and the session derives transport `"usb"` from the loopback peer
+ * (`transportForHost`). No new intent, wire message, or protocol is invented.
+ */
+internal const val USB_LOOPBACK_HOST = "127.0.0.1"
+
+/**
  * Connection card: Paired PC, LAN Discovery, and Manual Wi-Fi/USB IP fallback.
  *
  * Uses crisp Studio Blue primary CTA for first-contact pairing, elevated inset
@@ -90,19 +99,45 @@ fun ConnectionCard(
         Hairline()
         ManualAddressRow(onConnect = onConnectManual)
 
-        if (state.phase == SessionState.Phase.IDLE || state.phase == SessionState.Phase.DISCOVERING) {
+        // Explicit USB connect: dials loopback on the service port through the
+        // existing manual-connect path (onConnectManual -> ViewModel
+        // connectManually -> SessionIntents.connectManual). The desktop side
+        // of the cable is the already-automated `adb reverse`; nothing new is
+        // sent on the wire. Offered only before a link is up (idle, searching,
+        // or after an error), never mid-stream.
+        val showUsbConnect = state.phase == SessionState.Phase.IDLE ||
+            state.phase == SessionState.Phase.DISCOVERING ||
+            state.phase == SessionState.Phase.ERROR
+        if (showUsbConnect) {
             Spacer(Modifier.height(2.dp))
-            InsetWell {
+            Button(
+                onClick = { onConnectManual(USB_LOOPBACK_HOST, Proto.SERVICE_PORT) },
+                shape = PhoneCamShapes.Chip,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                // "Hubungkan via USB" (values-in) / "Connect via USB" (values),
+                // composed from the existing action_connect + transport_usb
+                // resources so the label stays translatable without new strings.
                 Text(
-                    text = stringResource(R.string.usb_hint_title),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    text = "${stringResource(R.string.action_connect)} via ${stringResource(R.string.transport_usb)}",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = stringResource(R.string.usb_hint_body),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            }
+            if (state.phase == SessionState.Phase.IDLE || state.phase == SessionState.Phase.DISCOVERING) {
+                InsetWell {
+                    Text(
+                        text = stringResource(R.string.usb_hint_title),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = stringResource(R.string.usb_hint_body),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
