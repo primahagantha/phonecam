@@ -245,6 +245,22 @@ private fun PhoneCamScreen(viewModel: PhoneCamViewModel) {
 
     val snackbarHost = remember { SnackbarHostState() }
 
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        // Camera streaming does not depend on the microphone: start either way,
+        // the audio streamer simply stays silent when permission was denied.
+        viewModel.startSession()
+    }
+
+    val startOrRequestAudio: () -> Unit = {
+        if (context.hasAudioPermission()) {
+            viewModel.startSession()
+        } else {
+            audioPermissionLauncher.launch(context.audioPermissionsToRequest())
+        }
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { results ->
@@ -252,7 +268,7 @@ private fun PhoneCamScreen(viewModel: PhoneCamViewModel) {
         notificationGranted = context.hasNotificationPermission()
         permissionRequested = true
         if (cameraGranted) {
-            viewModel.startSession()
+            startOrRequestAudio()
         }
     }
 
@@ -302,7 +318,7 @@ private fun PhoneCamScreen(viewModel: PhoneCamViewModel) {
         scanLauncher.launch(Intent(context, QrScanActivity::class.java))
     }
     val startOrRequestCamera: () -> Unit = {
-        if (cameraGranted) viewModel.startSession() else requestCamera()
+        if (cameraGranted) startOrRequestAudio() else requestCamera()
     }
     val enableBlackout: () -> Unit = {
         localBlackoutActive = true

@@ -36,7 +36,9 @@ internal fun Context.hasNotificationPermission(): Boolean {
 
 /**
  * Camera and notification permissions needed to start a foreground camera session.
- * Microphone permission is kept separate and requested only when audio streaming is used.
+ * Microphone permission is kept separate (see [audioPermissionsToRequest]): the main
+ * screen requests it when starting a session, so the QR scanner's camera-only set
+ * never prompts for it, and denying it does not block camera streaming.
  */
 internal fun Context.permissionsToRequest(): Array<String> = buildList {
     add(Manifest.permission.CAMERA)
