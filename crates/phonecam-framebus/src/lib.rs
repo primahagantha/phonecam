@@ -94,8 +94,10 @@ pub const BUFFER_PATH: &str = r"C:\ProgramData\PhoneCam\framebuffer-v2.bin";
 /// as well as read: it interlocked-updates the four-byte `readers` counter
 /// through its own mapping, and a read-only view made that an access violation
 /// that killed the Frame Server on the first live frame. Frame pixels are still
-/// written only by the core.
-pub const BUFFER_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;LS)";
+/// written only by the core. `AU` (Authenticated Users) gets read-only (`GR`)
+/// so cross-session readers can map the buffer, but cannot write frames or the
+/// `readers` counter.
+pub const BUFFER_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)(A;;GRGW;;;LS)";
 
 /// Why a frame publish was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,7 +175,7 @@ mod tests {
         assert_eq!(BUFFER_PATH, r"C:\ProgramData\PhoneCam\framebuffer-v2.bin");
         assert_eq!(
             BUFFER_SDDL,
-            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;LS)"
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)(A;;GRGW;;;LS)"
         );
     }
 

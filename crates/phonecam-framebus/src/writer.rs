@@ -314,6 +314,12 @@ mod imp {
         pub fn open(path: &str, width: u32, height: u32) -> Result<Self, WriterError> {
             let capacity = crate::nv12_size(width, height) as u64;
             let needed = HEADER_SIZE as u64 + capacity;
+            // Pre-allocate to the maximum 4K NV12 frame on first open, so a
+            // later resolution step-up never has to grow the file while the
+            // virtual camera holds it mapped (`ERROR_USER_MAPPED_FILE`).
+            // Grow-only: an already larger file is never truncated.
+            let preallocated = HEADER_SIZE as u64 + crate::nv12_size(3840, 2160) as u64;
+            let needed = needed.max(preallocated);
 
             let path_w = wide(path);
             if let Some(parent) = std::path::Path::new(path).parent() {
@@ -611,8 +617,8 @@ mod imp {
         };
         if !res.as_bool() {
             let err = std::io::Error::last_os_error();
-            // BUFFER_SDDL grants Authenticated Users GRGW without WRITE_DAC. If another session
-            // already created the backing file with valid GRGW access (CreateFileW succeeded above),
+            // BUFFER_SDDL grants Authenticated Users read-only access without WRITE_DAC. If another session
+            // already created the backing file with valid access (CreateFileW succeeded above),
             // tolerate ERROR_ACCESS_DENIED on SetFileSecurityW gracefully.
             if err.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) {
                 tracing::warn!(
