@@ -17,7 +17,7 @@ use crate::views::effects::{push_effect, SideEffect, Tab};
 use crate::views::state::{
     camera_facing_label, format_battery, format_log_time, is_wireless_adb_serial,
     resolution_label_of, thermal_label, AppState, FailureCode, LogSource, NoticeAction,
-    UpdateStatus,
+    UpdateStatus, UsbTetheringEndpoint,
 };
 use crate::views::widgets::{
     chip, chip_truncated, key_value, numeric_font, prose, section, status_dot, tinted_box, well,
@@ -1625,6 +1625,86 @@ fn wireless_adb_optional_drawer(
     section_col.into_any_element()
 }
 
+/// Status sentence for the USB tethering row (F-3). Pure, so the copy is
+/// pinned by tests. The "without ADB" claim is made only for the tethering
+/// endpoint, never for the `adb reverse` cable path above it.
+pub fn usb_tethering_status_text(endpoint: Option<&UsbTetheringEndpoint>) -> String {
+    match endpoint {
+        Some(e) if e.reachable => format!(
+            "USB tethering detected: {} ({}) \u{2014} phone can connect without ADB",
+            e.interface_name, e.ip
+        ),
+        Some(e) => format!(
+            "USB tethering detected: {} ({}) \u{2014} phone can connect without ADB (service port not reachable yet)",
+            e.interface_name, e.ip
+        ),
+        None => "No USB tethering detected.".to_string(),
+    }
+}
+
+/// One-line phone-side guidance shown next to a detected tethering endpoint.
+pub fn usb_tethering_guide_text(endpoint: &UsbTetheringEndpoint) -> String {
+    format!(
+        "Enable \"USB tethering\" in your phone's settings, then connect PhoneCam on the phone to {}:{}.",
+        endpoint.ip,
+        phonecam_protocol::SERVICE_PORT
+    )
+}
+
+/// Status row (+ guide and connect button when an endpoint exists) for the
+/// USB card. The button is hidden entirely when no tethering adapter was
+/// detected, following the other cards' pattern.
+///
+/// The button pushes the existing `ArmPairing` effect rather than
+/// `ConnectUsb(Some(ip))`: `ConnectUsb` carries an adb serial into
+/// `connect_usb_device` (`adb reverse` + starting the phone service), so an
+/// endpoint IP there would spawn adb with a bogus serial — exactly what the
+/// zero-ADB path must avoid, and it needs adb present at all. Arming pairing
+/// publishes QR/manual hosts that include this PC's tethering IP, so the
+/// phone can dial the PC directly (the existing phone-side manual-connect
+/// flow) with no ADB and no USB debugging.
+fn usb_tethering_row(state: &AppState, focus: Option<&mut FocusContext<'_>>) -> AnyElement {
+    let endpoint = state.usb_tethering.as_ref();
+    let mut column = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .truncate()
+                .font(Fonts::sans())
+                .text_size(px(Type::TWO_XS))
+                .text_color(Text::MUTED)
+                .child(usb_tethering_status_text(endpoint)),
+        );
+    if let Some(e) = endpoint {
+        column = column
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .font(Fonts::sans())
+                    .text_size(px(Type::TWO_XS))
+                    .line_height(px(Type::LINE_XS))
+                    .text_color(Text::MUTED)
+                    .child(usb_tethering_guide_text(e)),
+            )
+            .child(
+                div().flex().flex_row().flex_wrap().gap(px(10.0)).child(
+                    Button::primary("Connect via USB tethering")
+                        .id("usb-tethering-connect")
+                        .focus_with(focus, "usb-tethering-connect")
+                        .on_click(|_window, _cx| push_effect(SideEffect::ArmPairing)),
+                ),
+            );
+    }
+    column.into_any_element()
+}
+
 fn usb_list_with_ui(
     state: &AppState,
     help_expanded: bool,
@@ -1846,6 +1926,7 @@ fn usb_list_with_ui(
         );
 
         column = column
+            .child(usb_tethering_row(state, focus.as_deref_mut()))
             .child(footer_actions)
             .child(wireless_adb_optional_drawer(
                 wireless_adb_expanded,
@@ -1928,6 +2009,7 @@ fn usb_list_with_ui(
                 .child(chip(chip_label, Tone::Neutral)),
         )
         .child(prose(summary_copy))
+        .child(usb_tethering_row(state, focus.as_deref_mut()))
         .child(actions);
 
     if !matches!(readiness, rules::UsbReadiness::ToolsMissing) {
@@ -7343,6 +7425,44 @@ mod tests {
         assert!(USB_DEBUGGING_STEPS[2].contains("Install via USB"));
         assert!(USB_DEBUGGING_STEPS[2].contains("USB debugging (Security settings)"));
         assert!(USB_DEBUGGING_STEPS[3].contains("debugging prompt"));
+    }
+
+    #[test]
+    fn usb_tethering_status_text_covers_detected_unreachable_and_absent() {
+        assert_eq!(
+            usb_tethering_status_text(None),
+            "No USB tethering detected."
+        );
+
+        let reachable = UsbTetheringEndpoint {
+            interface_name: "Remote NDIS based Internet Sharing Device".to_string(),
+            ip: "192.168.42.2".to_string(),
+            reachable: true,
+        };
+        assert_eq!(
+            usb_tethering_status_text(Some(&reachable)),
+            "USB tethering detected: Remote NDIS based Internet Sharing Device (192.168.42.2) \u{2014} phone can connect without ADB"
+        );
+
+        let unreachable = UsbTetheringEndpoint {
+            reachable: false,
+            ..reachable.clone()
+        };
+        assert!(usb_tethering_status_text(Some(&unreachable))
+            .ends_with("(service port not reachable yet)"));
+
+        let guide = usb_tethering_guide_text(&reachable);
+        assert!(guide.contains("Enable \"USB tethering\""));
+        assert!(guide.contains("192.168.42.2:48721"));
+    }
+
+    #[test]
+    fn usb_tethering_row_defaults_hidden_in_default_state() {
+        // The default AppState has no endpoint, so the row renders only the
+        // "none" sentence and no connect button; rendering must not panic.
+        let state = AppState::default();
+        assert!(state.usb_tethering.is_none());
+        let _row = usb_tethering_row(&state, None);
     }
 
     #[test]

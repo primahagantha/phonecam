@@ -40,6 +40,44 @@ impl AdbDevice {
     }
 }
 
+/// Substrings (matched case-insensitively) that identify a Windows USB
+/// tethering adapter description: the RNDIS gadget Windows installs for
+/// Android USB tethering ("Remote NDIS based Internet Sharing Device",
+/// "USB-Ethernet/RNDIS Gadget", ...), NCM gadgets, and CDC-ECM gadgets.
+/// Plain "ethernet" is deliberately absent: physical NICs and virtual
+/// Ethernet adapters carry that word and are not tethering.
+pub const USB_TETHERING_NAME_PATTERNS: [&str; 10] = [
+    "rndis",
+    "remote ndis",
+    "ncm",
+    "usb ethernet",
+    "usb-ethernet",
+    "ethernet gadget",
+    "usb-ecm",
+    "usb ecm",
+    "cdc-ecm",
+    "cdc ecm",
+];
+
+/// Pure classifier: is this Windows adapter description a USB tethering
+/// (RNDIS/NCM) gadget rather than Wi-Fi, a physical NIC, or a VPN adapter?
+/// This is only an additional zero-ADB signal; it never feeds
+/// `usb.available` or `adb_available`, whose meanings stay unchanged.
+pub fn is_usb_tethering_adapter(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    USB_TETHERING_NAME_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+}
+
+/// Short TCP reachability probe: `true` when `addr` accepts a connection
+/// within `timeout`. Pure socket check — no protocol bytes are sent, and no
+/// adb process is spawned (the USB-tethering detection path must stay
+/// adb-free). The connection is dropped immediately after connecting.
+pub fn probe_tcp(addr: std::net::SocketAddr, timeout: Duration) -> bool {
+    std::net::TcpStream::connect_timeout(&addr, timeout).is_ok()
+}
+
 /// The adb executable, once located.
 #[derive(Debug, Clone)]
 pub struct Adb {
@@ -1659,5 +1697,65 @@ adb-other-456\t_adb-tls-connect._tcp\t192.168.1.99:42222
                 .expect("fake server did not finish after client shutdown")
                 .unwrap();
         });
+    }
+
+    #[test]
+    fn usb_tethering_classifier_accepts_real_rndis_ncm_descriptions() {
+        for name in [
+            "Remote NDIS based Internet Sharing Device",
+            "Remote NDIS based Internet Sharing Device #2",
+            "USB-Ethernet/RNDIS Gadget",
+            "USB Ethernet/RNDIS Gadget",
+            "RNDIS Gadget",
+            "CDC NCM Device",
+            "USB NCM Network Adapter",
+            "CDC-ECM Gadget",
+        ] {
+            assert!(
+                is_usb_tethering_adapter(name),
+                "{name:?} is a tethering adapter description"
+            );
+        }
+        // Case-insensitive: Windows/driver casing varies by OEM.
+        assert!(is_usb_tethering_adapter(
+            "remote ndis based internet sharing device"
+        ));
+        assert!(is_usb_tethering_adapter("usb-ethernet/rndis gadget"));
+    }
+
+    #[test]
+    fn usb_tethering_classifier_rejects_wifi_physical_ethernet_and_vpn() {
+        for name in [
+            "Intel(R) Wi-Fi 6 AX201",
+            "Realtek PCIe GbE Family Controller",
+            "Intel(R) Ethernet Connection (2) I219-V",
+            "VMware Virtual Ethernet Adapter for VMnet1",
+            "Hyper-V Virtual Ethernet Adapter",
+            "TAP-Windows Adapter V9",
+            "WireGuard Tunnel",
+            "OpenVPN Data Channel Offload",
+            "Bluetooth Device (Personal Area Network)",
+            "",
+        ] {
+            assert!(
+                !is_usb_tethering_adapter(name),
+                "{name:?} is not a USB tethering adapter"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_tcp_distinguishes_a_listening_port_from_a_closed_one() {
+        // Listening: a local listener on an ephemeral port accepts the probe.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listening = listener.local_addr().unwrap();
+        assert!(probe_tcp(listening, Duration::from_secs(2)));
+        drop(listener);
+
+        // Closed: bind then drop, so the port is free and refuses connects.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = probe.local_addr().unwrap();
+        drop(probe);
+        assert!(!probe_tcp(closed, Duration::from_millis(500)));
     }
 }

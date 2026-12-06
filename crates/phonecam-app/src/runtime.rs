@@ -37,7 +37,9 @@ use phonecam_protocol::{
     StreamPhase, TransportKind, VcamState, VcamStatus, VideoFlags, BEACON_INTERVAL_MS,
     DISCOVERY_PORT, MAX_VIDEO_PAYLOAD, SERVICE_PORT, VIDEO_HEADER_SIZE,
 };
-use phonecam_ui::views::state::{AppState, CoreStatus, FailureCode, LogSource};
+use phonecam_ui::views::state::{
+    AppState, CoreStatus, FailureCode, LogSource, UsbTetheringEndpoint,
+};
 
 /// A decoded picture, ready for the window.
 pub struct Frame {
@@ -4287,10 +4289,26 @@ pub fn local_ipv4_addresses() -> Vec<String> {
 const ADAPTER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(windows)]
-static ADAPTER_CACHE: Mutex<Option<(std::time::Instant, Vec<String>)>> = Mutex::new(None);
+type AdapterCacheEntry = (std::time::Instant, Vec<(String, String)>);
+
+#[cfg(windows)]
+static ADAPTER_CACHE: Mutex<Option<AdapterCacheEntry>> = Mutex::new(None);
 
 #[cfg(windows)]
 fn windows_addresses() -> Vec<String> {
+    windows_named_addresses()
+        .into_iter()
+        .map(|(_, ip)| ip)
+        .collect()
+}
+
+/// (adapter description, IPv4) pairs from the same enumeration
+/// `windows_addresses` uses for the beacon: behavior (blocked adapters,
+/// exclusions, dedup, 30 s cache) is unchanged, but the description is kept
+/// so the USB-tethering classifier can see RNDIS/NCM adapters. The beacon
+/// path above simply drops the names again.
+#[cfg(windows)]
+fn windows_named_addresses() -> Vec<(String, String)> {
     use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows::Win32::NetworkManagement::IpHelper::GET_ADAPTERS_ADDRESSES_FLAGS;
     use windows::Win32::NetworkManagement::IpHelper::{
@@ -4392,8 +4410,8 @@ fn windows_addresses() -> Vec<String> {
                         let excluded = text.starts_with("169.254.")
                             || text.starts_with("127.")
                             || is_cgnat(&text);
-                        if !excluded && !out.contains(&text) {
-                            out.push(text);
+                        if !excluded && !out.iter().any(|(_, existing)| existing == &text) {
+                            out.push((description.clone(), text));
                         }
                     }
                 }
@@ -4408,6 +4426,30 @@ fn windows_addresses() -> Vec<String> {
         *ADAPTER_CACHE.lock() = Some((std::time::Instant::now(), out.clone()));
     }
     out
+}
+
+#[cfg(not(windows))]
+fn windows_named_addresses() -> Vec<(String, String)> {
+    Vec::new()
+}
+
+/// The first up USB tethering (RNDIS/NCM) adapter, probed once on the
+/// service port with a short timeout. Pure detection: no adb process is
+/// spawned and nothing is dialed beyond the TCP probe — the phone still
+/// initiates the real connection to this PC (AGENTS §1.5).
+fn detect_usb_tethering_endpoint(port: u16) -> Option<UsbTetheringEndpoint> {
+    let (interface_name, ip) = windows_named_addresses()
+        .into_iter()
+        .find(|(name, _)| crate::adb::is_usb_tethering_adapter(name))?;
+    let reachable = format!("{ip}:{port}")
+        .parse::<std::net::SocketAddr>()
+        .map(|addr| crate::adb::probe_tcp(addr, std::time::Duration::from_millis(300)))
+        .unwrap_or(false);
+    Some(UsbTetheringEndpoint {
+        interface_name,
+        ip,
+        reachable,
+    })
 }
 
 /// `100.64.0.0/10`, which Tailscale uses.
@@ -4761,7 +4803,24 @@ impl Runtime {
                 None => state.dismiss_notice("usb"),
             }
         }
+        self.sync_usb_tethering_state();
         self.bump_state_version();
+    }
+
+    /// Re-detects the USB tethering endpoint and publishes it to
+    /// `state.usb_tethering`. Called from `sync_usb_state` (the existing USB
+    /// publish point on the `poll_usb` path), so it also runs when adb was
+    /// never located — the zero-ADB case it exists for. It only reads the
+    /// cached adapter enumeration and probes the service port; it spawns no
+    /// adb process and changes neither `usb.available` nor `adb_available`.
+    /// There is no desktop connect-by-address to attempt here: the phone
+    /// dials this PC (§1.5), and the only desktop socket those effects own is
+    /// the adb reverse tunnel (`connect_usb_device`), so detection stays
+    /// status-only and the UI button drives the existing pairing/manual
+    /// phone-side connect instead.
+    fn sync_usb_tethering_state(&self) {
+        let endpoint = detect_usb_tethering_endpoint(self.service_port());
+        self.state.lock().usb_tethering = endpoint;
     }
 
     /// Asks the host virtual camera backend (Windows registrar or Linux `v4l2loopback`)

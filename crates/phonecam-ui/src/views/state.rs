@@ -422,6 +422,22 @@ pub enum UpdateStatus {
     Failed(String),
 }
 
+/// A detected USB tethering (RNDIS/NCM) adapter on this PC: the zero-ADB
+/// signal (F-3). This is the PC-side endpoint of the tethering subnet, not a
+/// phone identity, and it never replaces `core.usb.available` (a phone is on
+/// the cable, from track-devices) or `core.usb.adb_available` (platform tools
+/// were located); it is only an additional hint that the phone may dial this
+/// PC directly over TCP, with no ADB involved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbTetheringEndpoint {
+    /// Windows adapter description, e.g. "Remote NDIS based Internet Sharing Device".
+    pub interface_name: String,
+    /// This PC's IPv4 address on the tethering subnet.
+    pub ip: String,
+    /// Whether a short TCP probe to `ip:<service port>` succeeded.
+    pub reachable: bool,
+}
+
 /// Everything the window draws.
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -492,6 +508,10 @@ pub struct AppState {
     pub vcam_diagnostic_detail: Option<String>,
     /// Wall-clock time (ms since epoch) of the latest diagnostic run.
     pub vcam_diagnostic_at_ms: Option<i64>,
+    /// Detected USB tethering endpoint (F-3 zero-ADB signal), or `None` when
+    /// no RNDIS/NCM adapter is up. Published by the runtime's existing USB
+    /// poll; independent of `core.usb.available` / `core.usb.adb_available`.
+    pub usb_tethering: Option<UsbTetheringEndpoint>,
 }
 
 impl Default for AppState {
@@ -530,6 +550,7 @@ impl Default for AppState {
             vcam_diagnostic_status: None,
             vcam_diagnostic_detail: None,
             vcam_diagnostic_at_ms: None,
+            usb_tethering: None,
         }
     }
 }
