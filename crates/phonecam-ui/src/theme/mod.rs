@@ -124,8 +124,12 @@ pub const SHELL: ShellColors = ShellColors {
     control: hsla_from_hex(0x18212c),
     hover: hsla_from_hex(0x212d3c),
     border: hsla_from_hex(0x1d2633),
-    control_border: hsla_from_hex(0x475569),
-    control_border_hover: hsla_from_hex(0x64748b),
+    // WCAG 1.4.11 (non-text): an interactive control's boundary must reach
+    // 3:1 against the surface it sits on and the fill it encloses. slate-500
+    // here measured 2.42:1 on `panel` and 2.14:1 on `control`; one step up
+    // (slate-400 on hover) keeps the hierarchy and passes both pairings.
+    control_border: hsla_from_hex(0x64748b),
+    control_border_hover: hsla_from_hex(0x94a3b8),
 };
 
 /// The one accent. Means "active, selected, or actionable". Never "healthy".
@@ -530,7 +534,7 @@ mod tests {
             "Tone::Accent.fg() must pass WCAG AA on Tone::Accent.fill()"
         );
         assert!(
-            contrast(SHELL.control_border, SHELL.panel) >= 2.4,
+            contrast(SHELL.control_border, SHELL.panel) >= 3.0,
             "SHELL.control_border must provide crisp non-text boundary contrast"
         );
     }
@@ -620,6 +624,95 @@ mod tests {
         // Focus ring (`Accent::DEFAULT`) exceeds 3.0:1 non-text contrast on every surface.
         assert!(contrast(Accent::DEFAULT, SHELL.panel) >= 3.0);
         assert!(contrast(Accent::DEFAULT, SHELL.control) >= 3.0);
+    }
+
+    /// The `luminance`/`contrast` pair must implement the WCAG formula, not
+    /// an approximation that quietly relaxes every assertion below it.
+    /// Reference pairs: white on black is 21:1 by definition, and #767676 on
+    /// white is the canonical just-above-AA grey at ~4.54:1.
+    #[test]
+    fn luminance_matches_wcag_reference_values() {
+        let white = hsla_from_hex(0xffffff);
+        let black = hsla_from_hex(0x000000);
+        assert!(
+            (contrast(white, black) - 21.0).abs() < 0.05,
+            "white on black must be 21:1, got {}",
+            contrast(white, black)
+        );
+        let grey = contrast(hsla_from_hex(0x767676), white);
+        assert!(
+            (4.5..=4.6).contains(&grey),
+            "#767676 on white must be ~4.54:1, got {grey}"
+        );
+        assert!((contrast(white, white) - 1.0).abs() < 0.001);
+    }
+
+    /// WCAG 1.4.11 non-text contrast (>= 3:1) for interactive boundaries,
+    /// checked against the surfaces each border is actually paired with:
+    /// the resting border encloses the `control` fill on `panel` /
+    /// `panel_elevated`; the hover border replaces it over the `hover` fill.
+    #[test]
+    fn control_borders_pass_non_text_contrast_on_paired_surfaces() {
+        for surface in [SHELL.control, SHELL.panel, SHELL.panel_elevated] {
+            assert!(
+                contrast(SHELL.control_border, surface) >= 3.0,
+                "control_border fails 3:1 on a paired surface"
+            );
+        }
+        for surface in [SHELL.hover, SHELL.panel, SHELL.panel_elevated] {
+            assert!(
+                contrast(SHELL.control_border_hover, surface) >= 3.0,
+                "control_border_hover fails 3:1 on a paired surface"
+            );
+        }
+    }
+
+    /// `Accent::DEFAULT` is a non-text token in this shell (fills, borders,
+    /// focus rings, slider fill; verified: no `text_color` call site), so
+    /// the 3:1 floor applies. The text step is `Accent::HOVER`, held to AA.
+    #[test]
+    fn accent_default_passes_non_text_and_hover_passes_text() {
+        for surface in [
+            SHELL.stage,
+            SHELL.recessed,
+            SHELL.base,
+            SHELL.panel,
+            SHELL.panel_elevated,
+            SHELL.control,
+            SHELL.hover,
+        ] {
+            assert!(
+                contrast(Accent::DEFAULT, surface) >= 3.0,
+                "Accent::DEFAULT fails non-text 3:1 on a shell surface"
+            );
+            assert!(
+                contrast(Accent::HOVER, surface) >= 4.5,
+                "Accent::HOVER fails text AA on a shell surface"
+            );
+        }
+    }
+
+    /// Same split for danger: `DANGER` is borders/dots/fills only (see its
+    /// doc comment), `DANGER_TEXT` is the glyph step and must pass AA text.
+    #[test]
+    fn danger_passes_non_text_and_danger_text_passes_text() {
+        for surface in [
+            SHELL.recessed,
+            SHELL.base,
+            SHELL.panel,
+            SHELL.panel_elevated,
+            SHELL.control,
+            SHELL.hover,
+        ] {
+            assert!(
+                contrast(Status::DANGER, surface) >= 3.0,
+                "Status::DANGER fails non-text 3:1 on a shell surface"
+            );
+            assert!(
+                contrast(Status::DANGER_TEXT, surface) >= 4.5,
+                "Status::DANGER_TEXT fails text AA on a shell surface"
+            );
+        }
     }
 
     #[test]
