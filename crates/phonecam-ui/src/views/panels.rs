@@ -28,9 +28,10 @@ pub use super::panels_leaf::{audio_level_dbfs, audio_vu_meter, vu_segment_thresh
 #[allow(unused_imports)]
 use super::panels_leaf::{
     audio_vu_row, card_text_val, filtered_logs, info_card, info_card_from_rows, log_level_badge,
-    metric_card_tile, parse_inline_bold, parse_inline_markdown, render_markdown_changelog_line,
-    render_markdown_changelog_line_indexed, InlineMdKind,
+    metric_card_tile, parse_inline_markdown, render_markdown_changelog_line_indexed, InlineMdKind,
 };
+#[cfg(test)]
+use super::panels_leaf::{parse_inline_bold, render_markdown_changelog_line};
 
 /// Input field focus identifiers for the optional Wireless ADB helper in Setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1395,7 +1396,7 @@ pub fn is_device_actively_forwarded(
 }
 
 /// The cable / ADB list, which has four disjoint states.
-#[allow(dead_code)]
+#[cfg(test)]
 fn usb_list(state: &AppState) -> AnyElement {
     usb_list_with_ui(state, false, false, &PanelCallbacks::default(), None)
 }
@@ -4826,105 +4827,6 @@ fn rotation_label(rotation: u32) -> &'static str {
     }
 }
 
-/// The connection's own numbers. Informational, never a control.
-pub fn connection_panel(state: &AppState) -> AnyElement {
-    connection_panel_with_focus(state, None)
-}
-
-/// Connection plumbing panel with keyboard focus tracking.
-pub fn connection_panel_with_focus(
-    state: &AppState,
-    focus: Option<&mut FocusContext<'_>>,
-) -> AnyElement {
-    let transport = state
-        .core
-        .as_ref()
-        .map(|c| c.transport.as_str())
-        .unwrap_or("none");
-    let forwarding = state
-        .core
-        .as_ref()
-        .map(|c| c.usb.forwarding)
-        .unwrap_or(false);
-    let streaming = state.is_streaming();
-
-    let link_label = match transport {
-        "usb" => "USB cable",
-        "lan" => "Wi-Fi",
-        _ if forwarding => "Cable ready, waiting for the phone",
-        _ => "Not connected",
-    };
-    let link_tone = if transport != "none" && streaming {
-        Some(Tone::Ok)
-    } else if transport != "none" {
-        Some(Tone::Accent)
-    } else if forwarding {
-        Some(Tone::Warn)
-    } else {
-        None
-    };
-
-    let usb_chip = if forwarding {
-        chip(
-            "Forwarding",
-            if transport == "usb" && streaming {
-                Tone::Ok
-            } else {
-                Tone::Accent
-            },
-        )
-    } else if transport != "none" {
-        chip("Ready", Tone::Neutral)
-    } else {
-        chip("No phone", Tone::Neutral)
-    };
-
-    let mut usb_row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(Space::MD))
-        .child(usb_chip);
-
-    if forwarding {
-        usb_row = usb_row.child(
-            Button::danger("Stop forwarding")
-                .id("conn-stop-forwarding")
-                .focus_with(focus, "conn-stop-forwarding")
-                .on_click(|_window, _cx| push_effect(SideEffect::DisconnectUsb)),
-        );
-    }
-
-    Panel::new("Connection")
-        .child(key_value_toned("Phone link", link_label, link_tone))
-        .child(key_value_toned(
-            "Service socket",
-            if state.status.connected {
-                "Connected"
-            } else {
-                "Retrying"
-            },
-            Some(if state.status.connected {
-                Tone::Accent
-            } else {
-                Tone::Warn
-            }),
-        ))
-        .child(key_value(
-            "Received",
-            crate::views::state::format_bytes(state.status.bytes_in),
-            true,
-        ))
-        .child(key_value(
-            "Reconnects",
-            state.status.connects.to_string(),
-            true,
-        ))
-        .child(section("USB", vec![usb_row.into_any_element()]))
-        .into_element()
-}
-
 /* ------------------------------------------------------------------ */
 /* Diagnostics                                                         */
 /* ------------------------------------------------------------------ */
@@ -6478,7 +6380,7 @@ const OUTPUT_SIZE_PRESETS: [(u32, u32); 6] = [
     (640, 360),
 ];
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn app_metadata_summary() -> String {
     let os = if cfg!(target_os = "windows") {
         "Windows"

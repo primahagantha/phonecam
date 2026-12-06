@@ -451,7 +451,7 @@ pub(crate) fn parse_inline_markdown(text: &str) -> ParsedInlineMarkdown {
 }
 
 /// Parses inline `**bold**` spans into `(text, is_bold)` segments.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn parse_inline_bold(text: &str) -> Vec<(String, bool)> {
     let mut spans = Vec::new();
     let mut rest = text;
@@ -563,7 +563,7 @@ fn render_inline_markdown_with_style(
 
 /// Renders one line of GitHub Release Markdown (`#`..`####`, indented `-`/`*`/`•`,
 /// numbered lists `1.`, `---` dividers, `**bold**`, `` `code` ``, and clickable links).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn render_markdown_changelog_line(line: &str) -> AnyElement {
     render_markdown_changelog_line_indexed(0, line)
 }
