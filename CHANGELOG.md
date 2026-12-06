@@ -11,6 +11,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.4] - 2026-12-06
+
+### Added
+- **Event-Driven ADB Tracking & UI Pump** (`b3e4805`, `3caa24d`, `b374395`):
+  - Persistent `host:track-devices-l` connection to the ADB server (`127.0.0.1:5037`, plain `track-devices` fallback) replaces spawning `adb.exe` every 2 s: steady-state subprocesses drop to zero, with the subprocess path kept only as a pre-first-frame fallback logged once per episode. The track task runs on a scoped Tokio runtime (`rt`/`net`/`time`/`sync` only — no `full` migration), and adapter enumeration is cached for 30 s.
+  - The GPUI pump in `main.rs` is now driven by state-change notifications (Condvar notify from version bumps, broadcasts, frame publish, and visibility changes) instead of polling every 4 ms; the 100 ms timer remains only as a housekeeping fallback.
+- **Framing Tools & Portrait-Aware Preview** (`6393fad`, `bdd8cec`, `c916b2a`, `090fa34`):
+  - Rule-of-thirds grid and zebra/clipping indicators (pure zero-allocation BGRA analysis with named over/under-exposure thresholds), plus persisted framing presets (Desk Setup / Headshot / Whiteboard) applied as tracker starting points.
+  - Portrait sources now preview with a centre-cropped 16:9 main image and a full-frame picture-in-picture inset drawn from the same texture — display-only; the virtual camera feed is unchanged.
+- **Android Pro Controls, Completed** (`a5efe38`, `378e326`, `cafa791`, `94bc7e8`, `677dddb`, `94abadb`):
+  - Manual ISO/shutter resolved against sensor ranges with the `MANUAL_SENSOR` capability gate actually enforced, persisted AE/AF locks, tap-to-focus metering from the dynamic-ratio preview, and honest deferred-with-log behaviour when a constrained 60 fps session rejects sensor keys.
+  - `physicalCameraId` is now reported in session state (additive, backward-compatible field) preferring real physical ids where the camera exposes them.
+- **Zero-ADB USB Tethering Detection** (`5510527`):
+  - Named adapter enumeration and a pure RNDIS/NCM classifier detect USB-tethering interfaces; a short TCP probe confirms reachability on the existing poll path, and the USB card shows status plus a connect button. `adb reverse` remains the unchanged fallback and `usb.available` vs `adbAvailable` semantics are untouched.
+- **Guided Audio Routing & A/V Sync Readout** (`275736d`):
+  - The audio panel detects virtual-audio-cable devices by name, shows a desktop-domain arrival-skew estimate (EMA, honestly labelled as PC arrival skew — audio packets carry no phone timestamps), and gives three-step guidance for routing through an external virtual cable. PhoneCam does not install a kernel microphone driver.
+- **One-Click Virtual Camera Diagnostic** (`51e01f3`):
+  - FrameReader read-back of the framebus (magic/layout, 68-byte header, Live/Disconnected states, sequence stability, dimensions, reader count) with an honest result for missing/not-yet-published framebuses, surfaced in the UI and log.
+- **Documentation** (`19d0409`, `5cb55fc`, `099ec54`):
+  - Website gained Usage and Development guides; `AGENTS.md` is now the single canonical agent guide (`CLAUDE.md` is a stub pointer, deduplicated); README is aligned to measured facts (release artifact sizes, platform support, and benchmarks labelled by method — unmeasured items say so explicitly). Added `docs/ENGINEERING-WRITEUP.md` draft.
+
+### Changed
+- **Framebus Least Privilege** (`1686b40`):
+  - `BUFFER_SDDL` no longer grants write access to Authenticated Users, the framebuffer file is pre-allocated to maximum 4K NV12 capacity on first open (grow-only, never truncated), and open/allocation failures propagate to `vcam_error` instead of silently publishing into a small file. The reader-count test expectation was updated by the integrator for the resulting safe-direction under-report.
+- **Honest Experimental Gestures & Bokeh** (`09caf89`, `48a2d67`, `169edb1`):
+  - The CoreThree gesture set is now consistent: ThumbsUp is rejected like Index/Pinch instead of being silently remapped to Shaka, and OpenPalm only claims lock state while Auto-Framing is on. Hand gestures remain off by default.
+  - Portrait Bokeh fallback oval blur is explicitly labelled when no segmentation model is loaded, the segmenter input is portrait-letterboxed with the matte mapped back, and ONNX sessions load lazily per model (the `ort` crate is always compiled; only the runtime library/models are optional).
+- **Desktop UI Structure & Accessibility** (`867f2b4`, `6a711c7`, `f540d5c`, `afec4c9`, `0c26b0c`, `dfc17dd`, `da54848`, `90d0e4c`):
+  - Leaf panels extracted to `panels_leaf.rs` and the USB polling block moved to `adb.rs` as `impl Runtime` (public method names unchanged); token contrast audited to WCAG AA with measured ratios pinned by tests, `numeric_font` now bakes weight into the font, primary buttons are standardised at ≥32px, the log viewer is two-layer (metadata header over full message), modals trap Tab focus, Forget-device requires confirmation, and wireless-ADB options live under a collapsed Developer (ADB) section.
+- **Hardware Decode Probe** (`8c89731`):
+  - D3D11VA capability probing and decoder-backend selection were added with the intact OpenH264 single-decode fallback. Hardware decode itself is **not** wired (probe-only): GPU surfaces would need a staging copy and async Media Foundation plumbing, documented in code; nothing claims hardware decoding is active.
+
+### Fixed
+- Virtual camera portrait aspect stretching, the DirectShow 3-second fail-safe not expiring on duplicate frames, and auto-framing headroom coordinates on 90°/270° rotated feeds (`101ca01`, `c976261`, `737e61e`).
+- Android runtime correctness: RECORD_AUDIO is requested for the audio flow (QR pairing stays camera-only), odd trailing bytes are carried across audio packets without duplication, and session teardown no longer stops the camera on `Dispatchers.Main` (`d85adac`, `7d06a5b`, `2c05d7b`).
+- Replay protection now persists per-device `last_nonce` to `devices.json` (serde-default migration for older files), closing the post-restart replay window (`c3a4239`, `4e9cb0c`).
+- Release pipeline integrity (`00f4a5b`): CI fails closed instead of bundling an empty placeholder APK, checked-in JNI `.so` files are untracked and ignored with cargo-ndk as the single source, and the WinGet/Scoop manifests carry real SHA-256 hashes instead of placeholders (registry submission still pending). The website hero no longer shows winget/scoop install commands until those packages are live.
+
+### Removed
+- Marketing bloat and duplication: tracked `ads/` content, the website `#ads` theatre section, orphaned `website/assets/ads` copies, and duplicated website assets were removed from git (the Pages workflow now copies root assets at build time); proven-dead `connection_panel` code was deleted (`428b893`, `49aa334`).
+
+---
+
 ## [1.5.3] - 2026-11-29
 
 ### Added
