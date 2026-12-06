@@ -1552,7 +1552,7 @@ fn wireless_adb_optional_drawer(
                         .text_size(px(Type::XS))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(Text::BODY)
-                        .child("Wireless Debugging (Optional)"),
+                        .child("Developer (ADB)"),
                 )
                 .child(
                     Button::ghost(if expanded { "Hide" } else { "Show" })

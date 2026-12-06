@@ -40,7 +40,7 @@ pub struct AppView {
     pub show_updates: bool,
     /// Setup -> USB Debugging Help accordion expanded/collapsed state (default collapsed).
     pub usb_help_expanded: bool,
-    /// Setup -> Wireless Debugging (Optional) accordion expanded/collapsed state (default collapsed).
+    /// Setup -> Developer (ADB) subsection expanded/collapsed state (default collapsed).
     pub wireless_adb_expanded: bool,
     /// Wireless ADB pair address input (`ip:port`).
     pub wireless_pair_addr: String,
