@@ -20,8 +20,8 @@ use crate::views::state::{
     UpdateStatus, UsbTetheringEndpoint,
 };
 use crate::views::widgets::{
-    chip, chip_truncated, key_value, numeric_font, prose, section, status_dot, tinted_box, well,
-    Button, FocusContext, Panel, Slider, Toggle, TooltipText,
+    chip, chip_truncated, key_value, numeric_font, numeric_font_with_weight, prose, section,
+    status_dot, tinted_box, well, Button, FocusContext, Panel, Slider, Toggle, TooltipText,
 };
 
 pub use super::panels_leaf::{audio_level_dbfs, audio_vu_meter, vu_segment_threshold_db};
@@ -189,9 +189,11 @@ fn battery_indicator(battery: i32, charging: bool, tone: Tone, label: &str) -> A
         )
         .child(
             div()
-                .font(numeric_font(Fonts::MONO))
+                .font(numeric_font_with_weight(
+                    Fonts::MONO,
+                    gpui::FontWeight::MEDIUM,
+                ))
                 .text_size(px(Type::TWO_XS))
-                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(tone.fg())
                 .child(label.to_string()),
         )
@@ -1161,9 +1163,11 @@ pub fn connect_panel_with_ui(
                         .bg(SHELL.control)
                         .px(px(8.0))
                         .py(px(3.0))
-                        .font(numeric_font(Fonts::MONO))
+                        .font(numeric_font_with_weight(
+                            Fonts::MONO,
+                            gpui::FontWeight::MEDIUM,
+                        ))
                         .text_size(px(Type::TWO_XS))
-                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(if has_lan_ip {
                             Text::PRIMARY
                         } else {
@@ -1286,9 +1290,11 @@ fn wifi_step_row(num: &'static str, text: &'static str) -> AnyElement {
             div()
                 .flex_shrink_0()
                 .w(px(16.0))
-                .font(numeric_font(Fonts::SANS))
+                .font(numeric_font_with_weight(
+                    Fonts::SANS,
+                    gpui::FontWeight::BOLD,
+                ))
                 .text_size(px(Type::XS))
-                .font_weight(gpui::FontWeight::BOLD)
                 .text_color(Accent::HOVER)
                 .child(num),
         )
@@ -2987,9 +2993,11 @@ pub fn capture_panel_with_ui(
                 .justify_between()
                 .child(
                     div()
-                        .font(numeric_font(Fonts::MONO))
+                        .font(numeric_font_with_weight(
+                            Fonts::MONO,
+                            gpui::FontWeight::BOLD,
+                        ))
                         .text_size(px(Type::TITLE))
-                        .font_weight(gpui::FontWeight::BOLD)
                         .text_color(Accent::HOVER)
                         .child(format!("{bitrate_mbps:.1} Mbps")),
                 )
@@ -3230,9 +3238,11 @@ pub fn capture_panel_with_ui(
                     )
                     .child(
                         div()
-                            .font(numeric_font(Fonts::MONO))
+                            .font(numeric_font_with_weight(
+                                Fonts::MONO,
+                                gpui::FontWeight::BOLD,
+                            ))
                             .text_size(px(Type::TWO_SM))
-                            .font_weight(gpui::FontWeight::BOLD)
                             .text_color(Accent::HOVER)
                             .child(latency_val),
                     ),
@@ -3255,9 +3265,11 @@ pub fn capture_panel_with_ui(
                     )
                     .child(
                         div()
-                            .font(numeric_font(Fonts::MONO))
+                            .font(numeric_font_with_weight(
+                                Fonts::MONO,
+                                gpui::FontWeight::BOLD,
+                            ))
                             .text_size(px(Type::TWO_SM))
-                            .font_weight(gpui::FontWeight::BOLD)
                             .text_color(Text::PRIMARY)
                             .child(sensor_cadence_str),
                     ),
@@ -3300,9 +3312,11 @@ pub fn capture_panel_with_ui(
                     .justify_between()
                     .child(
                         div()
-                            .font(numeric_font(Fonts::MONO))
+                            .font(numeric_font_with_weight(
+                                Fonts::MONO,
+                                gpui::FontWeight::BOLD,
+                            ))
                             .text_size(px(Type::TITLE))
-                            .font_weight(gpui::FontWeight::BOLD)
                             .text_color(Accent::HOVER)
                             .child(format!("{live_zoom:.1}x")),
                     )
@@ -5706,9 +5720,11 @@ pub fn updates_modal_with_scroll(
                 )
                 .child(
                     div()
-                        .font(numeric_font(Fonts::MONO))
+                        .font(numeric_font_with_weight(
+                            Fonts::MONO,
+                            gpui::FontWeight::SEMIBOLD,
+                        ))
                         .text_size(px(Type::TITLE))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(Text::PRIMARY)
                         .child(current_ver_str),
                 ),
@@ -5732,9 +5748,11 @@ pub fn updates_modal_with_scroll(
                 )
                 .child(
                     div()
-                        .font(numeric_font(Fonts::MONO))
+                        .font(numeric_font_with_weight(
+                            Fonts::MONO,
+                            gpui::FontWeight::SEMIBOLD,
+                        ))
                         .text_size(px(Type::TITLE))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(if matches!(latest_tone, Tone::Neutral) {
                             Text::MUTED
                         } else {
@@ -6139,6 +6157,11 @@ fn key_value_toned(label: &str, value: &str, tone: Option<Tone>) -> AnyElement {
         .into_any_element()
 }
 
+/// Minimum height of the primary pill primitive, in pixels: the PM-6 floor
+/// for primary buttons (32px). The compact variant below is a secondary
+/// filter/toggle primitive and is deliberately exempt.
+const PILL_BUTTON_MIN_HEIGHT_PX: f32 = 32.0;
+
 fn pill_button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -6165,7 +6188,7 @@ fn pill_button(
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .min_h(px(32.0))
+        .min_h(px(PILL_BUTTON_MIN_HEIGHT_PX))
         .rounded(px(Radius::SM))
         .border_1()
         .border_color(border)
@@ -6691,6 +6714,14 @@ mod tests {
         // Current active 60 fps stays visible for feedback even if gated
         let gated_active = fps_presets(&[60, 30, 24], Some(60), false);
         assert_eq!(gated_active, vec![None, Some(24), Some(30), Some(60)]);
+    }
+
+    #[test]
+    fn primary_button_primitives_meet_the_32px_floor() {
+        // PM-6: 32px applies to the primary button primitives only; the
+        // compact pill is a secondary filter/toggle and stays exempt.
+        assert!(PILL_BUTTON_MIN_HEIGHT_PX >= 32.0);
+        assert!(crate::views::widgets::BUTTON_MIN_HEIGHT_PX >= 32.0);
     }
 
     #[test]

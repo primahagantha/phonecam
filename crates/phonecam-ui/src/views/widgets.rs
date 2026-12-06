@@ -299,6 +299,12 @@ pub fn focus_ring(style: gpui::StyleRefinement) -> gpui::StyleRefinement {
     style.border_color(Accent::DEFAULT)
 }
 
+/// Minimum height of every [`Button`] variant, in pixels. PM-6 sets the
+/// primary-primitive floor at 32px; 34 keeps the label optically centred
+/// with the shipped padding. One constant so the floor is testable instead
+/// of being re-derived from padding arithmetic at each call site.
+pub const BUTTON_MIN_HEIGHT_PX: f32 = 34.0;
+
 /// The variants a button can take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -470,7 +476,7 @@ impl IntoElement for Button {
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .min_h(px(34.0))
+            .min_h(px(BUTTON_MIN_HEIGHT_PX))
             .gap(px(Space::MD))
             .rounded(px(Radius::SM))
             .border_1()
@@ -533,12 +539,26 @@ impl IntoElement for Button {
 }
 
 /// Tabular figures with cross-platform fallbacks, so a number does not change width as it counts.
+///
+/// Weight hazard, verified in the pinned GPUI 0.2.2 source: `Styled::font()`
+/// unconditionally writes `text_style.font_weight = Some(font.weight)`, so a
+/// `.font_weight(w)` chained *before* `.font(numeric_font(..))` is silently
+/// overwritten back to NORMAL. A weight requested after `.font(..)` does
+/// apply, but only by chain-order luck; prefer
+/// [`numeric_font_with_weight`] whenever a readout needs a weight other
+/// than NORMAL, which makes the request order-independent.
 pub fn numeric_font(family: &'static str) -> gpui::Font {
+    numeric_font_with_weight(family, gpui::FontWeight::NORMAL)
+}
+
+/// [`numeric_font`] with an explicit weight baked into the `Font`, so the
+/// requested weight survives GPUI's `.font()` overwrite (see [`numeric_font`]).
+pub fn numeric_font_with_weight(family: &'static str, weight: gpui::FontWeight) -> gpui::Font {
     gpui::Font {
         family: family.into(),
         features: gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".to_string(), 1)])),
         fallbacks: Some(Fonts::fallbacks_for(family)),
-        weight: gpui::FontWeight::NORMAL,
+        weight,
         style: gpui::FontStyle::Normal,
     }
 }
@@ -1259,9 +1279,11 @@ pub fn readout(
         .child(
             div()
                 .mt(px(Space::XS))
-                .font(numeric_font(Fonts::DISPLAY))
+                .font(numeric_font_with_weight(
+                    Fonts::DISPLAY,
+                    gpui::FontWeight::SEMIBOLD,
+                ))
                 .text_size(px(Type::DISPLAY))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(tone.map(|t| t.fg()).unwrap_or(Text::PRIMARY))
                 .child(value.into()),
         )
@@ -1288,9 +1310,11 @@ pub fn metric(
         .child(
             div()
                 .mt(px(Space::XS))
-                .font(numeric_font(Fonts::SANS))
+                .font(numeric_font_with_weight(
+                    Fonts::SANS,
+                    gpui::FontWeight::MEDIUM,
+                ))
                 .text_size(px(Type::TWO_SM))
-                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(tone.map(|t| t.fg()).unwrap_or(Text::HEADING))
                 .child(value.into()),
         )
@@ -1409,6 +1433,39 @@ mod interaction_tests {
         assert!(
             font.fallbacks.is_some(),
             "numeric_font must wire cross-platform font fallbacks"
+        );
+    }
+
+    /// GPUI's `.font()` overwrites any `.font_weight(..)` chained before it
+    /// (styled.rs writes `font_weight = Some(font.weight)` unconditionally),
+    /// so a readout that needs SEMIBOLD/BOLD must carry the weight inside
+    /// the `Font` itself. Pin that the requested weight is really in there.
+    #[test]
+    fn numeric_font_with_weight_carries_the_requested_weight() {
+        for weight in [
+            gpui::FontWeight::NORMAL,
+            gpui::FontWeight::MEDIUM,
+            gpui::FontWeight::SEMIBOLD,
+            gpui::FontWeight::BOLD,
+        ] {
+            let font = numeric_font_with_weight(Fonts::MONO, weight);
+            assert_eq!(font.weight, weight, "requested weight must be baked in");
+            assert!(
+                font.features
+                    .tag_value_list()
+                    .iter()
+                    .any(|(tag, value)| tag == "tnum" && *value == 1),
+                "weighted numeric font must still request tabular figures"
+            );
+        }
+        assert_eq!(numeric_font(Fonts::SANS).weight, gpui::FontWeight::NORMAL);
+    }
+
+    #[test]
+    fn the_button_primitive_meets_the_32px_floor() {
+        assert!(
+            BUTTON_MIN_HEIGHT_PX >= 32.0,
+            "primary button primitive must stay at or above the PM-6 32px floor"
         );
     }
 
