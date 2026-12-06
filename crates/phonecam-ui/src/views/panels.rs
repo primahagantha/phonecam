@@ -5268,43 +5268,57 @@ pub fn diagnostics_panel_with_ui(
         matching_logs
             .iter()
             .map(|line| {
+                // Two layers: the metadata header (time / level / source) on
+                // its own row, then the full message below at the full width
+                // of the well, never truncated. The old single row squeezed
+                // the message into whatever remained beside the 76+46+56px
+                // of metadata chrome, which is where long diagnostic lines
+                // went to be cut off.
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(Space::SM))
+                    .flex_col()
                     .py(px(2.0))
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .w(px(76.0))
-                            .font(numeric_font(Fonts::MONO))
-                            .text_size(px(Type::TWO_XS))
-                            .text_color(Text::MUTED)
-                            .child(format_log_time(line.ts_ms)),
-                    )
-                    .child(log_level_badge(line.level))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(56.0))
                             .flex()
+                            .flex_row()
                             .items_center()
-                            .justify_center()
-                            .rounded(px(Radius::SM))
-                            .bg(Accent::DEFAULT.alpha(0.10))
-                            .border_1()
-                            .border_color(Accent::DEFAULT.alpha(0.20))
-                            .py(px(1.0))
-                            .font(Fonts::mono())
-                            .text_size(px(Type::TWO_XS))
-                            .text_color(Accent::HOVER)
-                            .child(line.source.label()),
+                            .gap(px(Space::SM))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(76.0))
+                                    .font(numeric_font(Fonts::MONO))
+                                    .text_size(px(Type::TWO_XS))
+                                    .text_color(Text::MUTED)
+                                    .child(format_log_time(line.ts_ms)),
+                            )
+                            .child(log_level_badge(line.level))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(56.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(Radius::SM))
+                                    .bg(Accent::DEFAULT.alpha(0.10))
+                                    .border_1()
+                                    .border_color(Accent::DEFAULT.alpha(0.20))
+                                    .py(px(1.0))
+                                    .font(Fonts::mono())
+                                    .text_size(px(Type::TWO_XS))
+                                    .text_color(Accent::HOVER)
+                                    .child(line.source.label()),
+                            ),
                     )
                     .child(
                         div()
-                            .flex_grow()
+                            .w_full()
                             .min_w(px(0.0))
+                            .mt(px(Space::XS))
                             .font(Fonts::mono())
                             .text_size(px(Type::XS))
                             .line_height(px(Type::LINE_XS))
