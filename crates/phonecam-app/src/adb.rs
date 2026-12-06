@@ -1187,6 +1187,574 @@ impl NoWindow for Command {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Host adapter enumeration + USB runtime block (moved verbatim from */
+/* `runtime.rs`, PM-7A; method names/visibility only widened to     */
+/* `pub(crate)` where the remaining `runtime.rs` code needs them).    */
+/* ------------------------------------------------------------------ */
+
+/// This machine's reachable IPv4 addresses.
+///
+/// Virtual adapters are excluded, because they are reachable *from this machine*
+/// and a phone on the Wi-Fi can only reach the address on its own subnet. With
+/// four addresses advertised, a phone picked a VMware or Tailscale address about
+/// three times in four and failed with "couldn't find your PC".
+pub fn local_ipv4_addresses() -> Vec<String> {
+    #[cfg(windows)]
+    let mut addresses = windows_addresses();
+
+    #[cfg(not(windows))]
+    let mut addresses: Vec<String> = Vec::new();
+
+    if addresses.is_empty() {
+        // A loopback fallback keeps the app usable on a machine whose adapters
+        // could not be enumerated, and makes the failure visible rather than
+        // silent.
+        addresses.push("127.0.0.1".to_string());
+    }
+    addresses
+}
+
+/// How long a successful adapter enumeration is reused. The beacon path asks
+/// every second (`BEACON_INTERVAL_MS`); adapter changes (Wi-Fi switch, cable)
+/// are picked up within this bound instead of re-running the Win32 syscall
+/// on every call. Failed/empty enumerations are never cached, so a machine
+/// whose adapters appear late is retried on the next call.
+#[cfg(windows)]
+const ADAPTER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(windows)]
+type AdapterCacheEntry = (std::time::Instant, Vec<(String, String)>);
+
+#[cfg(windows)]
+static ADAPTER_CACHE: parking_lot::Mutex<Option<AdapterCacheEntry>> = parking_lot::Mutex::new(None);
+
+#[cfg(windows)]
+fn windows_addresses() -> Vec<String> {
+    windows_named_addresses()
+        .into_iter()
+        .map(|(_, ip)| ip)
+        .collect()
+}
+
+/// (adapter description, IPv4) pairs from the same enumeration
+/// `windows_addresses` uses for the beacon: behavior (blocked adapters,
+/// exclusions, dedup, 30 s cache) is unchanged, but the description is kept
+/// so the USB-tethering classifier can see RNDIS/NCM adapters. The beacon
+/// path above simply drops the names again.
+#[cfg(windows)]
+fn windows_named_addresses() -> Vec<(String, String)> {
+    use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows::Win32::NetworkManagement::IpHelper::GET_ADAPTERS_ADDRESSES_FLAGS;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    if let Some((at, addresses)) = ADAPTER_CACHE.lock().as_ref() {
+        if at.elapsed() < ADAPTER_CACHE_TTL {
+            return addresses.clone();
+        }
+    }
+
+    /// Adapter descriptions that are never reachable from a phone.
+    ///
+    /// Matched on the description because `IfType` cannot distinguish a VMware
+    /// host-only adapter from a real NIC.
+    const BLOCKED: [&str; 12] = [
+        "VMware",
+        "VirtualBox",
+        "Hyper-V",
+        "Tailscale",
+        "Loopback",
+        "TAP-Windows",
+        "OpenVPN",
+        "WireGuard",
+        "ZeroTier",
+        "WSL",
+        "Microsoft Wi-Fi Direct",
+        "Bluetooth",
+    ];
+
+    let mut size: u32 = 16 * 1024;
+    let mut buffer: Vec<u64> = vec![0u64; (size as usize).div_ceil(8)];
+    let flags = GET_ADAPTERS_ADDRESSES_FLAGS(
+        GAA_FLAG_SKIP_ANYCAST.0 | GAA_FLAG_SKIP_MULTICAST.0 | GAA_FLAG_SKIP_DNS_SERVER.0,
+    );
+
+    let mut succeeded = false;
+    for _ in 0..4 {
+        let mut buf_size = (buffer.len() * 8) as u32;
+        // SAFETY: `buffer` is 8-byte aligned (from `Vec<u64>`) and holds `buf_size` writable bytes.
+        let result = unsafe {
+            GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                flags,
+                None,
+                Some(buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut buf_size,
+            )
+        };
+        if result == 0 {
+            succeeded = true;
+            break;
+        }
+        if result == ERROR_BUFFER_OVERFLOW.0 && buf_size > (buffer.len() * 8) as u32 {
+            size = buf_size;
+            buffer.resize((size as usize).div_ceil(8), 0);
+            continue;
+        }
+        return Vec::new();
+    }
+    if !succeeded {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut current = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+
+    while !current.is_null() {
+        // SAFETY: `current` traverses the valid linked list populated inside `buffer` by `GetAdaptersAddresses`.
+        let adapter = unsafe { &*current };
+
+        // SAFETY: `adapter.Description` is either null or a valid null-terminated UTF-16 string in `buffer`.
+        let description = unsafe { wide_to_string(adapter.Description) };
+        let blocked = BLOCKED.iter().any(|needle| description.contains(needle));
+
+        if !blocked && adapter.OperStatus == windows::Win32::NetworkManagement::Ndis::IfOperStatusUp
+        {
+            let mut unicast = adapter.FirstUnicastAddress;
+            while !unicast.is_null() {
+                // SAFETY: `unicast` traverses the valid unicast linked list inside `buffer`.
+                let entry = unsafe { &*unicast };
+                let sockaddr = entry.Address.lpSockaddr;
+                if !sockaddr.is_null() {
+                    // SAFETY: `sockaddr` is a non-null `SOCKADDR` header written by `GetAdaptersAddresses`.
+                    let family = unsafe { (*sockaddr).sa_family };
+                    if family == AF_INET {
+                        // SAFETY: `sa_family == AF_INET` guarantees `sockaddr` points to a valid `SOCKADDR_IN`.
+                        let sin = unsafe { &*(sockaddr as *const SOCKADDR_IN) };
+                        // SAFETY: Reading `S_un_b` byte octets of an initialized `IN_ADDR`.
+                        let octets = unsafe { sin.sin_addr.S_un.S_un_b };
+                        let text = format!(
+                            "{}.{}.{}.{}",
+                            octets.s_b1, octets.s_b2, octets.s_b3, octets.s_b4
+                        );
+
+                        let excluded = text.starts_with("169.254.")
+                            || text.starts_with("127.")
+                            || is_cgnat(&text);
+                        if !excluded && !out.iter().any(|(_, existing)| existing == &text) {
+                            out.push((description.clone(), text));
+                        }
+                    }
+                }
+                unicast = entry.Next;
+            }
+        }
+
+        current = adapter.Next;
+    }
+
+    if !out.is_empty() {
+        *ADAPTER_CACHE.lock() = Some((std::time::Instant::now(), out.clone()));
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn windows_named_addresses() -> Vec<(String, String)> {
+    Vec::new()
+}
+
+/// The first up USB tethering (RNDIS/NCM) adapter, probed once on the
+/// service port with a short timeout. Pure detection: no adb process is
+/// spawned and nothing is dialed beyond the TCP probe — the phone still
+/// initiates the real connection to this PC (AGENTS §1.5).
+fn detect_usb_tethering_endpoint(port: u16) -> Option<UsbTetheringEndpoint> {
+    let (interface_name, ip) = windows_named_addresses()
+        .into_iter()
+        .find(|(name, _)| crate::adb::is_usb_tethering_adapter(name))?;
+    let reachable = format!("{ip}:{port}")
+        .parse::<std::net::SocketAddr>()
+        .map(|addr| crate::adb::probe_tcp(addr, std::time::Duration::from_millis(300)))
+        .unwrap_or(false);
+    Some(UsbTetheringEndpoint {
+        interface_name,
+        ip,
+        reachable,
+    })
+}
+
+/// `100.64.0.0/10`, which Tailscale uses.
+#[cfg(windows)]
+pub(crate) fn is_cgnat(address: &str) -> bool {
+    let mut parts = address.split('.');
+    if parts.next() != Some("100") {
+        return false;
+    }
+    match parts.next().and_then(|s| s.parse::<u32>().ok()) {
+        Some(second) => (64..=127).contains(&second),
+        None => false,
+    }
+}
+
+/// Converts a null-terminated Win32 `PWSTR` into a `String`.
+///
+/// # Safety
+/// `ptr` must either be null or point to a valid, null-terminated UTF-16 string
+/// that remains immutable for the duration of the call.
+#[cfg(windows)]
+unsafe fn wide_to_string(ptr: windows::core::PWSTR) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    // SAFETY: Caller guarantees `ptr` points to a null-terminated UTF-16 buffer.
+    while unsafe { *ptr.0.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: `ptr.0` has at least `len` initialized `u16` elements before the terminator.
+    let slice = unsafe { std::slice::from_raw_parts(ptr.0, len) };
+    String::from_utf16_lossy(slice)
+}
+
+impl Runtime {
+    pub(crate) fn service_port(&self) -> u16 {
+        let p = self.port.load(Ordering::Relaxed);
+        if p > 0 && p <= u16::MAX as i64 {
+            p as u16
+        } else {
+            SERVICE_PORT
+        }
+    }
+
+    /// Starts the persistent ADB `track-devices` reader, once.
+    ///
+    /// A scoped current-thread tokio runtime on its own thread owns one
+    /// TCP connection to the local ADB server (see
+    /// [`crate::adb::TrackDevicesHandle`]): the server pushes the device
+    /// list on every change, so steady-state USB detection involves no
+    /// `adb.exe` spawns and no 2s polling latency. Each push is applied
+    /// through `poll_usb`, the same path the subprocess poll used, so
+    /// `usb.available` (a phone is listed) and `usb.adbAvailable` (the
+    /// tools were located) keep their existing meanings —
+    /// `sync_usb_state` derives the second from the located handle, never
+    /// from the pushed list. Until the first push ever arrives,
+    /// `poll_usb` still falls back to the subprocess once per episode.
+    fn spawn_track_devices(&self) {
+        if self
+            .track_devices_started
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if self.self_weak.upgrade().is_none() {
+            self.track_devices_started.store(false, Ordering::Relaxed);
+            return;
+        }
+        // The callback captures only the weak self-handle: holding a strong
+        // `Arc<Runtime>` in the task would cycle through
+        // `track_devices_handle` and keep this `Runtime` alive forever.
+        let weak = self.self_weak.clone();
+        let on_devices = move |devices: Vec<crate::adb::AdbDevice>| {
+            let Some(runtime) = weak.upgrade() else {
+                return;
+            };
+            // The guard drops at the end of this statement, before
+            // `poll_usb` — no lock is held across it or any `.await`.
+            *runtime.tracked_devices.lock() = Some(devices);
+            runtime.poll_usb();
+        };
+        match crate::adb::TrackDevicesHandle::spawn(on_devices) {
+            Ok(handle) => {
+                *self.track_devices_handle.lock() = Some(handle);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "could not start adb track-devices runtime ({error}); subprocess fallback until it connects"
+                );
+                self.track_devices_started.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Stops the track-devices task, if spawned, joining its thread.
+    ///
+    /// Called on deliberate quit; dropping this `Runtime` does the same
+    /// through the handle's `Drop`. Hiding the window to the tray does
+    /// not call this: the task keeps its lifetime with the app.
+    pub fn stop_track_devices(&self) {
+        let handle = {
+            let mut slot = self.track_devices_handle.lock();
+            slot.take()
+        };
+        // Dropped outside the lock: `Drop` signals shutdown and joins.
+        drop(handle);
+        self.track_devices_started.store(false, Ordering::Relaxed);
+    }
+
+    /// Locates adb, once, and remembers why it failed if it did.
+    ///
+    /// Called at startup and again by `refresh_usb`, because a developer build can
+    /// gain the platform tools while the app is open, and a copy can be removed
+    /// or quarantined after installation.
+    pub fn refresh_usb(&self) {
+        self.adb_checked.store(true, Ordering::Relaxed);
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()));
+
+        match crate::adb::Adb::locate(exe_dir.as_deref()) {
+            Ok(adb) => {
+                tracing::info!("adb found at {}", adb.path().display());
+                *self.adb.lock() = Some(adb);
+                *self.adb_error.lock() = None;
+                self.spawn_track_devices();
+                self.poll_usb();
+            }
+            Err(error) => {
+                tracing::warn!("{error}");
+                *self.adb.lock() = None;
+                *self.adb_error.lock() = Some(error);
+                *self.tracked_devices.lock() = None;
+                self.sync_usb_state(Vec::new(), false);
+            }
+        }
+    }
+
+    /// Reads the cable state and publishes it.
+    ///
+    /// Steady state is push-based: the track-devices task owns the ADB
+    /// server connection and applies every list change by calling this
+    /// method with the pushed list already cached. The `adb devices`
+    /// subprocess below is only the fallback for while that connection has
+    /// never been established (server unreachable at connect), and the
+    /// fallback is logged once per episode.
+    pub fn poll_usb(&self) {
+        let adb = self.adb.lock().clone();
+        let tracked = if adb.is_some() {
+            self.tracked_devices.lock().clone()
+        } else {
+            None
+        };
+        let devices = match tracked {
+            Some(devices) => {
+                self.track_fallback_logged.store(false, Ordering::Relaxed);
+                *self.adb_error.lock() = None;
+                devices
+            }
+            None => {
+                if adb.is_some()
+                    && self
+                        .track_fallback_logged
+                        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    tracing::warn!(
+                        "adb track-devices unavailable; falling back to subprocess `adb devices -l` polling"
+                    );
+                    self.log_info(
+                        "USB device tracking fallback: polling `adb devices` (ADB server not reachable for track-devices)",
+                    );
+                }
+                match adb.as_ref() {
+                    Some(adb) => match adb.devices() {
+                        Ok(devices) => {
+                            *self.adb_error.lock() = None;
+                            devices
+                        }
+                        Err(error) => {
+                            *self.adb_error.lock() = Some(error);
+                            Vec::new()
+                        }
+                    },
+                    None => Vec::new(),
+                }
+            }
+        };
+
+        let target_serial = {
+            let mut active = self.active_usb_serial.lock();
+            if let Some(selected) = active.as_ref() {
+                if !devices
+                    .iter()
+                    .any(|d| &d.serial == selected && d.is_ready())
+                {
+                    *active = None;
+                }
+            }
+            active.clone().or_else(|| {
+                devices
+                    .iter()
+                    .find(|d| {
+                        d.is_ready() && !phonecam_ui::views::is_wireless_adb_serial(&d.serial)
+                    })
+                    .or_else(|| devices.iter().find(|d| d.is_ready()))
+                    .map(|d| d.serial.clone())
+            })
+        };
+
+        let port = self.service_port();
+        // Reuse the last `reverse --list` answer while the device list and
+        // target serial are unchanged; connect/disconnect invalidate it.
+        // Without this, every 2s poll spawns another adb subprocess just to
+        // re-ask a question whose inputs did not move.
+        let forwarding = target_serial.as_deref().is_some_and(|serial| {
+            let cached = {
+                let cache = self.forwarding_cache.lock();
+                cache
+                    .as_ref()
+                    .filter(|(cached_serial, cached_devices, _)| {
+                        cached_serial == serial && *cached_devices == devices
+                    })
+                    .map(|(_, _, value)| *value)
+            };
+            cached.unwrap_or_else(|| {
+                let value = adb
+                    .as_ref()
+                    .map(|adb| adb.is_reverse_active(port, Some(serial)))
+                    .unwrap_or(false);
+                *self.forwarding_cache.lock() = Some((serial.to_string(), devices.clone(), value));
+                value
+            })
+        });
+
+        let auto_usb_serial = devices
+            .iter()
+            .find(|d| d.is_ready() && !phonecam_ui::views::is_wireless_adb_serial(&d.serial))
+            .map(|d| d.serial.clone());
+
+        {
+            let mut last = self.last_auto_usb_serial.lock();
+            if let Some(prev) = last.as_ref() {
+                if !devices.iter().any(|d| &d.serial == prev && d.is_ready()) {
+                    *last = None;
+                }
+            }
+        }
+
+        self.sync_usb_state(devices, forwarding);
+
+        let auto_connect = self.state.lock().settings.auto_connect_usb;
+        let is_idle_and_unpaired = self.session.device_id.lock().is_empty()
+            && *self.session.phase.lock() == StreamPhase::Idle;
+        if auto_connect && self.running.load(Ordering::Relaxed) && is_idle_and_unpaired {
+            if let Some(serial) = auto_usb_serial {
+                let already_tried = self.last_auto_usb_serial.lock().as_deref() == Some(&serial);
+                if !already_tried
+                    && self
+                        .usb_connecting
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    *self.last_auto_usb_serial.lock() = Some(serial.clone());
+                    if let Some(rt) = self.self_weak.upgrade() {
+                        let spawned = std::thread::Builder::new()
+                            .name("phonecam-usb-autoconnect".to_string())
+                            .spawn(move || {
+                                rt.connect_usb_device(Some(serial));
+                                rt.usb_connecting.store(false, Ordering::SeqCst);
+                            });
+                        if spawned.is_err() {
+                            self.usb_connecting.store(false, Ordering::SeqCst);
+                        }
+                    } else {
+                        self.usb_connecting.store(false, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn sync_usb_state(&self, devices: Vec<crate::adb::AdbDevice>, forwarding: bool) {
+        // `adb_available` is a claim that adb was **found and can be run**. Before
+        // the first locate attempt nothing is known, and reporting `false` there
+        // made the UI say "Cable tools missing" on a machine that had never been
+        // checked. The error is the evidence: no handle and no error means "not
+        // checked yet".
+        let adb_available = self.adb.lock().is_some();
+        let authorized = devices.iter().any(|d| d.is_ready());
+        let has_unauthorized = devices.iter().any(|d| d.state == "unauthorized");
+        let has_offline = devices.iter().any(|d| d.state == "offline");
+        let error = self.adb_error.lock().clone();
+        let active_forwarding_serial = if forwarding {
+            self.active_usb_serial.lock().clone()
+        } else {
+            None
+        };
+
+        let usb_status = phonecam_protocol::UsbStatus {
+            adb_available,
+            available: !devices.is_empty(),
+            authorized,
+            devices: devices
+                .iter()
+                .map(|d| phonecam_protocol::AdbDevice {
+                    serial: d.serial.clone(),
+                    model: d.model.clone(),
+                    state: d.state.clone(),
+                })
+                .collect(),
+            forwarding,
+            error: error.clone(),
+        };
+
+        *self.usb_status.lock() = usb_status.clone();
+
+        {
+            let mut state = self.state.lock();
+            state.active_forwarding_serial = active_forwarding_serial;
+            if let Some(core) = &mut state.core {
+                core.usb = usb_status;
+            }
+
+            // Emit UsbUnauthorized ONLY when an unauthorized device is present, and
+            // AdbOffline when offline devices are present without any ready device.
+            let notice = if has_unauthorized && !authorized {
+                Some((FailureCode::UsbUnauthorized, "usb"))
+            } else if has_offline && !authorized {
+                Some((FailureCode::AdbOffline, "usb"))
+            } else if self.adb_checked.load(Ordering::Relaxed) && error.is_some() && !adb_available
+            {
+                // Only a recorded failure counts. Absence of evidence is not
+                // evidence that the install is broken.
+                Some((FailureCode::UsbMissing, "usb"))
+            } else {
+                None
+            };
+
+            match notice {
+                Some((code, key)) => {
+                    let message = error.unwrap_or_default();
+                    state.add_notice(code, vec![("message".into(), message)], key.to_string());
+                }
+                None => state.dismiss_notice("usb"),
+            }
+        }
+        self.sync_usb_tethering_state();
+        self.bump_state_version();
+    }
+
+    /// Re-detects the USB tethering endpoint and publishes it to
+    /// `state.usb_tethering`. Called from `sync_usb_state` (the existing USB
+    /// publish point on the `poll_usb` path), so it also runs when adb was
+    /// never located — the zero-ADB case it exists for. It only reads the
+    /// cached adapter enumeration and probes the service port; it spawns no
+    /// adb process and changes neither `usb.available` nor `adb_available`.
+    /// There is no desktop connect-by-address to attempt here: the phone
+    /// dials this PC (§1.5), and the only desktop socket those effects own is
+    /// the adb reverse tunnel (`connect_usb_device`), so detection stays
+    /// status-only and the UI button drives the existing pairing/manual
+    /// phone-side connect instead.
+    fn sync_usb_tethering_state(&self) {
+        let endpoint = detect_usb_tethering_endpoint(self.service_port());
+        self.state.lock().usb_tethering = endpoint;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1763,573 +2331,5 @@ adb-other-456\t_adb-tls-connect._tcp\t192.168.1.99:42222
         let closed = probe.local_addr().unwrap();
         drop(probe);
         assert!(!probe_tcp(closed, Duration::from_millis(500)));
-    }
-}
-
-/* ------------------------------------------------------------------ */
-/* Host adapter enumeration + USB runtime block (moved verbatim from */
-/* `runtime.rs`, PM-7A; method names/visibility only widened to     */
-/* `pub(crate)` where the remaining `runtime.rs` code needs them).    */
-/* ------------------------------------------------------------------ */
-
-/// This machine's reachable IPv4 addresses.
-///
-/// Virtual adapters are excluded, because they are reachable *from this machine*
-/// and a phone on the Wi-Fi can only reach the address on its own subnet. With
-/// four addresses advertised, a phone picked a VMware or Tailscale address about
-/// three times in four and failed with "couldn't find your PC".
-pub fn local_ipv4_addresses() -> Vec<String> {
-    #[cfg(windows)]
-    let mut addresses = windows_addresses();
-
-    #[cfg(not(windows))]
-    let mut addresses: Vec<String> = Vec::new();
-
-    if addresses.is_empty() {
-        // A loopback fallback keeps the app usable on a machine whose adapters
-        // could not be enumerated, and makes the failure visible rather than
-        // silent.
-        addresses.push("127.0.0.1".to_string());
-    }
-    addresses
-}
-
-/// How long a successful adapter enumeration is reused. The beacon path asks
-/// every second (`BEACON_INTERVAL_MS`); adapter changes (Wi-Fi switch, cable)
-/// are picked up within this bound instead of re-running the Win32 syscall
-/// on every call. Failed/empty enumerations are never cached, so a machine
-/// whose adapters appear late is retried on the next call.
-#[cfg(windows)]
-const ADAPTER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-
-#[cfg(windows)]
-type AdapterCacheEntry = (std::time::Instant, Vec<(String, String)>);
-
-#[cfg(windows)]
-static ADAPTER_CACHE: parking_lot::Mutex<Option<AdapterCacheEntry>> = parking_lot::Mutex::new(None);
-
-#[cfg(windows)]
-fn windows_addresses() -> Vec<String> {
-    windows_named_addresses()
-        .into_iter()
-        .map(|(_, ip)| ip)
-        .collect()
-}
-
-/// (adapter description, IPv4) pairs from the same enumeration
-/// `windows_addresses` uses for the beacon: behavior (blocked adapters,
-/// exclusions, dedup, 30 s cache) is unchanged, but the description is kept
-/// so the USB-tethering classifier can see RNDIS/NCM adapters. The beacon
-/// path above simply drops the names again.
-#[cfg(windows)]
-fn windows_named_addresses() -> Vec<(String, String)> {
-    use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
-    use windows::Win32::NetworkManagement::IpHelper::GET_ADAPTERS_ADDRESSES_FLAGS;
-    use windows::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
-    };
-    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
-
-    if let Some((at, addresses)) = ADAPTER_CACHE.lock().as_ref() {
-        if at.elapsed() < ADAPTER_CACHE_TTL {
-            return addresses.clone();
-        }
-    }
-
-    /// Adapter descriptions that are never reachable from a phone.
-    ///
-    /// Matched on the description because `IfType` cannot distinguish a VMware
-    /// host-only adapter from a real NIC.
-    const BLOCKED: [&str; 12] = [
-        "VMware",
-        "VirtualBox",
-        "Hyper-V",
-        "Tailscale",
-        "Loopback",
-        "TAP-Windows",
-        "OpenVPN",
-        "WireGuard",
-        "ZeroTier",
-        "WSL",
-        "Microsoft Wi-Fi Direct",
-        "Bluetooth",
-    ];
-
-    let mut size: u32 = 16 * 1024;
-    let mut buffer: Vec<u64> = vec![0u64; (size as usize).div_ceil(8)];
-    let flags = GET_ADAPTERS_ADDRESSES_FLAGS(
-        GAA_FLAG_SKIP_ANYCAST.0 | GAA_FLAG_SKIP_MULTICAST.0 | GAA_FLAG_SKIP_DNS_SERVER.0,
-    );
-
-    let mut succeeded = false;
-    for _ in 0..4 {
-        let mut buf_size = (buffer.len() * 8) as u32;
-        // SAFETY: `buffer` is 8-byte aligned (from `Vec<u64>`) and holds `buf_size` writable bytes.
-        let result = unsafe {
-            GetAdaptersAddresses(
-                AF_INET.0 as u32,
-                flags,
-                None,
-                Some(buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
-                &mut buf_size,
-            )
-        };
-        if result == 0 {
-            succeeded = true;
-            break;
-        }
-        if result == ERROR_BUFFER_OVERFLOW.0 && buf_size > (buffer.len() * 8) as u32 {
-            size = buf_size;
-            buffer.resize((size as usize).div_ceil(8), 0);
-            continue;
-        }
-        return Vec::new();
-    }
-    if !succeeded {
-        return Vec::new();
-    }
-
-    let mut out = Vec::new();
-    let mut current = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
-
-    while !current.is_null() {
-        // SAFETY: `current` traverses the valid linked list populated inside `buffer` by `GetAdaptersAddresses`.
-        let adapter = unsafe { &*current };
-
-        // SAFETY: `adapter.Description` is either null or a valid null-terminated UTF-16 string in `buffer`.
-        let description = unsafe { wide_to_string(adapter.Description) };
-        let blocked = BLOCKED.iter().any(|needle| description.contains(needle));
-
-        if !blocked && adapter.OperStatus == windows::Win32::NetworkManagement::Ndis::IfOperStatusUp
-        {
-            let mut unicast = adapter.FirstUnicastAddress;
-            while !unicast.is_null() {
-                // SAFETY: `unicast` traverses the valid unicast linked list inside `buffer`.
-                let entry = unsafe { &*unicast };
-                let sockaddr = entry.Address.lpSockaddr;
-                if !sockaddr.is_null() {
-                    // SAFETY: `sockaddr` is a non-null `SOCKADDR` header written by `GetAdaptersAddresses`.
-                    let family = unsafe { (*sockaddr).sa_family };
-                    if family == AF_INET {
-                        // SAFETY: `sa_family == AF_INET` guarantees `sockaddr` points to a valid `SOCKADDR_IN`.
-                        let sin = unsafe { &*(sockaddr as *const SOCKADDR_IN) };
-                        // SAFETY: Reading `S_un_b` byte octets of an initialized `IN_ADDR`.
-                        let octets = unsafe { sin.sin_addr.S_un.S_un_b };
-                        let text = format!(
-                            "{}.{}.{}.{}",
-                            octets.s_b1, octets.s_b2, octets.s_b3, octets.s_b4
-                        );
-
-                        let excluded = text.starts_with("169.254.")
-                            || text.starts_with("127.")
-                            || is_cgnat(&text);
-                        if !excluded && !out.iter().any(|(_, existing)| existing == &text) {
-                            out.push((description.clone(), text));
-                        }
-                    }
-                }
-                unicast = entry.Next;
-            }
-        }
-
-        current = adapter.Next;
-    }
-
-    if !out.is_empty() {
-        *ADAPTER_CACHE.lock() = Some((std::time::Instant::now(), out.clone()));
-    }
-    out
-}
-
-#[cfg(not(windows))]
-fn windows_named_addresses() -> Vec<(String, String)> {
-    Vec::new()
-}
-
-/// The first up USB tethering (RNDIS/NCM) adapter, probed once on the
-/// service port with a short timeout. Pure detection: no adb process is
-/// spawned and nothing is dialed beyond the TCP probe — the phone still
-/// initiates the real connection to this PC (AGENTS §1.5).
-fn detect_usb_tethering_endpoint(port: u16) -> Option<UsbTetheringEndpoint> {
-    let (interface_name, ip) = windows_named_addresses()
-        .into_iter()
-        .find(|(name, _)| crate::adb::is_usb_tethering_adapter(name))?;
-    let reachable = format!("{ip}:{port}")
-        .parse::<std::net::SocketAddr>()
-        .map(|addr| crate::adb::probe_tcp(addr, std::time::Duration::from_millis(300)))
-        .unwrap_or(false);
-    Some(UsbTetheringEndpoint {
-        interface_name,
-        ip,
-        reachable,
-    })
-}
-
-/// `100.64.0.0/10`, which Tailscale uses.
-#[cfg(windows)]
-fn is_cgnat(address: &str) -> bool {
-    let mut parts = address.split('.');
-    if parts.next() != Some("100") {
-        return false;
-    }
-    match parts.next().and_then(|s| s.parse::<u32>().ok()) {
-        Some(second) => (64..=127).contains(&second),
-        None => false,
-    }
-}
-
-/// Converts a null-terminated Win32 `PWSTR` into a `String`.
-///
-/// # Safety
-/// `ptr` must either be null or point to a valid, null-terminated UTF-16 string
-/// that remains immutable for the duration of the call.
-#[cfg(windows)]
-unsafe fn wide_to_string(ptr: windows::core::PWSTR) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    let mut len = 0usize;
-    // SAFETY: Caller guarantees `ptr` points to a null-terminated UTF-16 buffer.
-    while unsafe { *ptr.0.add(len) } != 0 {
-        len += 1;
-    }
-    // SAFETY: `ptr.0` has at least `len` initialized `u16` elements before the terminator.
-    let slice = unsafe { std::slice::from_raw_parts(ptr.0, len) };
-    String::from_utf16_lossy(slice)
-}
-
-impl Runtime {
-    pub(crate) fn service_port(&self) -> u16 {
-        let p = self.port.load(Ordering::Relaxed);
-        if p > 0 && p <= u16::MAX as i64 {
-            p as u16
-        } else {
-            SERVICE_PORT
-        }
-    }
-
-    /// Starts the persistent ADB `track-devices` reader, once.
-    ///
-    /// A scoped current-thread tokio runtime on its own thread owns one
-    /// TCP connection to the local ADB server (see
-    /// [`crate::adb::TrackDevicesHandle`]): the server pushes the device
-    /// list on every change, so steady-state USB detection involves no
-    /// `adb.exe` spawns and no 2s polling latency. Each push is applied
-    /// through `poll_usb`, the same path the subprocess poll used, so
-    /// `usb.available` (a phone is listed) and `usb.adbAvailable` (the
-    /// tools were located) keep their existing meanings —
-    /// `sync_usb_state` derives the second from the located handle, never
-    /// from the pushed list. Until the first push ever arrives,
-    /// `poll_usb` still falls back to the subprocess once per episode.
-    fn spawn_track_devices(&self) {
-        if self
-            .track_devices_started
-            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
-        if self.self_weak.upgrade().is_none() {
-            self.track_devices_started.store(false, Ordering::Relaxed);
-            return;
-        }
-        // The callback captures only the weak self-handle: holding a strong
-        // `Arc<Runtime>` in the task would cycle through
-        // `track_devices_handle` and keep this `Runtime` alive forever.
-        let weak = self.self_weak.clone();
-        let on_devices = move |devices: Vec<crate::adb::AdbDevice>| {
-            let Some(runtime) = weak.upgrade() else {
-                return;
-            };
-            // The guard drops at the end of this statement, before
-            // `poll_usb` — no lock is held across it or any `.await`.
-            *runtime.tracked_devices.lock() = Some(devices);
-            runtime.poll_usb();
-        };
-        match crate::adb::TrackDevicesHandle::spawn(on_devices) {
-            Ok(handle) => {
-                *self.track_devices_handle.lock() = Some(handle);
-            }
-            Err(error) => {
-                tracing::warn!(
-                    "could not start adb track-devices runtime ({error}); subprocess fallback until it connects"
-                );
-                self.track_devices_started.store(false, Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Stops the track-devices task, if spawned, joining its thread.
-    ///
-    /// Called on deliberate quit; dropping this `Runtime` does the same
-    /// through the handle's `Drop`. Hiding the window to the tray does
-    /// not call this: the task keeps its lifetime with the app.
-    pub fn stop_track_devices(&self) {
-        let handle = {
-            let mut slot = self.track_devices_handle.lock();
-            slot.take()
-        };
-        // Dropped outside the lock: `Drop` signals shutdown and joins.
-        drop(handle);
-        self.track_devices_started.store(false, Ordering::Relaxed);
-    }
-
-    /// Locates adb, once, and remembers why it failed if it did.
-    ///
-    /// Called at startup and again by `refresh_usb`, because a developer build can
-    /// gain the platform tools while the app is open, and a copy can be removed
-    /// or quarantined after installation.
-    pub fn refresh_usb(&self) {
-        self.adb_checked.store(true, Ordering::Relaxed);
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|p| p.to_path_buf()));
-
-        match crate::adb::Adb::locate(exe_dir.as_deref()) {
-            Ok(adb) => {
-                tracing::info!("adb found at {}", adb.path().display());
-                *self.adb.lock() = Some(adb);
-                *self.adb_error.lock() = None;
-                self.spawn_track_devices();
-                self.poll_usb();
-            }
-            Err(error) => {
-                tracing::warn!("{error}");
-                *self.adb.lock() = None;
-                *self.adb_error.lock() = Some(error);
-                *self.tracked_devices.lock() = None;
-                self.sync_usb_state(Vec::new(), false);
-            }
-        }
-    }
-
-    /// Reads the cable state and publishes it.
-    ///
-    /// Steady state is push-based: the track-devices task owns the ADB
-    /// server connection and applies every list change by calling this
-    /// method with the pushed list already cached. The `adb devices`
-    /// subprocess below is only the fallback for while that connection has
-    /// never been established (server unreachable at connect), and the
-    /// fallback is logged once per episode.
-    pub fn poll_usb(&self) {
-        let adb = self.adb.lock().clone();
-        let tracked = if adb.is_some() {
-            self.tracked_devices.lock().clone()
-        } else {
-            None
-        };
-        let devices = match tracked {
-            Some(devices) => {
-                self.track_fallback_logged.store(false, Ordering::Relaxed);
-                *self.adb_error.lock() = None;
-                devices
-            }
-            None => {
-                if adb.is_some()
-                    && self
-                        .track_fallback_logged
-                        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    tracing::warn!(
-                        "adb track-devices unavailable; falling back to subprocess `adb devices -l` polling"
-                    );
-                    self.log_info(
-                        "USB device tracking fallback: polling `adb devices` (ADB server not reachable for track-devices)",
-                    );
-                }
-                match adb.as_ref() {
-                    Some(adb) => match adb.devices() {
-                        Ok(devices) => {
-                            *self.adb_error.lock() = None;
-                            devices
-                        }
-                        Err(error) => {
-                            *self.adb_error.lock() = Some(error);
-                            Vec::new()
-                        }
-                    },
-                    None => Vec::new(),
-                }
-            }
-        };
-
-        let target_serial = {
-            let mut active = self.active_usb_serial.lock();
-            if let Some(selected) = active.as_ref() {
-                if !devices
-                    .iter()
-                    .any(|d| &d.serial == selected && d.is_ready())
-                {
-                    *active = None;
-                }
-            }
-            active.clone().or_else(|| {
-                devices
-                    .iter()
-                    .find(|d| {
-                        d.is_ready() && !phonecam_ui::views::is_wireless_adb_serial(&d.serial)
-                    })
-                    .or_else(|| devices.iter().find(|d| d.is_ready()))
-                    .map(|d| d.serial.clone())
-            })
-        };
-
-        let port = self.service_port();
-        // Reuse the last `reverse --list` answer while the device list and
-        // target serial are unchanged; connect/disconnect invalidate it.
-        // Without this, every 2s poll spawns another adb subprocess just to
-        // re-ask a question whose inputs did not move.
-        let forwarding = target_serial.as_deref().is_some_and(|serial| {
-            let cached = {
-                let cache = self.forwarding_cache.lock();
-                cache
-                    .as_ref()
-                    .filter(|(cached_serial, cached_devices, _)| {
-                        cached_serial == serial && *cached_devices == devices
-                    })
-                    .map(|(_, _, value)| *value)
-            };
-            cached.unwrap_or_else(|| {
-                let value = adb
-                    .as_ref()
-                    .map(|adb| adb.is_reverse_active(port, Some(serial)))
-                    .unwrap_or(false);
-                *self.forwarding_cache.lock() = Some((serial.to_string(), devices.clone(), value));
-                value
-            })
-        });
-
-        let auto_usb_serial = devices
-            .iter()
-            .find(|d| d.is_ready() && !phonecam_ui::views::is_wireless_adb_serial(&d.serial))
-            .map(|d| d.serial.clone());
-
-        {
-            let mut last = self.last_auto_usb_serial.lock();
-            if let Some(prev) = last.as_ref() {
-                if !devices.iter().any(|d| &d.serial == prev && d.is_ready()) {
-                    *last = None;
-                }
-            }
-        }
-
-        self.sync_usb_state(devices, forwarding);
-
-        let auto_connect = self.state.lock().settings.auto_connect_usb;
-        let is_idle_and_unpaired = self.session.device_id.lock().is_empty()
-            && *self.session.phase.lock() == StreamPhase::Idle;
-        if auto_connect && self.running.load(Ordering::Relaxed) && is_idle_and_unpaired {
-            if let Some(serial) = auto_usb_serial {
-                let already_tried = self.last_auto_usb_serial.lock().as_deref() == Some(&serial);
-                if !already_tried
-                    && self
-                        .usb_connecting
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    *self.last_auto_usb_serial.lock() = Some(serial.clone());
-                    if let Some(rt) = self.self_weak.upgrade() {
-                        let spawned = std::thread::Builder::new()
-                            .name("phonecam-usb-autoconnect".to_string())
-                            .spawn(move || {
-                                rt.connect_usb_device(Some(serial));
-                                rt.usb_connecting.store(false, Ordering::SeqCst);
-                            });
-                        if spawned.is_err() {
-                            self.usb_connecting.store(false, Ordering::SeqCst);
-                        }
-                    } else {
-                        self.usb_connecting.store(false, Ordering::SeqCst);
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn sync_usb_state(&self, devices: Vec<crate::adb::AdbDevice>, forwarding: bool) {
-        // `adb_available` is a claim that adb was **found and can be run**. Before
-        // the first locate attempt nothing is known, and reporting `false` there
-        // made the UI say "Cable tools missing" on a machine that had never been
-        // checked. The error is the evidence: no handle and no error means "not
-        // checked yet".
-        let adb_available = self.adb.lock().is_some();
-        let authorized = devices.iter().any(|d| d.is_ready());
-        let has_unauthorized = devices.iter().any(|d| d.state == "unauthorized");
-        let has_offline = devices.iter().any(|d| d.state == "offline");
-        let error = self.adb_error.lock().clone();
-        let active_forwarding_serial = if forwarding {
-            self.active_usb_serial.lock().clone()
-        } else {
-            None
-        };
-
-        let usb_status = phonecam_protocol::UsbStatus {
-            adb_available,
-            available: !devices.is_empty(),
-            authorized,
-            devices: devices
-                .iter()
-                .map(|d| phonecam_protocol::AdbDevice {
-                    serial: d.serial.clone(),
-                    model: d.model.clone(),
-                    state: d.state.clone(),
-                })
-                .collect(),
-            forwarding,
-            error: error.clone(),
-        };
-
-        *self.usb_status.lock() = usb_status.clone();
-
-        {
-            let mut state = self.state.lock();
-            state.active_forwarding_serial = active_forwarding_serial;
-            if let Some(core) = &mut state.core {
-                core.usb = usb_status;
-            }
-
-            // Emit UsbUnauthorized ONLY when an unauthorized device is present, and
-            // AdbOffline when offline devices are present without any ready device.
-            let notice = if has_unauthorized && !authorized {
-                Some((FailureCode::UsbUnauthorized, "usb"))
-            } else if has_offline && !authorized {
-                Some((FailureCode::AdbOffline, "usb"))
-            } else if self.adb_checked.load(Ordering::Relaxed) && error.is_some() && !adb_available
-            {
-                // Only a recorded failure counts. Absence of evidence is not
-                // evidence that the install is broken.
-                Some((FailureCode::UsbMissing, "usb"))
-            } else {
-                None
-            };
-
-            match notice {
-                Some((code, key)) => {
-                    let message = error.unwrap_or_default();
-                    state.add_notice(code, vec![("message".into(), message)], key.to_string());
-                }
-                None => state.dismiss_notice("usb"),
-            }
-        }
-        self.sync_usb_tethering_state();
-        self.bump_state_version();
-    }
-
-    /// Re-detects the USB tethering endpoint and publishes it to
-    /// `state.usb_tethering`. Called from `sync_usb_state` (the existing USB
-    /// publish point on the `poll_usb` path), so it also runs when adb was
-    /// never located — the zero-ADB case it exists for. It only reads the
-    /// cached adapter enumeration and probes the service port; it spawns no
-    /// adb process and changes neither `usb.available` nor `adb_available`.
-    /// There is no desktop connect-by-address to attempt here: the phone
-    /// dials this PC (§1.5), and the only desktop socket those effects own is
-    /// the adb reverse tunnel (`connect_usb_device`), so detection stays
-    /// status-only and the UI button drives the existing pairing/manual
-    /// phone-side connect instead.
-    fn sync_usb_tethering_state(&self) {
-        let endpoint = detect_usb_tethering_endpoint(self.service_port());
-        self.state.lock().usb_tethering = endpoint;
     }
 }

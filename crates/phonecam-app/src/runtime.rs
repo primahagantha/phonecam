@@ -37,10 +37,10 @@ use phonecam_protocol::{
     StreamPhase, TransportKind, VcamState, VcamStatus, VideoFlags, BEACON_INTERVAL_MS,
     DISCOVERY_PORT, MAX_VIDEO_PAYLOAD, SERVICE_PORT, VIDEO_HEADER_SIZE,
 };
-use phonecam_ui::views::state::{
-    AppState, CoreStatus, FailureCode, LogSource, UsbTetheringEndpoint,
-};
+use phonecam_ui::views::state::{AppState, CoreStatus, FailureCode, LogSource};
 
+#[cfg(all(test, windows))]
+use crate::adb::is_cgnat;
 pub use crate::adb::local_ipv4_addresses;
 
 /// A decoded picture, ready for the window.
