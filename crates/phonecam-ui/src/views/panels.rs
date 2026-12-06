@@ -6159,7 +6159,11 @@ fn preferences_panel_with_focus(
                 key_value("Ctrl+2", "Camera tab", false),
                 key_value("Ctrl+3", "Output tab", false),
                 key_value("Ctrl+4", "System tab", false),
-                key_value("Tab / Shift+Tab", "Navigate controls", false),
+                key_value(
+                    "Tab / Shift+Tab",
+                    "Navigate controls (stays inside dialogs)",
+                    false,
+                ),
                 key_value("Enter / Space", "Activate focused control", false),
             ],
         ))

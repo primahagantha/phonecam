@@ -146,6 +146,39 @@ impl AppView {
         self.tab = tab;
     }
 
+    /// Cycles focus inside the topmost modal, if one is open.
+    ///
+    /// Returns `true` when a modal owns the Tab key, so the caller must not
+    /// fall through to the window-wide `focus_next`/`focus_prev`. Focus
+    /// starts at the first stop (last, going backwards) when nothing inside
+    /// the modal is focused yet -- e.g. right after the modal opens, or
+    /// when the strip that had focus belonged to the disabled control the
+    /// list just excluded.
+    pub fn cycle_modal_focus(&self, window: &mut Window, forward: bool) -> bool {
+        let Some(ids) = modal_focus_ids(&self.state, self.show_updates, self.show_preferences)
+        else {
+            return false;
+        };
+        let handles: Vec<gpui::FocusHandle> = ids
+            .iter()
+            .filter_map(|id| self.focus_handles.get(*id).cloned())
+            .collect();
+        if handles.is_empty() {
+            // Modal is open but this frame's handles are not registered
+            // yet; swallow the Tab rather than leak focus behind it.
+            return true;
+        }
+        let len = handles.len();
+        let next = match handles.iter().position(|h| h.is_focused(window)) {
+            Some(index) if forward => (index + 1) % len,
+            Some(index) => (index + len - 1) % len,
+            None if forward => 0,
+            None => len - 1,
+        };
+        window.focus(&handles[next]);
+        true
+    }
+
     /// Replaces the state and re-derives anything that depends on it.
     pub fn set_state(&mut self, state: AppState) {
         // A fresh notice that needs action brings Setup forward, so the way out
@@ -303,6 +336,53 @@ impl AppView {
             });
         self.qr_payload_cached = Some(payload.to_string());
     }
+}
+
+/// The focusable stops of the topmost open modal, in tab order, or `None`
+/// when no modal is open and Tab belongs to the whole window.
+///
+/// Priority matches both the z-order in `render` (pair prompt is layered
+/// last, over updates, over preferences) and the Esc handler. Disabled
+/// controls are excluded because a disabled `Button` never calls
+/// `track_focus`, so focusing its handle would strand focus on an element
+/// that does not exist: the pairing Allow button once expired, the
+/// updates Check button while a check is in flight. The download button
+/// only exists in the Available state, mirroring its conditional render.
+pub fn modal_focus_ids(
+    state: &AppState,
+    show_updates: bool,
+    show_preferences: bool,
+) -> Option<Vec<&'static str>> {
+    if let Some(prompt) = &state.pairing_prompt {
+        let expired =
+            state::now_ms() - prompt.raised_at_ms >= crate::theme::Timing::APPROVAL_WAIT_MS as i64;
+        return Some(if expired {
+            vec!["pair-deny"]
+        } else {
+            vec!["pair-deny", "pair-allow"]
+        });
+    }
+    if show_updates {
+        let mut ids = vec!["updates-modal-close"];
+        if !matches!(state.update_status, UpdateStatus::Checking) {
+            ids.push("updates-check-again");
+        }
+        if matches!(state.update_status, UpdateStatus::Available(_)) {
+            ids.push("updates-download-github");
+        }
+        return Some(ids);
+    }
+    if show_preferences {
+        return Some(vec![
+            "prefs-close",
+            "prefs-always-on-top",
+            "prefs-preview-enabled",
+            "prefs-auto-start-stream",
+            "prefs-minimize-to-tray",
+            "prefs-debug-console",
+        ]);
+    }
+    None
 }
 
 impl Default for AppView {
@@ -812,11 +892,15 @@ impl Render for AppView {
                 this.set_tab(Tab::Diagnostics);
                 cx.notify();
             }))
-            .on_action(cx.listener(|_this, _: &TabNext, window, _cx| {
-                window.focus_next();
+            .on_action(cx.listener(|this, _: &TabNext, window, _cx| {
+                if !this.cycle_modal_focus(window, true) {
+                    window.focus_next();
+                }
             }))
-            .on_action(cx.listener(|_this, _: &TabPrev, window, _cx| {
-                window.focus_prev();
+            .on_action(cx.listener(|this, _: &TabPrev, window, _cx| {
+                if !this.cycle_modal_focus(window, false) {
+                    window.focus_prev();
+                }
             }))
             .flex()
             .flex_col()
@@ -1005,6 +1089,80 @@ mod tests {
         state.settings.hand_gestures = true;
         view.set_state(state);
         assert!(view.gesture_ref_expanded);
+    }
+
+    #[test]
+    fn modal_focus_ids_trap_each_modal_and_exclude_disabled_stops() {
+        let state = AppState::default();
+        assert_eq!(modal_focus_ids(&state, false, false), None);
+
+        // Preferences drawer: Done plus the five toggles, in render order.
+        assert_eq!(
+            modal_focus_ids(&state, false, true).as_deref(),
+            Some(
+                [
+                    "prefs-close",
+                    "prefs-always-on-top",
+                    "prefs-preview-enabled",
+                    "prefs-auto-start-stream",
+                    "prefs-minimize-to-tray",
+                    "prefs-debug-console",
+                ]
+                .as_slice()
+            )
+        );
+
+        // Updates modal: Check is disabled while checking, Download only
+        // exists when an update is available.
+        assert_eq!(
+            modal_focus_ids(&state, true, false).as_deref(),
+            Some(["updates-modal-close", "updates-check-again"].as_slice())
+        );
+        let mut checking = AppState::default();
+        checking.update_status = UpdateStatus::Checking;
+        assert_eq!(
+            modal_focus_ids(&checking, true, false).as_deref(),
+            Some(["updates-modal-close"].as_slice())
+        );
+        let mut available = AppState::default();
+        available.update_status = UpdateStatus::Available(crate::views::state::ReleaseInfo {
+            version: "2.0.0".into(),
+            tag: "v2.0.0".into(),
+            url: "https://example.com/release".into(),
+            changelog: String::new(),
+            published_at: None,
+        });
+        assert_eq!(
+            modal_focus_ids(&available, true, false).as_deref(),
+            Some(
+                [
+                    "updates-modal-close",
+                    "updates-check-again",
+                    "updates-download-github",
+                ]
+                .as_slice()
+            )
+        );
+
+        // Pairing prompt outranks both drawers; once expired its Allow
+        // button is disabled and drops out of the trap.
+        let mut pairing = available.clone();
+        pairing.pairing_prompt = Some(crate::views::state::PairingPrompt {
+            device_id: "phone-1".into(),
+            name: "Pixel".into(),
+            model: "Pixel".into(),
+            raised_at_ms: state::now_ms(),
+        });
+        assert_eq!(
+            modal_focus_ids(&pairing, true, true).as_deref(),
+            Some(["pair-deny", "pair-allow"].as_slice())
+        );
+        pairing.pairing_prompt.as_mut().unwrap().raised_at_ms =
+            state::now_ms() - crate::theme::Timing::APPROVAL_WAIT_MS as i64;
+        assert_eq!(
+            modal_focus_ids(&pairing, true, true).as_deref(),
+            Some(["pair-deny"].as_slice())
+        );
     }
 
     #[test]
