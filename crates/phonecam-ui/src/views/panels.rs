@@ -15,9 +15,9 @@ use crate::theme::rules;
 use crate::theme::{hsla_from_hex, Accent, Fonts, Radius, Space, Status, Text, Tone, Type, SHELL};
 use crate::views::effects::{push_effect, SideEffect, Tab};
 use crate::views::state::{
-    camera_facing_label, format_battery, format_log_time, is_wireless_adb_serial,
-    resolution_label_of, thermal_label, AppState, FailureCode, LogSource, NoticeAction,
-    UpdateStatus, UsbTetheringEndpoint,
+    camera_facing_label, forget_button_label, format_battery, format_log_time,
+    is_wireless_adb_serial, resolution_label_of, thermal_label, AppState, FailureCode, LogSource,
+    NoticeAction, UpdateStatus, UsbTetheringEndpoint,
 };
 use crate::views::widgets::{
     chip, chip_truncated, key_value, numeric_font, numeric_font_with_weight, prose, section,
@@ -60,6 +60,9 @@ pub struct RailUiState {
     pub labs_expanded: bool,
     pub gesture_ref_expanded: bool,
     pub pending_zoom: Option<f32>,
+    /// Forget-device confirmation armed by the first click (see
+    /// `state::ForgetConfirm`); only the armed flag crosses into panels.
+    pub forget_armed: bool,
 }
 
 /// Optional view callbacks wired by `AppView::render` for local UI state transitions.
@@ -84,6 +87,11 @@ pub struct PanelCallbacks {
     pub on_toggle_labs: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
     pub on_toggle_gesture_ref: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
     pub on_set_zoom: Option<Rc<dyn Fn(f32, &mut gpui::Window, &mut gpui::App) + 'static>>,
+    /// Forget-device button click, wired by `AppView` to the two-step
+    /// confirmation in `state::ForgetConfirm`. Without it (the unwired
+    /// `paired_phone_panel` wrapper used in tests) the button falls back
+    /// to the previous single-click effect.
+    pub on_forget_device: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
 }
 
 /// Maps a status tone onto a widget tone.
@@ -939,7 +947,12 @@ pub fn rail_with_ui(
     let body: Vec<AnyElement> = match tab {
         Tab::Setup => vec![
             connect_panel_with_ui(state, ui, callbacks, focus.as_deref_mut()),
-            paired_phone_panel_with_focus(state, focus),
+            paired_phone_panel_with_focus(
+                state,
+                ui.forget_armed,
+                callbacks.on_forget_device.clone(),
+                focus,
+            ),
         ],
         Tab::Capture => vec![capture_panel_with_ui(state, ui, callbacks, focus)],
         Tab::Publish => vec![publish_panel_with_focus(state, focus)],
@@ -2109,12 +2122,19 @@ pub fn usb_debugging_guide() -> AnyElement {
 
 /// The paired phone, and the way to forget it.
 pub fn paired_phone_panel(state: &AppState) -> AnyElement {
-    paired_phone_panel_with_focus(state, None)
+    paired_phone_panel_with_focus(state, false, None, None)
 }
 
 /// Paired phone panel with keyboard focus tracking.
+///
+/// The Forget button is two-step (`state::ForgetConfirm`): the first click
+/// arms it and relabels it "Yakin hapus?", the second executes. `AppView`
+/// owns the arm state and passes the flag plus the click callback; with no
+/// callback wired the button keeps the old single-click behaviour.
 pub fn paired_phone_panel_with_focus(
     state: &AppState,
+    forget_armed: bool,
+    on_forget: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
     focus: Option<&mut FocusContext<'_>>,
 ) -> AnyElement {
     let device = state.core.as_ref().and_then(|c| c.device.as_ref());
@@ -2202,11 +2222,15 @@ pub fn paired_phone_panel_with_focus(
             )
             .child(
                 div().mt(px(Space::LG)).child(
-                    Button::danger(format!("Forget {name}"))
+                    Button::danger(forget_button_label(forget_armed, &name))
                         .id("setup-forget-device")
                         .focus_with(focus, "setup-forget-device")
-                        .on_click(move |_window, _cx| {
-                            push_effect(SideEffect::ForgetDevice(target_id.clone()))
+                        .on_click(move |window, cx| {
+                            if let Some(ref cb) = on_forget {
+                                cb(window, cx);
+                            } else {
+                                push_effect(SideEffect::ForgetDevice(target_id.clone()));
+                            }
                         }),
                 ),
             )
@@ -7321,6 +7345,7 @@ mod tests {
                 labs_expanded: false,
                 gesture_ref_expanded: false,
                 pending_zoom: None,
+                forget_armed: false,
             },
             &callbacks,
             None,
@@ -7335,6 +7360,7 @@ mod tests {
                 labs_expanded: true,
                 gesture_ref_expanded: true,
                 pending_zoom: Some(2.0),
+                forget_armed: true,
             },
             &callbacks,
             None,

@@ -243,6 +243,69 @@ impl LogSource {
     }
 }
 
+/// What one click on the Forget button should do, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgetClick {
+    /// First click: change the button into a confirmation, execute nothing.
+    Arm,
+    /// Second click: execute the forget, and disarm.
+    Execute,
+}
+
+/// Two-step confirmation for forgetting a paired phone.
+///
+/// Forgetting deletes the phone's credentials from this PC in one
+/// irreversible step, so the first click only arms the button ("Yakin
+/// hapus?") and a second click executes. The state lives in the view
+/// (`AppView`), not in an `AppState` snapshot: snapshots are rebuilt by the
+/// host on every core tick, and an arm that a tick silently cleared would
+/// make the second click unreachable. Execution disarms immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ForgetConfirm {
+    armed: bool,
+}
+
+impl ForgetConfirm {
+    pub fn new() -> Self {
+        Self { armed: false }
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Registers one click. The first arms and returns
+    /// [`ForgetClick::Arm`]; the next executes, disarms, and returns
+    /// [`ForgetClick::Execute`].
+    pub fn click(&mut self) -> ForgetClick {
+        if self.armed {
+            self.armed = false;
+            ForgetClick::Execute
+        } else {
+            self.armed = true;
+            ForgetClick::Arm
+        }
+    }
+
+    pub fn button_label(&self, name: &str) -> String {
+        forget_button_label(self.armed, name)
+    }
+}
+
+/// The Forget button's label for a given arm state, shared by the state
+/// machine above and by panel rendering, which only sees the armed flag.
+pub fn forget_button_label(armed: bool, name: &str) -> String {
+    if armed {
+        "Yakin hapus?".to_string()
+    } else {
+        format!("Forget {name}")
+    }
+}
+
 /// A phone asking to be let in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PairingPrompt {
@@ -1225,6 +1288,30 @@ mod tests {
         let app = AppState::default();
         assert!(app.portrait_bokeh_status.is_none());
         assert!(app.zebra_report.is_none());
+    }
+
+    #[test]
+    fn forget_confirm_requires_a_second_click_and_disarms_after_executing() {
+        let mut confirm = ForgetConfirm::new();
+        assert!(!confirm.is_armed());
+        assert_eq!(confirm.button_label("Pixel 8"), "Forget Pixel 8");
+
+        // First click only arms; nothing may execute yet.
+        assert_eq!(confirm.click(), ForgetClick::Arm);
+        assert!(confirm.is_armed());
+        assert_eq!(confirm.button_label("Pixel 8"), "Yakin hapus?");
+        assert_eq!(forget_button_label(true, "Pixel 8"), "Yakin hapus?");
+        assert_eq!(forget_button_label(false, "Pixel 8"), "Forget Pixel 8");
+
+        // Second click executes and disarms, so a later stray click arms
+        // again instead of executing a forget nobody asked for.
+        assert_eq!(confirm.click(), ForgetClick::Execute);
+        assert!(!confirm.is_armed());
+        assert_eq!(confirm.click(), ForgetClick::Arm);
+
+        confirm.disarm();
+        assert!(!confirm.is_armed());
+        assert_eq!(confirm.click(), ForgetClick::Arm);
     }
 
     #[test]

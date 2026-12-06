@@ -11,10 +11,11 @@ pub mod widgets;
 pub use actions::*;
 pub use effects::{drain_effects, push_effect, SideEffect, Tab};
 pub use state::{
-    bitrate_for, camera_facing_label, format_battery, format_bytes, format_duration,
-    format_log_time, is_wireless_adb_serial, now_ms, screen_mode_label, stream_phase_label,
-    thermal_label, AppState, CoreStatus, FailureCode, LogLine, LogSource, Notice, NoticeAction,
-    PairingPrompt, ReleaseInfo, Settings, UpdateStatus, VcamState,
+    bitrate_for, camera_facing_label, forget_button_label, format_battery, format_bytes,
+    format_duration, format_log_time, is_wireless_adb_serial, now_ms, screen_mode_label,
+    stream_phase_label, thermal_label, AppState, CoreStatus, FailureCode, ForgetClick,
+    ForgetConfirm, LogLine, LogSource, Notice, NoticeAction, PairingPrompt, ReleaseInfo, Settings,
+    UpdateStatus, VcamState,
 };
 
 use std::collections::HashMap;
@@ -56,6 +57,10 @@ pub struct AppView {
     /// Optimistic local zoom target while `SetZoom` is in flight to the phone
     /// so the Zoom slider thumb never snaps back mid-drag.
     pub pending_zoom: Option<f32>,
+    /// Two-step Forget-device confirmation, owned here (not in `AppState`
+    /// snapshots the host rebuilds each tick) so a core refresh cannot
+    /// silently disarm the confirmation between the two clicks.
+    pub forget_confirm: state::ForgetConfirm,
     /// Auto-arm QR pairing once on first run when no device has paired yet.
     auto_armed_first_run: bool,
     /// Which network's code the user picked, when the PC is on several.
@@ -96,6 +101,7 @@ impl AppView {
             labs_expanded: false,
             gesture_ref_expanded: false,
             pending_zoom: None,
+            forget_confirm: state::ForgetConfirm::new(),
             auto_armed_first_run: false,
             pairing_network: 0,
             preview_image: None,
@@ -185,6 +191,19 @@ impl AppView {
             self.gesture_ref_expanded = true;
         }
         self.state = state;
+        // A forget confirmation has nothing to act on once there is no
+        // connected device and no remembered phone left: disarm so the next
+        // phone that pairs does not inherit a stale "Yakin hapus?".
+        if self
+            .state
+            .core
+            .as_ref()
+            .and_then(|c| c.device.as_ref())
+            .is_none()
+            && self.state.settings.last_device_id.is_none()
+        {
+            self.forget_confirm.disarm();
+        }
     }
 
     /// Installs a decoded picture. The pixels are BGRA.
@@ -539,6 +558,25 @@ impl Render for AppView {
             })
         };
 
+        let on_forget_device: Rc<dyn Fn(&mut Window, &mut gpui::App) + 'static> = {
+            let view = view.clone();
+            Rc::new(move |_window, app| {
+                view.update(app, |this, cx| {
+                    if this.forget_confirm.click() == state::ForgetClick::Execute {
+                        let target_id = this
+                            .state
+                            .core
+                            .as_ref()
+                            .and_then(|c| c.device.as_ref())
+                            .map(|d| d.device_id.clone())
+                            .or_else(|| this.state.settings.last_device_id.clone());
+                        push_effect(SideEffect::ForgetDevice(target_id));
+                    }
+                    cx.notify();
+                });
+            })
+        };
+
         let ui_state = panels::RailUiState {
             show_preferences: self.show_preferences,
             show_updates: self.show_updates,
@@ -547,6 +585,7 @@ impl Render for AppView {
             labs_expanded: self.labs_expanded,
             gesture_ref_expanded: self.gesture_ref_expanded,
             pending_zoom: self.pending_zoom,
+            forget_armed: self.forget_confirm.is_armed(),
         };
         let callbacks = panels::PanelCallbacks {
             on_toggle_preferences: Some(on_toggle_preferences),
@@ -566,6 +605,7 @@ impl Render for AppView {
             on_toggle_labs: Some(on_toggle_labs),
             on_toggle_gesture_ref: Some(on_toggle_gesture_ref),
             on_set_zoom: Some(on_set_zoom),
+            on_forget_device: Some(on_forget_device),
         };
 
         let mut focus_handles = std::mem::take(&mut self.focus_handles);
