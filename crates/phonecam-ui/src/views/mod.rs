@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod effects;
 pub mod panels;
+pub mod panels_leaf;
 pub mod preview;
 pub mod state;
 pub mod widgets;
