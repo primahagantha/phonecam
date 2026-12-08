@@ -34,6 +34,9 @@ Section "PhoneCam Core (required)" SecCore
   DetailPrint "Checking for running instances..."
   nsExec::Exec 'taskkill /F /IM phonecam.exe'
 
+  ; Remove any pre-v1.6.0 shared-memory file/ACL so v1.6.0 recreates it with OW:(GA)
+  Delete "$COMMONPROGRAMDATA\PhoneCam\framebuffer-v2.bin"
+
   SetOutPath "$INSTDIR"
 
   ; Install unpacked binaries and resources (Windows 10 1809+ DirectShow & Windows 11 Media Foundation)

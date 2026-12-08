@@ -3,17 +3,52 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PhoneCam: Open-Source 1080p60 Android Webcam for Windows 10/11 &amp; Linux</title>
-  <meta name="description" content="Turn your Android phone into a native 1080p60 and 4K30 PC webcam over USB or Wi-Fi. Built as a single native Rust + GPUI binary with TLS 1.3 security, open-source C++17 user-mode virtual cameras for Windows 10 and 11, 3D .cube LUTs, and zero telemetry." />
+  <title>PhoneCam v1.6.0: Open-Source 1080p60 &amp; 4K30 Android Webcam for Windows 10/11</title>
+  <meta name="description" content="Use your Android phone as a native 1080p60 or 4K30 PC webcam over USB or Wi-Fi. Single native Rust + GPUI binary with TLS 1.3 security, Audio PTS A/V sync, 3D .cube LUTs, OLED Blackout, open-source C++17 user-mode virtual cameras for Windows 10/11, and zero telemetry." />
+  <meta name="keywords" content="PhoneCam, Android webcam, open-source webcam, 1080p60 webcam, 4K30 webcam, Windows 11 Media Foundation virtual camera, Windows 10 DirectShow virtual camera, Rust GPUI, TLS 1.3 webcam, DroidCam alternative, Microsoft Phone Link alternative, 3D cube LUT webcam" />
+  <meta name="robots" content="index, follow" />
   <link rel="canonical" href="https://primahagantha.github.io/phonecam/" />
-  <meta property="og:title" content="PhoneCam: Open-Source 1080p60 Android Webcam" />
-  <meta property="og:description" content="Native Rust + GPUI desktop app paired with TLS 1.3 transport encryption and open-source C++17 Windows 10 DirectShow and Windows 11 Media Foundation virtual cameras. Zero watermarks, zero telemetry." />
+  <meta property="og:site_name" content="PhoneCam" />
+  <meta property="og:title" content="PhoneCam v1.6.0 — Open-Source 1080p60 &amp; 4K30 Android Webcam" />
+  <meta property="og:description" content="Single native Rust + GPUI binary with TLS 1.3 transport, Audio PTS A/V sync, 3D .cube LUTs, OLED Blackout, and open-source C++17 Windows 10/11 user-mode virtual cameras. Zero watermarks, zero telemetry." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://primahagantha.github.io/phonecam/" />
   <meta property="og:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
+  <meta property="og:image:alt" content="PhoneCam Desktop GPUI interface and Android Camera2 companion app" />
   <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="PhoneCam v1.6.0 — Open-Source 1080p60 &amp; 4K30 Android Webcam" />
+  <meta name="twitter:description" content="Turn your Android phone into a 1080p60/4K30 Windows 10/11 webcam over USB or Wi-Fi. TLS 1.3 encrypted, 3D .cube LUTs, zero telemetry." />
   <meta name="twitter:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
   <meta name="theme-color" content="#080B10" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "PhoneCam",
+    "alternateName": "PhoneCam Big Score",
+    "softwareVersion": "1.6.0",
+    "operatingSystem": "Windows 10, Windows 11, Android 8.0+, Linux (Experimental)",
+    "applicationCategory": "MultimediaApplication",
+    "license": "https://opensource.org/licenses/MIT",
+    "url": "https://primahagantha.github.io/phonecam/",
+    "downloadUrl": "https://github.com/primahagantha/phonecam/releases/latest",
+    "codeRepository": "https://github.com/primahagantha/phonecam",
+    "description": "Free, 100% open-source Android-to-PC webcam built as a single native Rust + GPUI binary with TLS 1.3 security, Audio PTS A/V sync, 3D .cube LUTs, OLED Blackout, and open-source C++17 user-mode virtual cameras for Windows 10 and 11.",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    },
+    "featureList": [
+      "Up to 1080p60 and 4K30 video over USB ADB or LAN Wi-Fi",
+      "TLS 1.3 transport encryption with QR certificate fingerprint pinning",
+      "Open-source Windows 11 Media Foundation and Windows 10 DirectShow user-mode virtual cameras",
+      "17x17x17 tetrahedral 3D .cube Color LUTs and Camera2 manual controls",
+      "Timestamped 48 kHz PCM audio with 16-segment LED VU meter and WinMM waveOut routing",
+      "Zero telemetry, zero watermarks, and 100% offline-first operation"
+    ]
+  }
+  </script>
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="assets/logo.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -167,20 +202,20 @@
             </p>
             <dl class="spec-list">
               <div class="spec-row">
-                <dt>Desktop architecture</dt>
-                <dd class="mono">Single native Rust + GPUI binary</dd>
+                <dt>Desktop binary (v1.6.0)</dt>
+                <dd class="mono">12.27 MB phonecam.exe + 51.7 KB VCam DLLs</dd>
               </div>
               <div class="spec-row">
-                <dt>Video decoder</dt>
-                <dd class="mono">Single in-process openh264 + AVX2/SSE2</dd>
+                <dt>1080p NV12+BGRA (--release)</dt>
+                <dd class="mono">0.83 ms/frame (publish_bench)</dd>
+              </div>
+              <div class="spec-row">
+                <dt>Live 720p30 RAM / CPU</dt>
+                <dd class="mono">111.3 MB WorkingSet · ~2.48% (16-thread)</dd>
               </div>
               <div class="spec-row">
                 <dt>Framebus contract</dt>
-                <dd class="mono">68-byte packed seqlock SHM</dd>
-              </div>
-              <div class="spec-row">
-                <dt>Fail-safe slate</dt>
-                <dd class="mono">3.0s hold + black slate on disconnect</dd>
+                <dd class="mono">68-byte packed seqlock SHM · 3.0s slate</dd>
               </div>
             </dl>
           </div>
@@ -573,6 +608,57 @@
                 <td>Ads on free tier</td>
                 <td>Ads on free tier</td>
                 <td>Account / telemetry</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="section-head reveal-item" style="margin-top: 2.75rem;">
+          <h3 class="faq-heading">PhoneCam vs. Microsoft Phone Link</h3>
+          <p class="section-sub">
+            An honest look at where Windows 11's built-in Phone Link excels versus where PhoneCam's offline-first studio pipeline is built to win.
+          </p>
+        </div>
+
+        <div class="table-scroll reveal-item">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th scope="col">Dimension</th>
+                <th scope="col" class="col-phonecam">PhoneCam (v1.6.0)</th>
+                <th scope="col">Microsoft Phone Link</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Native Windows Continuity</th>
+                <td class="col-phonecam">Webcam &amp; audio only (no SMS, calls, or notifications)</td>
+                <td><strong>Built-in SMS, notifications, calls, photo sync &amp; Win11 camera bridge</strong></td>
+              </tr>
+              <tr>
+                <th scope="row">Driver / Setup Footprint</th>
+                <td class="col-phonecam">User-mode DirectShow (Win10) &amp; Media Foundation (Win11) DLLs</td>
+                <td><strong>Zero extra driver install</strong> on supported Win11 / Samsung / Android builds</td>
+              </tr>
+              <tr>
+                <th scope="row">Account &amp; Air-Gapped Privacy</th>
+                <td class="col-phonecam"><strong>100% FOSS, offline-first, TLS 1.3 over USB/LAN, zero telemetry</strong></td>
+                <td>Requires Microsoft account &amp; cloud-linked services; no air-gapped USB/LAN mode</td>
+              </tr>
+              <tr>
+                <th scope="row">Pro Camera2 &amp; Studio FX</th>
+                <td class="col-phonecam"><strong>Manual WB, EV, Focus, 60fps unlock, 3D .cube LUTs, Auto-Frame, Bokeh, Gestures</strong></td>
+                <td>Basic auto webcam stream; no manual Camera2, LUTs, or vision effects</td>
+              </tr>
+              <tr>
+                <th scope="row">OS &amp; Device Compatibility</th>
+                <td class="col-phonecam"><strong>Windows 10 (1809+) &amp; Windows 11; any Android 8.0+ device</strong></td>
+                <td>Camera bridge limited to Windows 11 + specific Link to Windows builds</td>
+              </tr>
+              <tr>
+                <th scope="row">Audio Microphone Routing</th>
+                <td class="col-phonecam">48 kHz PCM + VU meter + WinMM <code>waveOut</code> (uses VB-Cable for virtual mic)</td>
+                <td>System call audio integration</td>
               </tr>
             </tbody>
           </table>

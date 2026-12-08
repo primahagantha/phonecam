@@ -15,17 +15,33 @@ cargo run -p phonecam-media --example publish_bench
 ```
 *(Measures YUV420P -> NV12 / premultiplied BGRA conversion and scaling alone on synthetic 720p->1080p and 1080p->1080p frames, 200 iterations after 50 warmup iterations. Does not include H.264 decode, network I/O, or GPUI rendering.)*
 
-| Mode | Dev Profile Baseline (`cargo run`, unoptimized) | Release Profile (`--release`) |
+| Mode | Dev Profile Baseline (`cargo run`, unoptimized) | Release Profile (`--release`, v1.6.0) |
 | :--- | :--- | :--- |
-| `allocate-every-frame` (720p->1080p) | `107.07 ms/frame` | *Not yet measured automatically* |
-| `reuse-buffers` (720p->1080p) | `193.89 ms/frame` | *Not yet measured automatically* |
-| `1080p nv12+bgra (preview on)` | `148.09 ms/frame` | *Not yet measured automatically* |
+| `allocate-every-frame` (720p->1080p) | `107.07 ms/frame` | **`6.09 ms/frame`** |
+| `reuse-buffers` (720p->1080p) | `193.89 ms/frame` | **`4.75 ms/frame`** (`write_nv12` `0.05 ms`, `scale` `4.30 ms`, `write_bgra` `0.30 ms`) |
+| `1080p nv12+bgra (preview on)` | `148.09 ms/frame` | **`0.83 ms/frame`** (`write_planes_nv12` `0.11 ms`, `write_planes_bgra` `0.71 ms`) |
+| `1080p apply_lut_with_strength (1.0 / 0.5)` | — | **`5.68 ms/frame`** (`1.0`) · **`6.87 ms/frame`** (`0.5`) |
+| `1080p bgra_to_nv12` | — | **`0.76 ms/frame`** |
 
 *Baseline environment*: Intel i5-12500H, 23.7 GB RAM, Windows 11 Home (recorded in `README.md` / `docs/ENGINEERING-WRITEUP.md` §3.1).
 
 ### 1.2 Steady-State ADB Subprocess Reduction
 - **Before (2 s polling)**: 30 `adb.exe` subprocess spawns/minute (+ `reverse --list` polls).
 - **After (event-driven `host:track-devices-l` on `127.0.0.1:5037`)**: **0 subprocess spawns/minute** in steady state (`crates/phonecam-app/src/adb.rs`).
+
+### 1.3 Verified v1.6.0 Artifact Sizes & Live Hardware Measurements
+Recorded on **v1.6.0 ("Big Score")** release desktop + C++17 VCam DLLs + Android 13 hardware (`USB adb reverse` over TLS 1.3):
+
+| Metric | Measured Value | Scope & Conditions |
+| :--- | :--- | :--- |
+| **Release `phonecam.exe`** | **`12,861,440` bytes (`12.27 MB`)** | `target\release\phonecam.exe` (`cargo build --release -p phonecam-app`) |
+| **User-Mode VCam DLLs & Registrar** | **`51,712` bytes (`0.05 MB`)** each | `PhoneCamVirtualCamera.dll`, `PhoneCamDirectShowCam.dll`, `phonecam-vcam-register.exe` |
+| **Android Rust JNI (`.so`)** | `arm64-v8a`: `743,872` B · `armeabi-v7a`: `528,568` B · `x86_64`: `734,040` B | `libphonecam_android_core.so` |
+| **Debug APKs (Fresh v1.6.0)** | `arm64-v8a`: **`18,593,385` B (`17.73 MB`)** · Universal: **`19,911,005` B (`18.99 MB`)** | `assembleDebug`; release APKs not rebuilt in this QA pass |
+| **Live Desktop RAM (720p30)** | **WorkingSet `111.31–111.37 MB`** (Private `148.34–148.35 MB`) | `phonecam.exe` streaming live H.264 1280×720 (`29.8 fps`, `3 ms` HUD latency) |
+| **Live Desktop RAM (1080p60+FX+Audio)** | **WorkingSet `111.92–112.05 MB`** (Private `146.52–146.61 MB`) | Configured for 1080p60 + Labs FX + PCM audio |
+| **Live Desktop CPU (720p30)** | **`~2.48%`** of 16-thread CPU | `1.984s` CPU time over `5s` sample during live 720p30 stream |
+| **Live Hardware & Suite Verification** | `live_device_test` **PASS** (`47.54s`, `frame_index: 2173`) · `phonecam-vcam-probe.exe` **PASS** (5 NV12 frames, `3,110,400` B each, `luma=123..124`) · `end_to_end` **19/19 PASS** (`2.92s`) · `phonecam-media` **95/95 PASS** (`22.01s`) · `CTest` **1/1 PASS** (`0.04s`) | Full TLS 1.3, Camera2 Pro controls, OLED blackout, 5 LUTs + 2 Bokeh modes, 100-msg/`73.20ms` control flood, USB pull fail-safe + auto-reconnect |
 
 ---
 

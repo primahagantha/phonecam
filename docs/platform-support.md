@@ -90,3 +90,13 @@ The Rust workspace including `phonecam-app` and `phonecam-ui` compiles on Ubuntu
 - **Native Kernel Virtual Microphone Driver (Roadmap)**: An OS-level kernel virtual microphone capture driver (exposing a standalone Windows mic device without VB-Audio Virtual Cable) remains on the Roadmap.
 - **macOS (`CoreMediaIO`)**: `phonecam-protocol`, `phonecam-core`, and `phonecam-media` compile and pass unit tests on macOS in CI, but no `CMIOExtensionProvider` virtual camera or packaged macOS app exists yet.
 - **iOS**: Planned for a future release after Windows/Linux desktop stabilization.
+
+---
+
+## 6. PhoneCam vs. Microsoft Phone Link (Fair Scope Comparison)
+
+Microsoft Phone Link provides a native Windows 11 camera bridge alongside SMS, call, notification, and photo continuity on supported Windows 11 + Android (*Link to Windows*) builds without installing extra virtual camera drivers. PhoneCam targets a different set of requirements:
+
+- **Microsoft Phone Link Strengths**: Native Windows integration (SMS, notifications, calls, photo sync, built-in Windows 11 camera bridge) and zero extra driver installation on supported Win11/Samsung/Android builds.
+- **Microsoft Phone Link Limitations**: Requires a Microsoft account and cloud-linked services, lacks pro Camera2 manual controls (WB/EV/focus/60fps unlock), has no `.cube` 3D LUTs, auto-framing, portrait bokeh, or hand gestures, offers no air-gapped USB-only/LAN privacy mode, and is tied to specific Android/*Link to Windows* builds.
+- **PhoneCam Strengths & Trade-offs**: 100% open source (`MIT OR Apache-2.0`), offline-first with zero telemetry, TLS 1.3 transport, full Camera2 manual controls + `.cube` LUTs + user-mode virtual cameras on **both Windows 10 and Windows 11** (`PhoneCamDirectShowCam.dll` + `PhoneCamVirtualCamera.dll`). Conversely, PhoneCam does **not** handle phone SMS, notifications, or calls, and does not yet ship a native Windows virtual microphone driver (audio mic routing uses WinMM `waveOut` + VB-Audio Virtual Cable).
