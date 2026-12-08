@@ -1,5 +1,4 @@
 {
-    "_comment": "PLACEHOLDER: Replace architecture.64bit.hash with the actual SHA-256 from SHA256SUMS.txt after publishing the v1.6.0 GitHub Release.",
     "version": "1.6.0",
     "description": "Free, open-source native Rust + GPUI Android-to-PC webcam with user-mode Windows 10/11 virtual camera.",
     "homepage": "https://github.com/primahagantha/phonecam",
@@ -7,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/primahagantha/phonecam/releases/download/v1.6.0/PhoneCam-v1.6.0-windows-x64.zip",
-            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+            "hash": "77f2689d141cf3691115b9565527d39af66ff6afd860c95b73432e8a63e102ec"
         }
     },
     "bin": [

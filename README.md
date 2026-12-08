@@ -109,7 +109,7 @@ Windows 11 includes a built-in camera bridge inside **Microsoft Phone Link** (vi
 | :--- | :--- | :--- |
 | **Release `phonecam.exe` Size (v1.6.0)** | **`12,861,440` bytes (`12.27 MB`)** | `target\release\phonecam.exe` (`cargo build --release -p phonecam-app`) |
 | **User-Mode VCam DLLs (v1.6.0)** | **`51,712` bytes (`0.05 MB`) each** | `PhoneCamVirtualCamera.dll`, `PhoneCamDirectShowCam.dll`, `phonecam-vcam-register.exe` |
-| **Previous GitHub Release Packages (v1.5.3)** | Installer **`18,198,851` B** · Portable ZIP **`18,396,246` B** | `PhoneCam-Setup-1.5.3.exe` &amp; `PhoneCam-v1.5.3-windows-x64.zip` (`gh release view v1.5.3 --json assets`) |
+| **GitHub Release Packages (v1.6.0)** | Installer **`18,096,680` B (`17.26 MB`)** · Portable ZIP **`18,286,847` B (`17.44 MB`)** · Android Universal APK **`3,994,054` B (`3.81 MB`)** (`arm64-v8a` **`2,677,794` B**) | `gh release view v1.6.0 --json assets` |
 | **Live Desktop Memory (WorkingSet / Private)** | **`111.31–111.37 MB`** WS (`148.34–148.35 MB` Private) at 720p30 · **`111.92–112.05 MB`** WS (`146.52–146.61 MB` Private) at 1080p60+FX+Audio | Measured live on `phonecam.exe` streaming over USB ADB TLS 1.3 (`Get-Process phonecam`) |
 | **`publish_bench` (`--release`, 200 iters)** | **1080p NV12+BGRA `0.83 ms/frame`** · **720p→1080p reuse `4.75 ms/frame`** · **LUT (1.0) `5.68 ms/frame`** · **`bgra_to_nv12` `0.76 ms/frame`** | Measured on v1.6.0 (`cargo run --release -p phonecam-media --example publish_bench`); see [docs/benchmarks.md](docs/benchmarks.md) for dev baseline &amp; sub-steps |
 | **Shared Memory Framebus Header** | **68 bytes packed** | Verified `#[repr(C, packed)]` lock-free seqlock (`framebuffer-v2.bin`); MF probe delivered 5 NV12 frames (`3,110,400` B each) |
