@@ -97,7 +97,13 @@ pub const BUFFER_PATH: &str = r"C:\ProgramData\PhoneCam\framebuffer-v2.bin";
 /// written only by the core. `AU` (Authenticated Users) gets read-only (`GR`)
 /// so cross-session readers can map the buffer, but cannot write frames or the
 /// `readers` counter.
-pub const BUFFER_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)(A;;GRGW;;;LS)";
+pub const BUFFER_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GR;;;AU)(A;;GRGW;;;LS)";
+
+/// Restrictive DACL for the `C:\ProgramData\PhoneCam` directory itself so
+/// unprivileged users can read `framebuffer-v2.bin` without planting DLLs or
+/// overwriting files in `ProgramData\PhoneCam`.
+pub const BUFFER_DIR_SDDL: &str =
+    "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGX;;;AU)(A;;GRGX;;;LS)";
 
 /// Why a frame publish was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,8 +181,10 @@ mod tests {
         assert_eq!(BUFFER_PATH, r"C:\ProgramData\PhoneCam\framebuffer-v2.bin");
         assert_eq!(
             BUFFER_SDDL,
-            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)(A;;GRGW;;;LS)"
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GR;;;AU)(A;;GRGW;;;LS)"
         );
+        assert!(BUFFER_SDDL.contains("(A;;GR;;;AU)"));
+        assert!(!BUFFER_SDDL.contains("(A;;GRGW;;;AU)"));
     }
 
     #[test]

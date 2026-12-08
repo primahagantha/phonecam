@@ -5,9 +5,10 @@
 //! struct can never silently change what goes on the socket.
 
 use crate::{
-    AuthMode, ChannelRole, HandshakeStatus, ProtocolError, Result, VideoCodec, VideoFlags,
-    CLIENT_HANDSHAKE_SIZE, MAGIC, MAGIC_BYTES, MAX_CONTROL_JSON, MAX_VIDEO_PAYLOAD,
-    PROTOCOL_VERSION, SERVER_GREETING_SIZE, SERVER_RESPONSE_SIZE, VIDEO_HEADER_SIZE,
+    AudioFlags, AuthMode, ChannelRole, HandshakeStatus, ProtocolError, Result, VideoCodec,
+    VideoFlags, AUDIO_HEADER_SIZE, AUDIO_MAGIC, AUDIO_MAGIC_BYTES, CLIENT_HANDSHAKE_SIZE, MAGIC,
+    MAGIC_BYTES, MAX_AUDIO_PAYLOAD, MAX_CONTROL_JSON, MAX_VIDEO_PAYLOAD, PROTOCOL_VERSION,
+    SERVER_GREETING_SIZE, SERVER_RESPONSE_SIZE, VIDEO_HEADER_SIZE,
 };
 
 use serde::Serialize;
@@ -316,6 +317,113 @@ pub fn write_video_packet(header: &VideoPacketHeader, payload: &[u8]) -> Result<
 }
 
 /* ------------------------------------------------------------------ */
+/* Audio channel (§7.2) — 20-byte PCMA header + raw LE 16-bit PCM      */
+/* ------------------------------------------------------------------ */
+
+/// Fixed 20-byte big-endian header preceding each PCM audio chunk on
+/// [`ChannelRole::Audio`].
+///
+/// Layout:
+/// - `[0..4]`   magic `"PCMA"` (`0x5043_4D41` BE)
+/// - `[4]`      flags (`AudioFlags`)
+/// - `[5]`      channels (`1` = mono)
+/// - `[6..8]`   reserved (`0` BE)
+/// - `[8..16]`  `pts_us` (`u64` BE monotonic capture timestamp in microseconds)
+/// - `[16..20]` `payload_len` (`u32` BE byte length, `<= MAX_AUDIO_PAYLOAD`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioPacketHeader {
+    pub pts_us: u64,
+    pub flags: AudioFlags,
+    pub channels: u8,
+    pub payload_len: u32,
+}
+
+impl AudioPacketHeader {
+    pub const fn size() -> usize {
+        AUDIO_HEADER_SIZE
+    }
+
+    /// Parses the 20-byte header slice without requiring the payload bytes yet.
+    pub fn parse_header(h: &[u8]) -> Result<Self> {
+        if h.len() < AUDIO_HEADER_SIZE {
+            return Err(ProtocolError::TooShort {
+                need: AUDIO_HEADER_SIZE,
+                have: h.len(),
+            });
+        }
+        let magic = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
+        if magic != AUDIO_MAGIC {
+            return Err(ProtocolError::BadMagic);
+        }
+        let flags = AudioFlags(h[4]);
+        let channels = h[5];
+        if channels == 0 {
+            return Err(ProtocolError::MalformedAuth);
+        }
+        let pts_us = u64::from_be_bytes(h[8..16].try_into().unwrap());
+        let payload_len = u32::from_be_bytes([h[16], h[17], h[18], h[19]]);
+        if payload_len as usize > MAX_AUDIO_PAYLOAD {
+            return Err(ProtocolError::Oversized {
+                len: payload_len as usize,
+                limit: MAX_AUDIO_PAYLOAD,
+            });
+        }
+        Ok(Self {
+            pts_us,
+            flags,
+            channels,
+            payload_len,
+        })
+    }
+
+    /// Parses a complete audio packet (`20-byte header + payload`) without copying.
+    pub fn parse(frame: &[u8]) -> Result<(Self, &[u8])> {
+        let header = Self::parse_header(frame)?;
+        let total = AUDIO_HEADER_SIZE + header.payload_len as usize;
+        if frame.len() < total {
+            return Err(ProtocolError::TooShort {
+                need: total,
+                have: frame.len(),
+            });
+        }
+        Ok((header, &frame[AUDIO_HEADER_SIZE..total]))
+    }
+
+    /// Encodes the 20-byte big-endian header into a fixed array (zero heap allocation).
+    pub fn to_header_bytes(&self) -> Result<[u8; AUDIO_HEADER_SIZE]> {
+        if self.channels == 0 {
+            return Err(ProtocolError::MalformedAuth);
+        }
+        if self.payload_len as usize > MAX_AUDIO_PAYLOAD {
+            return Err(ProtocolError::Oversized {
+                len: self.payload_len as usize,
+                limit: MAX_AUDIO_PAYLOAD,
+            });
+        }
+        let mut out = [0u8; AUDIO_HEADER_SIZE];
+        out[0..4].copy_from_slice(&AUDIO_MAGIC_BYTES);
+        out[4] = self.flags.0;
+        out[5] = self.channels;
+        // out[6..8] reserved = 0
+        out[8..16].copy_from_slice(&self.pts_us.to_be_bytes());
+        out[16..20].copy_from_slice(&self.payload_len.to_be_bytes());
+        Ok(out)
+    }
+}
+
+/// Frames a complete audio packet (`20-byte header + PCM payload`).
+pub fn write_audio_packet(header: &AudioPacketHeader, payload: &[u8]) -> Result<Vec<u8>> {
+    if payload.len() != header.payload_len as usize {
+        return Err(ProtocolError::MalformedAuth);
+    }
+    let hdr = header.to_header_bytes()?;
+    let mut buf = Vec::with_capacity(AUDIO_HEADER_SIZE + payload.len());
+    buf.extend_from_slice(&hdr);
+    buf.extend_from_slice(payload);
+    Ok(buf)
+}
+
+/* ------------------------------------------------------------------ */
 
 fn require_magic(bytes: &[u8]) -> Result<()> {
     let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
@@ -411,5 +519,66 @@ mod tests {
         assert_eq!(HandshakeStatus::from_wire(200), HandshakeStatus::BadRequest);
         assert_eq!(ChannelRole::from_wire(99), ChannelRole::Control);
         assert_eq!(AuthMode::from_wire(99), AuthMode::Loopback);
+    }
+
+    #[test]
+    fn audio_packet_round_trip_and_offsets_are_exact() {
+        let pcm = vec![0x01u8, 0x02, 0x03, 0x04, 0xFF, 0x7F];
+        let header = AudioPacketHeader {
+            pts_us: 0x0102_0304_0506_0708,
+            flags: AudioFlags::DISCONTINUITY,
+            channels: 1,
+            payload_len: pcm.len() as u32,
+        };
+        let bytes = write_audio_packet(&header, &pcm).unwrap();
+        assert_eq!(bytes.len(), AUDIO_HEADER_SIZE + pcm.len());
+        assert_eq!(&bytes[0..4], b"PCMA");
+        assert_eq!(bytes[4], AudioFlags::DISCONTINUITY.0);
+        assert_eq!(bytes[5], 1);
+        assert_eq!(&bytes[6..8], &[0, 0]);
+        assert_eq!(&bytes[8..16], &0x0102_0304_0506_0708u64.to_be_bytes());
+        assert_eq!(&bytes[16..20], &(pcm.len() as u32).to_be_bytes());
+        assert_eq!(&bytes[20..], pcm.as_slice());
+
+        let (parsed, body) = AudioPacketHeader::parse(&bytes).unwrap();
+        assert_eq!(parsed, header);
+        assert!(parsed.flags.is_discontinuity());
+        assert!(!parsed.flags.is_end_of_stream());
+        assert_eq!(body, pcm.as_slice());
+    }
+
+    #[test]
+    fn audio_packet_rejects_bad_magic_zero_channels_and_oversize() {
+        let mut bytes = write_audio_packet(
+            &AudioPacketHeader {
+                pts_us: 100,
+                flags: AudioFlags::NONE,
+                channels: 1,
+                payload_len: 4,
+            },
+            &[1, 2, 3, 4],
+        )
+        .unwrap();
+
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert!(matches!(
+            AudioPacketHeader::parse(&bad_magic),
+            Err(ProtocolError::BadMagic)
+        ));
+
+        let mut zero_ch = bytes.clone();
+        zero_ch[5] = 0;
+        assert!(matches!(
+            AudioPacketHeader::parse(&zero_ch),
+            Err(ProtocolError::MalformedAuth)
+        ));
+
+        let big_len = (MAX_AUDIO_PAYLOAD as u32 + 1).to_be_bytes();
+        bytes[16..20].copy_from_slice(&big_len);
+        assert!(matches!(
+            AudioPacketHeader::parse_header(&bytes[..AUDIO_HEADER_SIZE]),
+            Err(ProtocolError::Oversized { .. })
+        ));
     }
 }

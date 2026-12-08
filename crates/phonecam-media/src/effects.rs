@@ -63,12 +63,29 @@ pub struct Lut3D {
     title: Option<String>,
     /// Length is always `LUT_3D_ENTRIES` (`17^3 = 4,913`), channels in `[0.0, 255.0]`.
     table: Vec<[f32; 3]>,
+    /// Precomputed Q6 fixed-point BGRA entries (`[b*64, g*64, r*64, 0]`) for hot-path evaluation.
+    table_q6_bgra: Vec<[i16; 4]>,
 }
 
-/// Precomputed `(index0, frac)` lookup tables for mapping `0..=255` onto a `17`-point axis.
+fn build_q6_bgra_table(table: &[[f32; 3]]) -> Vec<[i16; 4]> {
+    table
+        .iter()
+        .map(|&[r, g, b]| {
+            [
+                (b * 64.0).round().clamp(0.0, 16320.0) as i16,
+                (g * 64.0).round().clamp(0.0, 16320.0) as i16,
+                (r * 64.0).round().clamp(0.0, 16320.0) as i16,
+                0,
+            ]
+        })
+        .collect()
+}
+
+/// Precomputed `(index0, frac, frac_q8)` lookup tables for mapping `0..=255` onto a `17`-point axis.
 struct LutAxisTables {
     idx0: [u8; 256],
     frac: [f32; 256],
+    frac_q8: [i16; 256],
 }
 
 fn axis_tables_17() -> &'static LutAxisTables {
@@ -76,19 +93,27 @@ fn axis_tables_17() -> &'static LutAxisTables {
     TABLES.get_or_init(|| {
         let mut idx0 = [0u8; 256];
         let mut frac = [0.0f32; 256];
+        let mut frac_q8 = [0i16; 256];
         let scale = (LUT_3D_SIZE - 1) as f32 / 255.0;
         for c in 0..256usize {
             if c == 255 {
                 idx0[c] = (LUT_3D_SIZE - 2) as u8;
                 frac[c] = 1.0;
+                frac_q8[c] = 256;
             } else {
                 let pos = c as f32 * scale;
                 let i = (pos as usize).min(LUT_3D_SIZE - 2);
+                let f = pos - i as f32;
                 idx0[c] = i as u8;
-                frac[c] = pos - i as f32;
+                frac[c] = f;
+                frac_q8[c] = (f * 256.0).round().clamp(0.0, 256.0) as i16;
             }
         }
-        LutAxisTables { idx0, frac }
+        LutAxisTables {
+            idx0,
+            frac,
+            frac_q8,
+        }
     })
 }
 
@@ -315,7 +340,12 @@ impl Lut3D {
                 }
             }
         }
-        Self { title, table }
+        let table_q6_bgra = build_q6_bgra_table(&table);
+        Self {
+            title,
+            table,
+            table_q6_bgra,
+        }
     }
 
     /// Parses an Adobe / DaVinci Resolve / OBS `.cube` 3D LUT file from text.
@@ -443,11 +473,16 @@ impl Lut3D {
         let identity_domain = domain_min == [0.0, 0.0, 0.0] && domain_max == [1.0, 1.0, 1.0];
 
         if size == LUT_3D_SIZE && identity_domain {
-            let table = raw_entries
+            let table: Vec<[f32; 3]> = raw_entries
                 .into_iter()
                 .map(|[r, g, b]| [r * 255.0, g * 255.0, b * 255.0])
                 .collect();
-            return Ok(Self { title, table });
+            let table_q6_bgra = build_q6_bgra_table(&table);
+            return Ok(Self {
+                title,
+                table,
+                table_q6_bgra,
+            });
         }
 
         // Resample arbitrary cube size (e.g., 33³) and/or custom DOMAIN_MIN..DOMAIN_MAX onto 17³.
@@ -469,7 +504,12 @@ impl Lut3D {
                 }
             }
         }
-        Ok(Self { title, table })
+        let table_q6_bgra = build_q6_bgra_table(&table);
+        Ok(Self {
+            title,
+            table,
+            table_q6_bgra,
+        })
     }
 
     /// Loads a `.cube` 3D LUT file from disk.
@@ -610,60 +650,314 @@ fn parse_rgb_triple<'a>(
     Ok(out)
 }
 
+struct TetrahedralTap {
+    idx0: usize,
+    idx1: usize,
+    idx2: usize,
+    idx3: usize,
+    w0: i16,
+    w1: i16,
+    w2: i16,
+    w3: i16,
+}
+
+#[inline(always)]
+fn tetrahedral_fixed_indices_weights(
+    r0: usize,
+    g0: usize,
+    b0: usize,
+    dr: i16,
+    dg: i16,
+    db: i16,
+) -> TetrahedralTap {
+    const SG: usize = LUT_3D_SIZE;
+    const SB: usize = LUT_3D_SIZE * LUT_3D_SIZE;
+    let base = b0 * SB + g0 * SG + r0;
+    let c111_idx = base + SB + SG + 1;
+
+    if dr >= dg {
+        if dg >= db {
+            TetrahedralTap {
+                idx0: base,
+                idx1: base + 1,
+                idx2: base + SG + 1,
+                idx3: c111_idx,
+                w0: 256 - dr,
+                w1: dr - dg,
+                w2: dg - db,
+                w3: db,
+            }
+        } else if dr >= db {
+            TetrahedralTap {
+                idx0: base,
+                idx1: base + 1,
+                idx2: base + SB + 1,
+                idx3: c111_idx,
+                w0: 256 - dr,
+                w1: dr - db,
+                w2: db - dg,
+                w3: dg,
+            }
+        } else {
+            TetrahedralTap {
+                idx0: base,
+                idx1: base + SB,
+                idx2: base + SB + 1,
+                idx3: c111_idx,
+                w0: 256 - db,
+                w1: db - dr,
+                w2: dr - dg,
+                w3: dg,
+            }
+        }
+    } else if db >= dg {
+        TetrahedralTap {
+            idx0: base,
+            idx1: base + SB,
+            idx2: base + SB + SG,
+            idx3: c111_idx,
+            w0: 256 - db,
+            w1: db - dg,
+            w2: dg - dr,
+            w3: dr,
+        }
+    } else if db >= dr {
+        TetrahedralTap {
+            idx0: base,
+            idx1: base + SG,
+            idx2: base + SB + SG,
+            idx3: c111_idx,
+            w0: 256 - dg,
+            w1: dg - db,
+            w2: db - dr,
+            w3: dr,
+        }
+    } else {
+        TetrahedralTap {
+            idx0: base,
+            idx1: base + SG,
+            idx2: base + SG + 1,
+            idx3: c111_idx,
+            w0: 256 - dg,
+            w1: dg - dr,
+            w2: dr - db,
+            w3: db,
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+/// Evaluates `lut` on `bgra` using SSE2 `_mm_madd_epi16` fixed-point arithmetic.
+///
+/// # Safety
+/// - CPU must support `sse2` (always true on x86_64).
+/// - `table_q6` must have length `LUT_3D_ENTRIES` (`4,913`).
+unsafe fn apply_lut_sse2(
+    bgra: &mut [u8],
+    table_q6: &[[i16; 4]],
+    idx0: &[u8; 256],
+    frac_q8: &[i16; 256],
+    s_q8: Option<i32>,
+) {
+    use std::arch::x86_64::*;
+
+    let bias_8192 = _mm_set1_epi32(8192);
+    let table_ptr = table_q6.as_ptr();
+
+    if let Some(s_q8) = s_q8 {
+        let inv_s_q8 = 256 - s_q8;
+        let blend_weights = _mm_set1_epi32((inv_s_q8 & 0xFFFF) | (s_q8 << 16));
+        let bias_128 = _mm_set1_epi32(128);
+        let zero = _mm_setzero_si128();
+
+        for chunk in bgra.chunks_exact_mut(4) {
+            let b = chunk[0] as usize;
+            let g = chunk[1] as usize;
+            let r = chunk[2] as usize;
+            let alpha = chunk[3];
+
+            let tap = tetrahedral_fixed_indices_weights(
+                idx0[r] as usize,
+                idx0[g] as usize,
+                idx0[b] as usize,
+                frac_q8[r],
+                frac_q8[g],
+                frac_q8[b],
+            );
+
+            let c0 = _mm_loadl_epi64(table_ptr.add(tap.idx0) as *const __m128i);
+            let c1 = _mm_loadl_epi64(table_ptr.add(tap.idx1) as *const __m128i);
+            let c2 = _mm_loadl_epi64(table_ptr.add(tap.idx2) as *const __m128i);
+            let c3 = _mm_loadl_epi64(table_ptr.add(tap.idx3) as *const __m128i);
+
+            let c01 = _mm_unpacklo_epi16(c0, c1);
+            let c23 = _mm_unpacklo_epi16(c2, c3);
+            let w01 = _mm_set1_epi32(((tap.w0 as i32) & 0xFFFF) | ((tap.w1 as i32) << 16));
+            let w23 = _mm_set1_epi32(((tap.w2 as i32) & 0xFFFF) | ((tap.w3 as i32) << 16));
+
+            let sum = _mm_add_epi32(_mm_madd_epi16(c01, w01), _mm_madd_epi16(c23, w23));
+            let lut_i32 = _mm_srai_epi32::<14>(_mm_add_epi32(sum, bias_8192));
+            let lut_16 = _mm_packs_epi32(lut_i32, lut_i32);
+
+            let orig_u32 = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0]);
+            let orig_16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(orig_u32), zero);
+            let pairs = _mm_unpacklo_epi16(orig_16, lut_16);
+            let blended = _mm_srai_epi32::<8>(_mm_add_epi32(
+                _mm_madd_epi16(pairs, blend_weights),
+                bias_128,
+            ));
+            let packed8 = _mm_packus_epi16(_mm_packs_epi32(blended, blended), zero);
+            let rgb = _mm_cvtsi128_si32(packed8) as u32;
+            let px = (rgb & 0x00FF_FFFF) | ((alpha as u32) << 24);
+            chunk.copy_from_slice(&px.to_le_bytes());
+        }
+    } else {
+        let zero = _mm_setzero_si128();
+        for chunk in bgra.chunks_exact_mut(4) {
+            let b = chunk[0] as usize;
+            let g = chunk[1] as usize;
+            let r = chunk[2] as usize;
+            let alpha = chunk[3];
+
+            let tap = tetrahedral_fixed_indices_weights(
+                idx0[r] as usize,
+                idx0[g] as usize,
+                idx0[b] as usize,
+                frac_q8[r],
+                frac_q8[g],
+                frac_q8[b],
+            );
+
+            let c0 = _mm_loadl_epi64(table_ptr.add(tap.idx0) as *const __m128i);
+            let c1 = _mm_loadl_epi64(table_ptr.add(tap.idx1) as *const __m128i);
+            let c2 = _mm_loadl_epi64(table_ptr.add(tap.idx2) as *const __m128i);
+            let c3 = _mm_loadl_epi64(table_ptr.add(tap.idx3) as *const __m128i);
+
+            let c01 = _mm_unpacklo_epi16(c0, c1);
+            let c23 = _mm_unpacklo_epi16(c2, c3);
+            let w01 = _mm_set1_epi32(((tap.w0 as i32) & 0xFFFF) | ((tap.w1 as i32) << 16));
+            let w23 = _mm_set1_epi32(((tap.w2 as i32) & 0xFFFF) | ((tap.w3 as i32) << 16));
+
+            let sum = _mm_add_epi32(_mm_madd_epi16(c01, w01), _mm_madd_epi16(c23, w23));
+            let lut_i32 = _mm_srai_epi32::<14>(_mm_add_epi32(sum, bias_8192));
+            let packed8 = _mm_packus_epi16(_mm_packs_epi32(lut_i32, lut_i32), zero);
+            let rgb = _mm_cvtsi128_si32(packed8) as u32;
+            let px = (rgb & 0x00FF_FFFF) | ((alpha as u32) << 24);
+            chunk.copy_from_slice(&px.to_le_bytes());
+        }
+    }
+}
+
 /// Applies a [`Lut3D`] in-place to a premultiplied BGRA buffer with continuous `strength`
 /// in `0.0..=1.0` and zero heap allocations on the hot path.
 ///
 /// Channel order: `[B, G, R, A]`. Alpha is preserved untouched.
 pub fn apply_lut_with_strength(bgra: &mut [u8], lut: &Lut3D, strength: f32) {
     let s = strength.clamp(0.0, 1.0);
-    if s <= 0.001 || lut.table.len() != LUT_3D_ENTRIES {
+    if s <= 0.001 || lut.table_q6_bgra.len() != LUT_3D_ENTRIES {
         return;
     }
     let tables = axis_tables_17();
     let idx0 = &tables.idx0;
-    let frac = &tables.frac;
-    let table = &lut.table;
+    let frac_q8 = &tables.frac_q8;
+    let table_q6 = &lut.table_q6_bgra;
 
-    if s >= 0.999 {
+    let s_q8 = if s >= 0.999 {
+        None
+    } else {
+        Some((s * 256.0).round().clamp(0.0, 256.0) as i32)
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse2") {
+        // SAFETY: `sse2` availability was verified above and `table_q6.len() == LUT_3D_ENTRIES`.
+        unsafe {
+            apply_lut_sse2(bgra, table_q6, idx0, frac_q8, s_q8);
+        }
+        return;
+    }
+
+    if let Some(s_q8) = s_q8 {
+        let inv_s_q8 = 256 - s_q8;
         for chunk in bgra.chunks_exact_mut(4) {
             let b = chunk[0] as usize;
             let g = chunk[1] as usize;
             let r = chunk[2] as usize;
-            let [or, og, ob] = tetrahedral_eval_indexed(
-                table,
-                LUT_3D_SIZE,
+            let tap = tetrahedral_fixed_indices_weights(
                 idx0[r] as usize,
                 idx0[g] as usize,
                 idx0[b] as usize,
-                frac[r],
-                frac[g],
-                frac[b],
+                frac_q8[r],
+                frac_q8[g],
+                frac_q8[b],
             );
-            chunk[0] = (ob + 0.5).clamp(0.0, 255.0) as u8;
-            chunk[1] = (og + 0.5).clamp(0.0, 255.0) as u8;
-            chunk[2] = (or + 0.5).clamp(0.0, 255.0) as u8;
+            let c0 = table_q6[tap.idx0];
+            let c1 = table_q6[tap.idx1];
+            let c2 = table_q6[tap.idx2];
+            let c3 = table_q6[tap.idx3];
+            let (w0, w1, w2, w3) = (tap.w0 as i32, tap.w1 as i32, tap.w2 as i32, tap.w3 as i32);
+            let ob = (c0[0] as i32 * w0
+                + c1[0] as i32 * w1
+                + c2[0] as i32 * w2
+                + c3[0] as i32 * w3
+                + 8192)
+                >> 14;
+            let og = (c0[1] as i32 * w0
+                + c1[1] as i32 * w1
+                + c2[1] as i32 * w2
+                + c3[1] as i32 * w3
+                + 8192)
+                >> 14;
+            let or = (c0[2] as i32 * w0
+                + c1[2] as i32 * w1
+                + c2[2] as i32 * w2
+                + c3[2] as i32 * w3
+                + 8192)
+                >> 14;
+            chunk[0] = ((b as i32 * inv_s_q8 + ob * s_q8 + 128) >> 8).clamp(0, 255) as u8;
+            chunk[1] = ((g as i32 * inv_s_q8 + og * s_q8 + 128) >> 8).clamp(0, 255) as u8;
+            chunk[2] = ((r as i32 * inv_s_q8 + or * s_q8 + 128) >> 8).clamp(0, 255) as u8;
         }
     } else {
         for chunk in bgra.chunks_exact_mut(4) {
             let b = chunk[0] as usize;
             let g = chunk[1] as usize;
             let r = chunk[2] as usize;
-            let [or, og, ob] = tetrahedral_eval_indexed(
-                table,
-                LUT_3D_SIZE,
+            let tap = tetrahedral_fixed_indices_weights(
                 idx0[r] as usize,
                 idx0[g] as usize,
                 idx0[b] as usize,
-                frac[r],
-                frac[g],
-                frac[b],
+                frac_q8[r],
+                frac_q8[g],
+                frac_q8[b],
             );
-            let bf = b as f32;
-            let gf = g as f32;
-            let rf = r as f32;
-            chunk[0] = (bf + (ob - bf) * s + 0.5).clamp(0.0, 255.0) as u8;
-            chunk[1] = (gf + (og - gf) * s + 0.5).clamp(0.0, 255.0) as u8;
-            chunk[2] = (rf + (or - rf) * s + 0.5).clamp(0.0, 255.0) as u8;
+            let c0 = table_q6[tap.idx0];
+            let c1 = table_q6[tap.idx1];
+            let c2 = table_q6[tap.idx2];
+            let c3 = table_q6[tap.idx3];
+            let (w0, w1, w2, w3) = (tap.w0 as i32, tap.w1 as i32, tap.w2 as i32, tap.w3 as i32);
+            chunk[0] = ((c0[0] as i32 * w0
+                + c1[0] as i32 * w1
+                + c2[0] as i32 * w2
+                + c3[0] as i32 * w3
+                + 8192)
+                >> 14)
+                .clamp(0, 255) as u8;
+            chunk[1] = ((c0[1] as i32 * w0
+                + c1[1] as i32 * w1
+                + c2[1] as i32 * w2
+                + c3[1] as i32 * w3
+                + 8192)
+                >> 14)
+                .clamp(0, 255) as u8;
+            chunk[2] = ((c0[2] as i32 * w0
+                + c1[2] as i32 * w1
+                + c2[2] as i32 * w2
+                + c3[2] as i32 * w3
+                + 8192)
+                >> 14)
+                .clamp(0, 255) as u8;
         }
     }
 }
@@ -3271,6 +3565,52 @@ mod tests {
         // Reject 1D LUTs and truncated cubes cleanly.
         assert!(Lut3D::from_cube_str("LUT_1D_SIZE 32\n").is_err());
         assert!(Lut3D::from_cube_str("LUT_3D_SIZE 17\n0 0 0\n").is_err());
+    }
+
+    #[test]
+    fn fixed_point_lut_matches_f32_reference_within_one_lsb() {
+        let mut grid = Vec::with_capacity(16 * 16 * 16 * 4);
+        for bi in (0..=255usize).step_by(17) {
+            for gi in (0..=255usize).step_by(17) {
+                for ri in (0..=255usize).step_by(17) {
+                    grid.extend_from_slice(&[bi as u8, gi as u8, ri as u8, 200]);
+                }
+            }
+        }
+
+        for preset in [
+            LutPreset::Natural,
+            LutPreset::WarmStudio,
+            LutPreset::CoolCorporate,
+            LutPreset::VibrantStreamer,
+            LutPreset::Monochrome,
+        ] {
+            let lut = Lut3D::from_preset(preset);
+            for strength in [1.0f32, 0.55f32] {
+                let mut actual = grid.clone();
+                apply_lut_with_strength(&mut actual, lut, strength);
+
+                for (src, dst) in grid.chunks_exact(4).zip(actual.chunks_exact(4)) {
+                    assert_eq!(dst[3], 200, "alpha must remain untouched");
+                    let [ref_r, ref_g, ref_b] = lut.sample_rgb(src[2], src[1], src[0]);
+                    let exp_b = (src[0] as f32 + (ref_b as f32 - src[0] as f32) * strength)
+                        .round()
+                        .clamp(0.0, 255.0) as i32;
+                    let exp_g = (src[1] as f32 + (ref_g as f32 - src[1] as f32) * strength)
+                        .round()
+                        .clamp(0.0, 255.0) as i32;
+                    let exp_r = (src[2] as f32 + (ref_r as f32 - src[2] as f32) * strength)
+                        .round()
+                        .clamp(0.0, 255.0) as i32;
+                    assert!(
+                        (dst[0] as i32 - exp_b).abs() <= 1
+                            && (dst[1] as i32 - exp_g).abs() <= 1
+                            && (dst[2] as i32 - exp_r).abs() <= 1,
+                        "preset={preset:?} strength={strength} src={src:?} dst={dst:?} exp=({exp_b},{exp_g},{exp_r})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

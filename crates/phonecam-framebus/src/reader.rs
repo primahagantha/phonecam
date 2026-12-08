@@ -271,6 +271,8 @@ mod imp {
         last_buffer: Vec<u8>,
     }
 
+    // SAFETY: `Inner` owns Win32 `HANDLE`s and its file mapping view pointer `base` for its lifetime,
+    // and all mutations require `&mut Inner`.
     unsafe impl Send for Inner {}
 
     impl Inner {
@@ -279,6 +281,7 @@ mod imp {
 
             // First attempt to open with write access to maintain reader count.
             let mut writable = true;
+            // SAFETY: `path_w` is NUL-terminated UTF-16; Win32 `CreateFileW` handles invalid/missing paths cleanly.
             let mut file = unsafe {
                 CreateFileW(
                     PCWSTR(path_w.as_ptr()),
@@ -294,6 +297,7 @@ mod imp {
 
             if file == INVALID_HANDLE_VALUE {
                 writable = false;
+                // SAFETY: `path_w` is NUL-terminated UTF-16.
                 file = unsafe {
                     CreateFileW(
                         PCWSTR(path_w.as_ptr()),
@@ -312,6 +316,7 @@ mod imp {
                 }
             }
 
+            // SAFETY: `file` is a valid open file handle checked above.
             let mut mapping = unsafe {
                 CreateFileMappingW(
                     file,
@@ -330,9 +335,11 @@ mod imp {
 
             if mapping.is_invalid() && writable {
                 writable = false;
+                // SAFETY: `file` is a valid open handle being closed before re-opening read-only.
                 unsafe {
                     let _ = CloseHandle(file);
                 }
+                // SAFETY: `path_w` is NUL-terminated UTF-16.
                 file = unsafe {
                     CreateFileW(
                         PCWSTR(path_w.as_ptr()),
@@ -346,18 +353,21 @@ mod imp {
                 }
                 .map_err(|e| ReaderError::Open(e.message().to_string()))?;
 
+                // SAFETY: `file` is a valid open handle.
                 mapping =
                     unsafe { CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null()) }
                         .map_err(|e| ReaderError::Map(e.message().to_string()))?;
             }
 
             if mapping.is_invalid() {
+                // SAFETY: `file` is a valid open handle being cleaned up on failure.
                 unsafe {
                     let _ = CloseHandle(file);
                 }
                 return Err(ReaderError::Map("invalid mapping handle".into()));
             }
 
+            // SAFETY: `mapping` is a valid file-mapping handle checked above.
             let view: MEMORY_MAPPED_VIEW_ADDRESS = unsafe {
                 MapViewOfFile(
                     mapping,
@@ -373,6 +383,7 @@ mod imp {
             };
 
             if view.Value.is_null() {
+                // SAFETY: `mapping` and `file` are valid handles being cleaned up on failure.
                 unsafe {
                     let _ = CloseHandle(mapping);
                     let _ = CloseHandle(file);
@@ -384,6 +395,7 @@ mod imp {
             }
 
             let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: `view.Value` is a valid mapped region returned by `MapViewOfFile`.
             let query_res = unsafe {
                 VirtualQuery(
                     Some(view.Value as *const _),
@@ -393,6 +405,7 @@ mod imp {
             };
 
             if query_res == 0 || info.RegionSize < HEADER_SIZE {
+                // SAFETY: `view`, `mapping`, and `file` are valid and cleaned up on failure.
                 unsafe {
                     let _ = UnmapViewOfFile(view);
                     let _ = CloseHandle(mapping);
@@ -402,10 +415,13 @@ mod imp {
             }
 
             let base = view.Value as *mut u8;
+            // SAFETY: `info.RegionSize >= HEADER_SIZE` was verified above; `read_unaligned` handles packed offsets.
             let magic = unsafe { std::ptr::read_unaligned(base.add(OFF_MAGIC) as *const u32) };
+            // SAFETY: `OFF_LAYOUT` is within `HEADER_SIZE <= info.RegionSize`.
             let layout = unsafe { std::ptr::read_unaligned(base.add(OFF_LAYOUT) as *const u32) };
 
             if magic != crate::MAGIC || layout != crate::LAYOUT_VERSION {
+                // SAFETY: `view`, `mapping`, and `file` are valid and cleaned up on invalid header.
                 unsafe {
                     let _ = UnmapViewOfFile(view);
                     let _ = CloseHandle(mapping);
@@ -415,6 +431,7 @@ mod imp {
             }
 
             if writable {
+                // SAFETY: `OFF_READERS` (64) is 4-byte aligned within `HEADER_SIZE` and mapped writable.
                 let readers = unsafe { &*(base.add(OFF_READERS) as *const AtomicU32) };
                 readers.fetch_add(1, Ordering::SeqCst);
             }
@@ -431,6 +448,7 @@ mod imp {
         }
 
         pub fn is_stale(&self) -> bool {
+            // SAFETY: `OFF_CAPACITY` is within `HEADER_SIZE <= self.mapped_bytes`; `read_unaligned` handles packed layout.
             let capacity =
                 unsafe { std::ptr::read_unaligned(self.base.add(OFF_CAPACITY) as *const u32) }
                     as usize;
@@ -446,12 +464,14 @@ mod imp {
         }
 
         pub fn has_new_frame(&self, last_frame_index: u64) -> bool {
+            // SAFETY: `OFF_FRAME_INDEX` is within `HEADER_SIZE <= self.mapped_bytes`; `read_unaligned` handles packed layout.
             let current_index =
                 unsafe { std::ptr::read_unaligned(self.base.add(OFF_FRAME_INDEX) as *const u64) };
             current_index != last_frame_index
         }
 
         fn read_snapshot_fields(&self) -> FrameSnapshot {
+            // SAFETY: All read offsets lie within `HEADER_SIZE <= self.mapped_bytes`, and `read_unaligned` handles packed fields.
             unsafe {
                 let width = std::ptr::read_unaligned(self.base.add(OFF_WIDTH) as *const u32);
                 let height = std::ptr::read_unaligned(self.base.add(OFF_HEIGHT) as *const u32);
@@ -481,6 +501,7 @@ mod imp {
         }
 
         pub fn peek(&self) -> Option<FrameSnapshot> {
+            // SAFETY: `OFF_SEQ` (56) is 4-byte aligned within `HEADER_SIZE <= self.mapped_bytes`.
             let seq = unsafe { &*(self.base.add(OFF_SEQ) as *const AtomicU32) };
             for _ in 0..4 {
                 let before = seq.load(Ordering::Acquire);
@@ -488,6 +509,7 @@ mod imp {
                     continue;
                 }
                 let snapshot = self.read_snapshot_fields();
+                std::sync::atomic::fence(Ordering::Acquire);
                 let after = seq.load(Ordering::Acquire);
                 if before == after {
                     return Some(snapshot);
@@ -497,14 +519,17 @@ mod imp {
         }
 
         pub fn seq(&self) -> u32 {
+            // SAFETY: `OFF_SEQ` is within `HEADER_SIZE <= self.mapped_bytes`.
             unsafe { std::ptr::read_unaligned(self.base.add(OFF_SEQ) as *const u32) }
         }
 
         pub fn readers(&self) -> u32 {
+            // SAFETY: `OFF_READERS` is within `HEADER_SIZE <= self.mapped_bytes`.
             unsafe { std::ptr::read_unaligned(self.base.add(OFF_READERS) as *const u32) }
         }
 
         fn read_header_fields(&self) -> HeaderSnapshot {
+            // SAFETY: All header offsets lie within `HEADER_SIZE <= self.mapped_bytes`.
             unsafe {
                 let snapshot = self.read_snapshot_fields();
                 HeaderSnapshot {
@@ -521,6 +546,7 @@ mod imp {
         }
 
         pub fn header_snapshot(&self) -> HeaderSnapshot {
+            // SAFETY: `OFF_SEQ` (56) is 4-byte aligned within `HEADER_SIZE <= self.mapped_bytes`.
             let seq = unsafe { &*(self.base.add(OFF_SEQ) as *const AtomicU32) };
             let mut last = self.read_header_fields();
             for _ in 0..4 {
@@ -529,6 +555,7 @@ mod imp {
                     continue;
                 }
                 last = self.read_header_fields();
+                std::sync::atomic::fence(Ordering::Acquire);
                 let after = seq.load(Ordering::Acquire);
                 if before == after {
                     last.seq = before;
@@ -539,22 +566,9 @@ mod imp {
         }
 
         pub fn read(&mut self, out: &mut Vec<u8>) -> Option<FrameSnapshot> {
-            let capacity =
-                unsafe { std::ptr::read_unaligned(self.base.add(OFF_CAPACITY) as *const u32) }
-                    as usize;
-            let width = unsafe { std::ptr::read_unaligned(self.base.add(OFF_WIDTH) as *const u32) };
-            let height =
-                unsafe { std::ptr::read_unaligned(self.base.add(OFF_HEIGHT) as *const u32) };
-
-            if width == 0 || height == 0 || capacity == 0 {
-                return None;
-            }
-            if HEADER_SIZE + capacity > self.mapped_bytes {
-                return None;
-            }
-
-            out.resize(capacity, 0);
+            // SAFETY: `OFF_SEQ` (56) is 4-byte aligned within `HEADER_SIZE <= self.mapped_bytes`.
             let seq = unsafe { &*(self.base.add(OFF_SEQ) as *const AtomicU32) };
+            let mut last_capacity = 0usize;
 
             for _ in 0..64 {
                 let before = seq.load(Ordering::Acquire);
@@ -562,6 +576,40 @@ mod imp {
                     std::hint::spin_loop();
                     continue;
                 }
+
+                // Read dimensions and capacity *inside* the seqlock retry loop so a
+                // concurrent writer resize cannot produce a torn size/payload pair.
+                // SAFETY: `OFF_CAPACITY` is within `HEADER_SIZE <= self.mapped_bytes`.
+                let capacity =
+                    unsafe { std::ptr::read_unaligned(self.base.add(OFF_CAPACITY) as *const u32) }
+                        as usize;
+                let snapshot = self.read_snapshot_fields();
+
+                if snapshot.width == 0
+                    || snapshot.height == 0
+                    || capacity == 0
+                    || HEADER_SIZE + capacity > self.mapped_bytes
+                {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    let after = seq.load(Ordering::Acquire);
+                    if before == after {
+                        return None;
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                }
+
+                if capacity != crate::nv12_size(snapshot.width, snapshot.height) as usize {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    let _ = seq.load(Ordering::Acquire);
+                    std::hint::spin_loop();
+                    continue;
+                }
+
+                last_capacity = capacity;
+                out.resize(capacity, 0);
+                // SAFETY: `HEADER_SIZE + capacity <= self.mapped_bytes` was verified above and `out`
+                // was resized to `capacity`; any concurrent write is caught by the seqlock check below.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         self.base.add(HEADER_SIZE),
@@ -569,7 +617,7 @@ mod imp {
                         capacity,
                     );
                 }
-                let snapshot = self.read_snapshot_fields();
+                std::sync::atomic::fence(Ordering::Acquire);
                 let after = seq.load(Ordering::Acquire);
                 if before == after {
                     self.last_good = Some(snapshot);
@@ -579,7 +627,7 @@ mod imp {
             }
 
             if let Some(good) = self.last_good {
-                if self.last_buffer.len() == capacity {
+                if last_capacity > 0 && self.last_buffer.len() == last_capacity {
                     out.clone_from(&self.last_buffer);
                     return Some(good);
                 }
@@ -591,6 +639,7 @@ mod imp {
 
     impl Drop for Inner {
         fn drop(&mut self) {
+            // SAFETY: `Inner` owns `base`, `mapping`, and `file` exclusively and releases them once on Drop.
             unsafe {
                 if !self.base.is_null() {
                     if self.writable {
@@ -766,11 +815,9 @@ mod tests {
         assert_eq!(writer.reader_count(), 0);
 
         let mut reader = FrameReader::open(&test_path_str).unwrap();
-        // Integrator update (swarm P0-3a, board #10): BUFFER_SDDL now grants AU
-        // read-only, so a same-user reader maps read-only and does not increment
-        // `readers`. Under-reporting is the safe direction (writer never blocks
-        // on it); coherent frame/PTS reads below are unaffected.
-        assert_eq!(writer.reader_count(), 0);
+        // BUFFER_SDDL grants OW (file owner) GA while keeping AU read-only (`GR`),
+        // so a same-user reader maps writable and increments `readers` to 1.
+        assert_eq!(writer.reader_count(), 1);
 
         let capacity = crate::nv12_size(w, h) as usize;
         let frame_data = vec![42u8; capacity];
@@ -876,6 +923,124 @@ mod tests {
             "garbage bytes must be a bad header, not a readable framebus"
         );
 
+        let _ = std::fs::remove_file(test_path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_writer_resize_and_reader_never_tears_and_never_resets_seq() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let temp_dir = std::env::temp_dir();
+        let unique = format!(
+            "phonecam-resize-stress-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let test_path = temp_dir.join(unique);
+        let test_path_str = test_path.to_string_lossy().to_string();
+
+        let resolutions = [(64u32, 48u32), (128, 96), (320, 240), (160, 120)];
+        let mut writer = crate::FrameWriter::open_at(&test_path_str, 64, 48).unwrap();
+        let cap0 = crate::nv12_size(64, 48) as usize;
+        writer
+            .publish(&vec![0x40u8; cap0], 1_000, FrameState::Live)
+            .unwrap();
+
+        let mut reader = FrameReader::open(&test_path_str).unwrap();
+        let initial_snap = reader.header_snapshot();
+        assert!(initial_snap.seq >= 2 && initial_snap.seq.is_multiple_of(2));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_reader = stop.clone();
+        let reader_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut last_seq = initial_snap.seq;
+            let mut last_frame_index = initial_snap.frame_index;
+            let mut reads = 0usize;
+
+            while !stop_reader.load(Ordering::Relaxed) || reads < 20 {
+                let hdr = reader.header_snapshot();
+                assert!(
+                    hdr.seq >= last_seq,
+                    "seq regressed: {} < {}",
+                    hdr.seq,
+                    last_seq
+                );
+                last_seq = hdr.seq;
+
+                let _ = reader.peek();
+                if let Some(snap) = reader.read(&mut buf) {
+                    let expected_cap = crate::nv12_size(snap.width, snap.height) as usize;
+                    assert_eq!(
+                        buf.len(),
+                        expected_cap,
+                        "torn read: buf len {} != expected {} for {}x{}",
+                        buf.len(),
+                        expected_cap,
+                        snap.width,
+                        snap.height
+                    );
+                    if snap.state == FrameState::Live && !buf.is_empty() {
+                        let tag = (snap.width & 0xFF) as u8;
+                        assert!(
+                            buf.iter().all(|&b| b == tag),
+                            "torn payload for {}x{}: expected byte 0x{:02x}",
+                            snap.width,
+                            snap.height,
+                            tag
+                        );
+                        assert!(
+                            snap.frame_index >= last_frame_index,
+                            "frame_index regressed: {} < {}",
+                            snap.frame_index,
+                            last_frame_index
+                        );
+                        last_frame_index = snap.frame_index;
+                    }
+                    reads += 1;
+                }
+            }
+            reads
+        });
+
+        for round in 0..40 {
+            let (w, h) = resolutions[round % resolutions.len()];
+            if round.is_multiple_of(2) {
+                // Exercise both in-place resize and full open_at re-open under concurrent reading.
+                assert!(writer.resize(w, h).unwrap());
+            } else {
+                drop(writer);
+                writer = crate::FrameWriter::open_at(&test_path_str, w, h).unwrap();
+            }
+            let cap = crate::nv12_size(w, h) as usize;
+            let tag = (w & 0xFF) as u8;
+            let payload = vec![tag; cap];
+            for sub in 0..5u64 {
+                writer
+                    .publish(
+                        &payload,
+                        (round as u64 * 10 + sub + 1) * 1000,
+                        FrameState::Live,
+                    )
+                    .unwrap();
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let read_count = reader_handle.join().expect("reader thread must not panic");
+        assert!(
+            read_count >= 20,
+            "expected >= 20 coherent reads, got {read_count}"
+        );
+
+        drop(writer);
         let _ = std::fs::remove_file(test_path);
     }
 }

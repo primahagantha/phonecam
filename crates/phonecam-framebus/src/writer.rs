@@ -69,6 +69,7 @@ impl FrameWriter {
             return Err(WriterError::BadDimensions { width, height });
         }
         let inner = imp::Inner::open(path, width, height)?;
+        let frame_index = inner.initial_frame_index();
         let cap = crate::nv12_size(width, height) as usize;
         let mut placeholder_buf = vec![0u8; cap];
         nv12::fill_black(&mut placeholder_buf, width, height);
@@ -76,7 +77,7 @@ impl FrameWriter {
             inner,
             width,
             height,
-            frame_index: 0,
+            frame_index,
             last_mean_luma: None,
             flicker_reported: false,
             placeholder_buf,
@@ -252,6 +253,26 @@ impl FrameWriter {
     pub fn set_transform(&mut self, mirror: bool, rotation: u32) {
         self.inner.set_transform(mirror, rotation % 360);
     }
+
+    /// Resizes the active frame dimensions in-place under the seqlock without
+    /// closing the file mapping or resetting `seq` / `frame_index`.
+    ///
+    /// Returns `Ok(true)` if resized in-place, or `Ok(false)` if the existing
+    /// mapping is smaller than the new resolution (caller should reopen via `open`).
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<bool, WriterError> {
+        if !crate::dimensions_are_valid(width, height) {
+            return Err(WriterError::BadDimensions { width, height });
+        }
+        let cap = crate::nv12_size(width, height) as usize;
+        if !self.inner.resize_in_place(width, height, cap as u32) {
+            return Ok(false);
+        }
+        self.width = width;
+        self.height = height;
+        self.placeholder_buf.resize(cap, 0);
+        nv12::fill_black(&mut self.placeholder_buf, width, height);
+        Ok(true)
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -305,12 +326,17 @@ mod imp {
         mapping: HANDLE,
         base: *mut u8,
         mapped_bytes: usize,
+        initial_frame_index: u64,
     }
 
-    // The view is process-local and only touched through `&mut Inner`.
+    // SAFETY: The mapped view is process-local and all mutations go through `&mut Inner`.
     unsafe impl Send for Inner {}
 
     impl Inner {
+        pub fn initial_frame_index(&self) -> u64 {
+            self.initial_frame_index
+        }
+
         pub fn open(path: &str, width: u32, height: u32) -> Result<Self, WriterError> {
             let capacity = crate::nv12_size(width, height) as u64;
             let needed = HEADER_SIZE as u64 + capacity;
@@ -323,10 +349,26 @@ mod imp {
 
             let path_w = wide(path);
             if let Some(parent) = std::path::Path::new(path).parent() {
-                let dir = wide(&parent.to_string_lossy());
-                let _ = unsafe { CreateDirectoryW(PCWSTR(dir.as_ptr()), None) };
+                let parent_str = parent.to_string_lossy();
+                if !parent_str.is_empty() {
+                    let dir = wide(&parent_str);
+                    // SAFETY: `dir` is a NUL-terminated UTF-16 directory path.
+                    let _ = unsafe { CreateDirectoryW(PCWSTR(dir.as_ptr()), None) };
+                    if parent
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("PhoneCam"))
+                    {
+                        apply_sddl_acl(
+                            &parent_str,
+                            crate::BUFFER_DIR_SDDL,
+                            "framebuffer directory",
+                        )?;
+                    }
+                }
             }
 
+            // SAFETY: `path_w` is a NUL-terminated UTF-16 file path.
             let file = unsafe {
                 CreateFileW(
                     PCWSTR(path_w.as_ptr()),
@@ -347,6 +389,7 @@ mod imp {
             // Grow only: truncation fails while the Frame Server holds a view.
             let current = file_size(file)?;
             if current < needed {
+                // SAFETY: `file` is a valid open handle with write access; extending to `needed` bytes.
                 unsafe {
                     SetFilePointerEx(file, needed as i64, None, FILE_BEGIN)
                         .map_err(|e| WriterError::Resize(e.message().to_string()))?;
@@ -358,6 +401,7 @@ mod imp {
 
             let file_size_now = file_size(file)?;
             if file_size_now < needed {
+                // SAFETY: `file` is a valid open handle being closed on error.
                 unsafe {
                     let _ = CloseHandle(file);
                 }
@@ -368,14 +412,17 @@ mod imp {
 
             // Created at the file's size, not at `needed`: a view can never
             // exceed its mapping object.
+            // SAFETY: `file` is valid and sized to `file_size_now >= needed`.
             let mapping =
                 unsafe { CreateFileMappingW(file, None, PAGE_READWRITE, 0, 0, PCWSTR::null()) }
                     .map_err(|e| WriterError::Map(e.message().to_string()))?;
 
+            // SAFETY: `mapping` is a valid read-write file mapping of size `file_size_now`.
             let view: MEMORY_MAPPED_VIEW_ADDRESS = unsafe {
                 MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, file_size_now as usize)
             };
             if view.Value.is_null() {
+                // SAFETY: `mapping` and `file` are valid handles cleaned up on map failure.
                 unsafe {
                     let _ = CloseHandle(mapping);
                     let _ = CloseHandle(file);
@@ -386,46 +433,102 @@ mod imp {
                 )));
             }
 
-            let inner = Self {
+            let mut inner = Self {
                 file,
                 mapping,
                 base: view.Value as *mut u8,
                 mapped_bytes: file_size_now as usize,
+                initial_frame_index: 0,
             };
 
-            // Initialise every field except `readers`, which belongs to readers.
-            unsafe {
-                inner.write_u32(OFF_MAGIC, crate::MAGIC);
-                inner.write_u32(OFF_LAYOUT, crate::LAYOUT_VERSION);
-                inner.write_u32(OFF_WIDTH, width);
-                inner.write_u32(OFF_HEIGHT, height);
-                inner.write_u32(OFF_STRIDE_Y, width);
-                inner.write_u32(OFF_STRIDE_UV, width);
-                inner.write_u32(OFF_CAPACITY, capacity as u32);
-                inner.write_u64(OFF_PTS, 0);
-                inner.write_u64(OFF_FRAME_INDEX, 0);
-                inner.write_u32(OFF_STATE, FrameState::Waiting as u32);
-                inner.write_u32(OFF_MIRROR, 0);
-                inner.write_u32(OFF_ROTATION, 0);
-                inner.write_u32(OFF_SEQ, 0);
-                inner.write_u32(OFF_PAYLOAD_BYTES, 0);
+            // SAFETY: `mapped_bytes >= needed >= HEADER_SIZE`, so all header offsets are in bounds.
+            let (prev_magic, prev_layout, prev_frame_index) = unsafe {
+                (
+                    inner.read_u32(OFF_MAGIC),
+                    inner.read_u32(OFF_LAYOUT),
+                    inner.read_u64(OFF_FRAME_INDEX),
+                )
+            };
+
+            let seq = inner.seq();
+            if prev_magic == crate::MAGIC && prev_layout == crate::LAYOUT_VERSION {
+                // Live resolution change / re-open: keep `seq` odd throughout the
+                // metadata update and never reset `seq = 0` or `readers`.
+                let cur = seq.load(Ordering::Acquire);
+                if cur & 1 == 0 {
+                    seq.fetch_add(1, Ordering::SeqCst);
+                }
+                fence(Ordering::SeqCst);
+                // SAFETY: Header offsets lie within `HEADER_SIZE <= mapped_bytes`, and `seq` is odd.
+                unsafe {
+                    inner.write_u32(OFF_WIDTH, width);
+                    inner.write_u32(OFF_HEIGHT, height);
+                    inner.write_u32(OFF_STRIDE_Y, width);
+                    inner.write_u32(OFF_STRIDE_UV, width);
+                    inner.write_u32(OFF_CAPACITY, capacity as u32);
+                    inner.write_u64(OFF_PTS, 0);
+                    inner.write_u32(OFF_STATE, FrameState::Waiting as u32);
+                    inner.write_u32(OFF_PAYLOAD_BYTES, 0);
+                }
+                fence(Ordering::SeqCst);
+                seq.fetch_add(1, Ordering::SeqCst);
+                fence(Ordering::SeqCst);
+                inner.initial_frame_index = prev_frame_index;
+            } else {
+                // Fresh buffer initialization: start `seq` at odd `1` while writing
+                // fields, then publish even `2` (never reset to 0) without touching `readers`.
+                seq.store(1, Ordering::SeqCst);
+                fence(Ordering::SeqCst);
+                // SAFETY: Header offsets lie within `HEADER_SIZE <= mapped_bytes`, and `seq` is odd.
+                unsafe {
+                    inner.write_u32(OFF_MAGIC, crate::MAGIC);
+                    inner.write_u32(OFF_LAYOUT, crate::LAYOUT_VERSION);
+                    inner.write_u32(OFF_WIDTH, width);
+                    inner.write_u32(OFF_HEIGHT, height);
+                    inner.write_u32(OFF_STRIDE_Y, width);
+                    inner.write_u32(OFF_STRIDE_UV, width);
+                    inner.write_u32(OFF_CAPACITY, capacity as u32);
+                    inner.write_u64(OFF_PTS, 0);
+                    inner.write_u64(OFF_FRAME_INDEX, 0);
+                    inner.write_u32(OFF_STATE, FrameState::Waiting as u32);
+                    inner.write_u32(OFF_MIRROR, 0);
+                    inner.write_u32(OFF_ROTATION, 0);
+                    inner.write_u32(OFF_PAYLOAD_BYTES, 0);
+                }
+                fence(Ordering::SeqCst);
+                seq.store(2, Ordering::SeqCst);
+                fence(Ordering::SeqCst);
             }
 
             Ok(inner)
         }
 
+        /// Reads through a raw pointer: the header is `packed`, so a `&`
+        /// to a field would be an unaligned reference.
+        unsafe fn read_u32(&self, offset: usize) -> u32 {
+            // SAFETY: Caller guarantees `offset + 4 <= self.mapped_bytes`.
+            std::ptr::read_unaligned(self.base.add(offset) as *const u32)
+        }
+
+        unsafe fn read_u64(&self, offset: usize) -> u64 {
+            // SAFETY: Caller guarantees `offset + 8 <= self.mapped_bytes`.
+            std::ptr::read_unaligned(self.base.add(offset) as *const u64)
+        }
+
         /// Writes through a raw pointer: the header is `packed`, so a `&mut`
         /// to a field would be an unaligned reference.
         unsafe fn write_u32(&self, offset: usize, value: u32) {
+            // SAFETY: Caller guarantees `offset + 4 <= self.mapped_bytes` and exclusive writer access.
             std::ptr::write_unaligned(self.base.add(offset) as *mut u32, value);
         }
 
         unsafe fn write_u64(&self, offset: usize, value: u64) {
+            // SAFETY: Caller guarantees `offset + 8 <= self.mapped_bytes` and exclusive writer access.
             std::ptr::write_unaligned(self.base.add(offset) as *mut u64, value);
         }
 
         fn seq(&self) -> &AtomicU32 {
-            // Offset 56 is 4-byte aligned, so an atomic reference is sound.
+            // SAFETY: Offset 56 (`OFF_SEQ`) is 4-byte aligned and within `HEADER_SIZE <= self.mapped_bytes`.
             unsafe { &*(self.base.add(OFF_SEQ) as *const AtomicU32) }
         }
 
@@ -433,6 +536,7 @@ mod imp {
             // A plain volatile load: readers update it with interlocked ops.
             // If an external consumer process crashed uncleanly without teardown,
             // interlocked underflow can yield values > 4 billion. Cap to plausible bound.
+            // SAFETY: `OFF_READERS` (64) is within `HEADER_SIZE <= self.mapped_bytes`.
             let count =
                 unsafe { std::ptr::read_volatile(self.base.add(OFF_READERS) as *const u32) };
             if count > 64 {
@@ -449,6 +553,7 @@ mod imp {
             state: FrameState,
             frame_index: &mut u64,
         ) -> Result<(), PublishRejection> {
+            // SAFETY: `OFF_CAPACITY` is within `HEADER_SIZE <= self.mapped_bytes`.
             let capacity = unsafe {
                 std::ptr::read_unaligned(self.base.add(OFF_CAPACITY) as *const u32) as usize
             };
@@ -468,6 +573,8 @@ mod imp {
             // on that ordering to see the payload rather than a torn frame.
             seq.fetch_add(1, Ordering::SeqCst);
 
+            // SAFETY: `HEADER_SIZE + capacity <= self.mapped_bytes` and `frame.len() == capacity`;
+            // `seq` is odd so readers discard any overlapping read.
             unsafe {
                 std::ptr::copy_nonoverlapping(frame.as_ptr(), self.base.add(HEADER_SIZE), capacity);
                 self.write_u64(OFF_PTS, pts_us);
@@ -494,6 +601,7 @@ mod imp {
         where
             F: FnOnce(&mut [u8]) -> bool,
         {
+            // SAFETY: `OFF_CAPACITY` is within `HEADER_SIZE <= self.mapped_bytes`.
             let capacity = unsafe {
                 std::ptr::read_unaligned(self.base.add(OFF_CAPACITY) as *const u32) as usize
             };
@@ -511,6 +619,7 @@ mod imp {
             seq.fetch_add(1, Ordering::SeqCst);
 
             let wrote = {
+                // SAFETY: `HEADER_SIZE + capacity <= self.mapped_bytes` and writer owns `&mut self` while `seq` is odd.
                 let dst =
                     unsafe { std::slice::from_raw_parts_mut(self.base.add(HEADER_SIZE), capacity) };
                 write_fn(dst)
@@ -524,6 +633,7 @@ mod imp {
                 });
             }
 
+            // SAFETY: All header offsets lie within `HEADER_SIZE <= self.mapped_bytes` while `seq` is odd.
             unsafe {
                 self.write_u64(OFF_PTS, pts_us);
                 *frame_index += 1;
@@ -536,6 +646,7 @@ mod imp {
             fence(Ordering::SeqCst);
 
             let mean = sample_luma_dims.map(|(w, h)| {
+                // SAFETY: `HEADER_SIZE + capacity <= self.mapped_bytes` and `seq` is even with no concurrent writer.
                 let buf =
                     unsafe { std::slice::from_raw_parts(self.base.add(HEADER_SIZE), capacity) };
                 FrameWriter::compute_mean_luma(buf, w, h)
@@ -546,6 +657,7 @@ mod imp {
         pub fn set_transform(&mut self, mirror: bool, rotation: u32) {
             let seq = self.seq();
             seq.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: `OFF_MIRROR` and `OFF_ROTATION` lie within `HEADER_SIZE <= self.mapped_bytes` while `seq` is odd.
             unsafe {
                 self.write_u32(OFF_MIRROR, u32::from(mirror));
                 self.write_u32(OFF_ROTATION, rotation % 360);
@@ -553,10 +665,38 @@ mod imp {
             seq.fetch_add(1, Ordering::SeqCst);
             fence(Ordering::SeqCst);
         }
+
+        pub fn resize_in_place(&mut self, width: u32, height: u32, capacity: u32) -> bool {
+            if HEADER_SIZE + capacity as usize > self.mapped_bytes {
+                return false;
+            }
+            let seq = self.seq();
+            let cur = seq.load(Ordering::Acquire);
+            if cur & 1 == 0 {
+                seq.fetch_add(1, Ordering::SeqCst);
+            }
+            fence(Ordering::SeqCst);
+            // SAFETY: Header offsets lie within `HEADER_SIZE <= mapped_bytes` while `seq` is odd.
+            unsafe {
+                self.write_u32(OFF_WIDTH, width);
+                self.write_u32(OFF_HEIGHT, height);
+                self.write_u32(OFF_STRIDE_Y, width);
+                self.write_u32(OFF_STRIDE_UV, width);
+                self.write_u32(OFF_CAPACITY, capacity);
+                self.write_u64(OFF_PTS, 0);
+                self.write_u32(OFF_STATE, FrameState::Waiting as u32);
+                self.write_u32(OFF_PAYLOAD_BYTES, 0);
+            }
+            fence(Ordering::SeqCst);
+            seq.fetch_add(1, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            true
+        }
     }
 
     impl Drop for Inner {
         fn drop(&mut self) {
+            // SAFETY: `Inner` exclusively owns `base`, `mapping`, and `file` and releases them once on Drop.
             unsafe {
                 if !self.base.is_null() {
                     let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
@@ -571,6 +711,7 @@ mod imp {
 
     fn file_size(file: HANDLE) -> Result<u64, WriterError> {
         let mut size = 0i64;
+        // SAFETY: `file` is a valid open Win32 file handle and `size` is a valid out-pointer.
         unsafe { GetFileSizeEx(file, &mut size) }
             .map_err(|e| WriterError::Resize(e.message().to_string()))?;
         Ok(size as u64)
@@ -591,7 +732,11 @@ mod imp {
     }
 
     fn apply_acl(path: &str) -> Result<(), WriterError> {
-        let sddl = wide(crate::BUFFER_SDDL);
+        apply_sddl_acl(path, crate::BUFFER_SDDL, "framebuffer")
+    }
+
+    fn apply_sddl_acl(path: &str, sddl_str: &str, target_label: &str) -> Result<(), WriterError> {
+        let sddl = wide(sddl_str);
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `sddl` is a null-terminated UTF-16 string and `descriptor` receives an allocated
         // security descriptor freed by `SecurityDescriptorGuard` on all return paths.
@@ -618,12 +763,9 @@ mod imp {
         if !res.as_bool() {
             let err = std::io::Error::last_os_error();
             // BUFFER_SDDL grants Authenticated Users read-only access without WRITE_DAC. If another session
-            // already created the backing file with valid access (CreateFileW succeeded above),
-            // tolerate ERROR_ACCESS_DENIED on SetFileSecurityW gracefully.
+            // already created the backing file/dir with valid access, tolerate ERROR_ACCESS_DENIED gracefully.
             if err.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) {
-                tracing::warn!(
-                    "skipping framebuffer DACL update (WRITE_DAC denied, GRGW handle already open): {err}"
-                );
+                tracing::warn!("skipping {target_label} DACL update (WRITE_DAC denied): {err}");
                 return Ok(());
             }
             return Err(WriterError::Acl(format!("{err}")));
@@ -705,6 +847,9 @@ mod imp {
     }
 
     impl Inner {
+        pub fn initial_frame_index(&self) -> u64 {
+            0
+        }
         fn configure_v4l2_format(
             fd: libc::c_int,
             width: u32,
@@ -951,6 +1096,10 @@ mod imp {
                 }
             }
         }
+
+        pub fn resize_in_place(&mut self, _width: u32, _height: u32, _capacity: u32) -> bool {
+            false
+        }
     }
 
     impl Drop for Inner {
@@ -1003,6 +1152,9 @@ mod imp {
     pub struct Inner;
 
     impl Inner {
+        pub fn initial_frame_index(&self) -> u64 {
+            0
+        }
         pub fn open(_path: &str, _width: u32, _height: u32) -> Result<Self, WriterError> {
             Err(WriterError::NotWindows)
         }
@@ -1033,6 +1185,9 @@ mod imp {
             Err(PublishRejection::NoBuffer)
         }
         pub fn set_transform(&mut self, _mirror: bool, _rotation: u32) {}
+        pub fn resize_in_place(&mut self, _width: u32, _height: u32, _capacity: u32) -> bool {
+            false
+        }
     }
 }
 

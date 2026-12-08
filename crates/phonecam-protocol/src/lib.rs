@@ -17,17 +17,19 @@ pub mod framing;
 pub mod messages;
 
 pub use framing::{
-    write_control_frame, write_server_greeting, write_server_response, write_video_packet,
-    ClientHandshake, ServerGreeting, ServerHandshakeResponse, VideoPacketHeader,
+    write_audio_packet, write_control_frame, write_server_greeting, write_server_response,
+    write_video_packet, AudioPacketHeader, ClientHandshake, ServerGreeting,
+    ServerHandshakeResponse, VideoPacketHeader,
 };
 
 pub use messages::{
-    AdbDevice, AntiFlickerMode, AuthMode, CameraCapability, CameraFacing, CapabilitiesPayload,
-    ChannelRole, CommandReply, ConnectionStats, CoreError, CoreState, DesktopBeacon,
-    DesktopToPhone, DeviceCapabilities, DeviceIdentity, DiscoveryMessage, DiscoveryProbe, FpsValue,
-    HandshakeStatus, LogLevel, NearbyPhone, OutputTransform, PairingStatus, PhoneBeacon,
-    PhoneState, PhoneStats, PhoneToDesktop, QrPayload, QualityMode, ScreenMode, StreamPhase,
-    ThermalState, TransportKind, UsbStatus, VcamState, VcamStatus, VideoCodec, VideoFlags,
+    AdbDevice, AntiFlickerMode, AudioFlags, AuthMode, CameraCapability, CameraFacing,
+    CapabilitiesPayload, ChannelRole, CommandReply, ConnectionStats, CoreError, CoreState,
+    DesktopBeacon, DesktopToPhone, DeviceCapabilities, DeviceIdentity, DiscoveryMessage,
+    DiscoveryProbe, FpsValue, HandshakeStatus, LogLevel, NearbyPhone, OutputTransform,
+    PairingStatus, PhoneBeacon, PhoneState, PhoneStats, PhoneToDesktop, QrPayload, QualityMode,
+    ScreenMode, StreamPhase, ThermalState, TransportKind, UsbStatus, VcamState, VcamStatus,
+    VideoCodec, VideoFlags,
 };
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -38,6 +40,17 @@ type HmacSha256 = Hmac<Sha256>;
 /// Wire protocol version. Bumping this is a breaking change for every phone.
 pub const PROTOCOL_VERSION: u8 = 1;
 
+/// Additive protocol capability identifiers advertised in v1.6.0+ beacons/handshakes.
+pub const CAPABILITY_TLS13: &str = "tls1.3";
+pub const CAPABILITY_AUDIO_PTS_V1: &str = "audio-pts-v1";
+
+pub fn protocol_capabilities() -> Vec<String> {
+    vec![
+        CAPABILITY_TLS13.to_string(),
+        CAPABILITY_AUDIO_PTS_V1.to_string(),
+    ]
+}
+
 /// UDP discovery beacons.
 pub const DISCOVERY_PORT: u16 = 48720;
 /// Phone → desktop control + video.
@@ -45,6 +58,7 @@ pub const SERVICE_PORT: u16 = 48721;
 
 pub const MAX_CONTROL_JSON: usize = 1024 * 1024;
 pub const MAX_VIDEO_PAYLOAD: usize = 8 * 1024 * 1024;
+pub const MAX_AUDIO_PAYLOAD: usize = 65_536;
 
 pub const PAIRING_TOKEN_TTL_MS: i64 = 300_000;
 pub const PAIRING_TOKEN_BYTES: usize = 16;
@@ -58,11 +72,15 @@ pub const DEFAULT_BITRATE_1080P: u32 = 8_000_000;
 /// `"PCAM"` as a big-endian u32.
 pub const MAGIC: u32 = 0x5043_414D;
 pub const MAGIC_BYTES: [u8; 4] = [0x50, 0x43, 0x41, 0x4D];
+/// `"PCMA"` as a big-endian u32 for framed audio packets.
+pub const AUDIO_MAGIC: u32 = 0x5043_4D41;
+pub const AUDIO_MAGIC_BYTES: [u8; 4] = [0x50, 0x43, 0x4D, 0x41];
 
 pub const SERVER_GREETING_SIZE: usize = 40;
 pub const CLIENT_HANDSHAKE_SIZE: usize = 20;
 pub const SERVER_RESPONSE_SIZE: usize = 24;
 pub const VIDEO_HEADER_SIZE: usize = 24;
+pub const AUDIO_HEADER_SIZE: usize = 20;
 
 /// Key for the unauthenticated `pairRequest` HMAC (Â§5.4).
 ///

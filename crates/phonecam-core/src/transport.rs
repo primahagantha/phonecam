@@ -10,22 +10,24 @@
 //! permanently corrupts the peer's framing, because the length prefix has
 //! already been sent.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use socket2::{SockRef, TcpKeepalive};
 
 /// Maximum time `write_all` will retry `WouldBlock`/`TimedOut` before declaring
 /// the peer dead and closing the socket.
 const WRITE_RETRY_DEADLINE: Duration = Duration::from_secs(5);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Bounded `SO_RCVBUF` size (256 KiB) for low-latency video sockets:
-/// generous enough for a single IDR keyframe while preventing multi-megabyte
-/// OS TCP buffering of stale frames.
-pub const LOW_LATENCY_VIDEO_RCVBUF_BYTES: usize = 262_144;
+/// Bounded `SO_RCVBUF` size (1 MiB) for low-latency video sockets:
+/// generous enough for 4K30/1080p60 IDR keyframes while preventing
+/// multi-megabyte OS TCP buffering of stale frames.
+pub const LOW_LATENCY_VIDEO_RCVBUF_BYTES: usize = 1_048_576;
 
 /// The outcome of a read attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,33 +55,183 @@ pub enum TransportError {
     Io(#[from] std::io::Error),
 }
 
-/// A TCP connection with the timeout semantics the protocol needs.
+/// A TCP connection with the timeout semantics the protocol needs (plaintext or TLS 1.3).
 pub struct Connection {
     stream: TcpStream,
+    tls: Option<Mutex<rustls::Connection>>,
     /// Set when the peer is known to be gone, so a closed connection is not
     /// re-polled forever.
     closed: AtomicBool,
 }
 
+fn configure_tcp_stream(stream: &TcpStream) -> std::io::Result<()> {
+    // Disable Nagle on every client and server socket to avoid 40-200 ms
+    // Nagle/delayed-ACK stalls on framed control and video traffic.
+    stream.set_nodelay(true)?;
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(5))
+        .with_interval(Duration::from_secs(2));
+    let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
+    Ok(())
+}
+
+fn complete_tls_handshake(
+    tls: &mut rustls::Connection,
+    stream: &TcpStream,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let prev_read = stream.read_timeout().ok().flatten();
+    let prev_write = stream.write_timeout().ok().flatten();
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+
+    let deadline = Instant::now() + timeout;
+    let res = loop {
+        while tls.wants_write() {
+            match tls.write_tls(&mut (&*stream)) {
+                Ok(0) => {
+                    break;
+                }
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => {
+                    let _ = stream.set_read_timeout(prev_read);
+                    let _ = stream.set_write_timeout(prev_write);
+                    return Err(e);
+                }
+            }
+        }
+        let _ = (&*stream).flush();
+
+        if !tls.is_handshaking() {
+            break Ok(());
+        }
+        if Instant::now() >= deadline {
+            break Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "TLS 1.3 handshake timed out",
+            ));
+        }
+
+        if tls.wants_read() {
+            match tls.read_tls(&mut (&*stream)) {
+                Ok(0) => {
+                    break Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "peer closed during TLS 1.3 handshake",
+                    ));
+                }
+                Ok(_) => {
+                    if let Err(err) = tls.process_new_packets() {
+                        // Best-effort flush of any fatal TLS alert before closing.
+                        while tls.wants_write() {
+                            if tls.write_tls(&mut (&*stream)).is_err() {
+                                break;
+                            }
+                        }
+                        break Err(std::io::Error::new(ErrorKind::InvalidData, err));
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        break Err(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            "TLS 1.3 handshake timed out",
+                        ));
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        }
+    };
+
+    let _ = stream.set_read_timeout(prev_read);
+    let _ = stream.set_write_timeout(prev_write);
+    res
+}
+
 impl Connection {
     pub fn new(stream: TcpStream) -> std::io::Result<Self> {
-        // Disable Nagle on every client and server socket to avoid 40-200 ms
-        // Nagle/delayed-ACK stalls on framed control and video traffic.
-        stream.set_nodelay(true)?;
-        let keepalive = TcpKeepalive::new()
-            .with_time(Duration::from_secs(5))
-            .with_interval(Duration::from_secs(2));
-        let _ = SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+        configure_tcp_stream(&stream)?;
         Ok(Self {
             stream,
+            tls: None,
             closed: AtomicBool::new(false),
         })
     }
 
+    /// Wraps an accepted TCP socket in a TLS 1.3 server session and completes the handshake.
+    pub fn new_tls_server(
+        stream: TcpStream,
+        config: Arc<rustls::ServerConfig>,
+    ) -> std::io::Result<Self> {
+        configure_tcp_stream(&stream)?;
+        let server = rustls::ServerConnection::new(config)
+            .map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, e))?;
+        let mut tls = rustls::Connection::Server(server);
+        if let Err(err) = complete_tls_handshake(&mut tls, &stream, TLS_HANDSHAKE_TIMEOUT) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(err);
+        }
+        Ok(Self {
+            stream,
+            tls: Some(Mutex::new(tls)),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// Upgrades an accepted plain `Connection` into a TLS 1.3 server connection.
+    pub fn into_tls_server(self, config: Arc<rustls::ServerConfig>) -> std::io::Result<Self> {
+        if self.tls.is_some() {
+            return Ok(self);
+        }
+        Self::new_tls_server(self.stream, config)
+    }
+
+    /// Wraps a connected client TCP socket in a TLS 1.3 session and completes the handshake.
+    pub fn new_tls_client(
+        stream: TcpStream,
+        config: Arc<rustls::ClientConfig>,
+        server_name: rustls_pki_types::ServerName<'static>,
+    ) -> std::io::Result<Self> {
+        configure_tcp_stream(&stream)?;
+        let client = rustls::ClientConnection::new(config, server_name)
+            .map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, e))?;
+        let mut tls = rustls::Connection::Client(client);
+        if let Err(err) = complete_tls_handshake(&mut tls, &stream, TLS_HANDSHAKE_TIMEOUT) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(err);
+        }
+        Ok(Self {
+            stream,
+            tls: Some(Mutex::new(tls)),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    pub fn is_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
     /// Tunes the socket for low-latency live video reception.
     ///
-    /// Enforces `TCP_NODELAY = true` and bounds `SO_RCVBUF` to 256 KiB
-    /// ([`LOW_LATENCY_VIDEO_RCVBUF_BYTES`]) so a single IDR keyframe fits
+    /// Enforces `TCP_NODELAY = true` and bounds `SO_RCVBUF` to 1 MiB
+    /// ([`LOW_LATENCY_VIDEO_RCVBUF_BYTES`]) so 4K30/1080p60 IDR keyframes fit
     /// comfortably while preventing multi-megabyte OS TCP buffering of stale
     /// frames.
     pub fn tune_for_low_latency_video(&self) {
@@ -118,6 +270,52 @@ impl Connection {
         if self.is_closed() {
             return ReadResult::Closed;
         }
+        if let Some(ref tls_mutex) = self.tls {
+            let mut tls = tls_mutex.lock();
+            loop {
+                match tls.reader().read(buf) {
+                    Ok(0) => {
+                        self.closed.store(true, Ordering::Relaxed);
+                        return ReadResult::Closed;
+                    }
+                    Ok(n) => return ReadResult::Ok(n),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        match tls.read_tls(&mut (&self.stream)) {
+                            Ok(0) => {
+                                self.closed.store(true, Ordering::Relaxed);
+                                return ReadResult::Closed;
+                            }
+                            Ok(_) => {
+                                if tls.process_new_packets().is_err() {
+                                    drop(tls);
+                                    self.close();
+                                    return ReadResult::Closed;
+                                }
+                                while tls.wants_write() {
+                                    if tls.write_tls(&mut (&self.stream)).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) => match e.kind() {
+                                ErrorKind::WouldBlock
+                                | ErrorKind::TimedOut
+                                | ErrorKind::Interrupted => return ReadResult::Timeout,
+                                _ => {
+                                    self.closed.store(true, Ordering::Relaxed);
+                                    return ReadResult::Closed;
+                                }
+                            },
+                        }
+                    }
+                    Err(_) => {
+                        self.closed.store(true, Ordering::Relaxed);
+                        return ReadResult::Closed;
+                    }
+                }
+            }
+        }
+
         let mut stream = &self.stream;
         match stream.read(buf) {
             Ok(0) => {
@@ -180,6 +378,44 @@ impl Connection {
             return false;
         }
         let deadline = Instant::now() + max_retry;
+        if let Some(ref tls_mutex) = self.tls {
+            let mut tls = tls_mutex.lock();
+            if tls.writer().write_all(data).is_err() {
+                drop(tls);
+                self.close();
+                return false;
+            }
+            while tls.wants_write() {
+                match tls.write_tls(&mut (&self.stream)) {
+                    Ok(0) => {
+                        drop(tls);
+                        self.close();
+                        return false;
+                    }
+                    Ok(_) => {}
+                    Err(e) => match e.kind() {
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut => {
+                            if Instant::now() >= deadline {
+                                drop(tls);
+                                self.close();
+                                return false;
+                            }
+                            if e.kind() == ErrorKind::WouldBlock {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                        ErrorKind::Interrupted => continue,
+                        _ => {
+                            self.closed.store(true, Ordering::Relaxed);
+                            return false;
+                        }
+                    },
+                }
+            }
+            let _ = (&self.stream).flush();
+            return true;
+        }
+
         let mut stream = &self.stream;
         while !data.is_empty() {
             match stream.write(data) {
@@ -306,6 +542,18 @@ impl Listener {
         }
         match self.inner.accept() {
             Ok((stream, _addr)) => Connection::new(stream).ok(),
+            Err(_) => None,
+        }
+    }
+
+    /// Blocks until a TLS 1.3 connection arrives and completes its handshake,
+    /// or returns `None` if stopped / handshake fails.
+    pub fn accept_tls(&self, config: &Arc<rustls::ServerConfig>) -> Option<Connection> {
+        if !self.running.load(Ordering::Relaxed) {
+            return None;
+        }
+        match self.inner.accept() {
+            Ok((stream, _addr)) => Connection::new_tls_server(stream, config.clone()).ok(),
             Err(_) => None,
         }
     }
@@ -584,13 +832,60 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(
             rcvbuf, LOW_LATENCY_VIDEO_RCVBUF_BYTES,
-            "Windows SO_RCVBUF should match 256 KiB"
+            "Windows SO_RCVBUF should match 1 MiB"
         );
         #[cfg(not(windows))]
         assert!(
             rcvbuf >= LOW_LATENCY_VIDEO_RCVBUF_BYTES
                 && rcvbuf <= LOW_LATENCY_VIDEO_RCVBUF_BYTES * 2,
-            "SO_RCVBUF should be bounded around 256 KiB, got {rcvbuf}"
+            "SO_RCVBUF should be bounded around 1 MiB, got {rcvbuf}"
         );
+    }
+
+    #[test]
+    fn tls13_connection_round_trips_and_rejects_wrong_fingerprint() {
+        let identity = crate::tls::TlsIdentity::generate().unwrap();
+        let server_cfg = identity.server_config().unwrap();
+        let client_cfg = crate::tls::pinned_client_config(identity.cert_sha256()).unwrap();
+
+        let listener = Listener::bind(0).unwrap();
+        let port = listener.port();
+
+        let srv_cfg = server_cfg.clone();
+        let server_handle = std::thread::spawn(move || {
+            let conn = listener.accept_tls(&srv_cfg).expect("TLS accept");
+            assert!(conn.is_tls());
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut buf = [0u8; 11];
+            assert_eq!(conn.read_exact(&mut buf), ReadResult::Ok(11));
+            assert_eq!(&buf, b"hello-tls13");
+            assert!(conn.write_all(b"pong-tls13"));
+        });
+
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let server_name = rustls_pki_types::ServerName::try_from("phonecam.local").unwrap();
+        let client = Connection::new_tls_client(stream, client_cfg, server_name).unwrap();
+        assert!(client.is_tls());
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert!(client.write_all(b"hello-tls13"));
+        let mut reply = [0u8; 10];
+        assert_eq!(client.read_exact(&mut reply), ReadResult::Ok(10));
+        assert_eq!(&reply, b"pong-tls13");
+        server_handle.join().unwrap();
+
+        // Wrong SHA-256 fingerprint must reject the TLS 1.3 handshake.
+        let bad_client_cfg = crate::tls::pinned_client_config(&"0".repeat(64)).unwrap();
+        let listener2 = Listener::bind(0).unwrap();
+        let port2 = listener2.port();
+        let srv_cfg2 = server_cfg;
+        let server_handle2 = std::thread::spawn(move || {
+            assert!(listener2.accept_tls(&srv_cfg2).is_none());
+        });
+        let stream2 = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+        let server_name2 = rustls_pki_types::ServerName::try_from("phonecam.local").unwrap();
+        assert!(Connection::new_tls_client(stream2, bad_client_cfg, server_name2).is_err());
+        server_handle2.join().unwrap();
     }
 }

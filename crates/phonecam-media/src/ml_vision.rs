@@ -237,26 +237,133 @@ fn ort_dylib_filename() -> &'static str {
 }
 
 fn resolve_file_or_dir(candidate: PathBuf, filename: &str) -> Option<PathBuf> {
-    if candidate.is_file() {
-        return Some(candidate);
+    let target = if candidate.is_dir() {
+        candidate.join(filename)
+    } else {
+        candidate
+    };
+    let meta = std::fs::symlink_metadata(&target).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        tracing::warn!(
+            path = %target.display(),
+            "rejecting ONNX Runtime candidate: not a regular non-symlink file"
+        );
+        return None;
     }
-    if candidate.is_dir() {
-        let joined = candidate.join(filename);
-        if joined.is_file() {
-            return Some(joined);
+    Some(std::fs::canonicalize(&target).unwrap_or(target))
+}
+
+/// Computes lowercase SHA-256 hex digest of a file on disk using streaming reads.
+pub fn compute_file_sha256_hex(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn parse_sha256_manifest(manifest_path: &Path, target_filename: &str) -> Option<String> {
+    let content = std::fs::read_to_string(manifest_path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        if let Some(name_tok) = parts.next() {
+            let cleaned = name_tok.trim_start_matches('*');
+            let base = Path::new(cleaned)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(cleaned);
+            if !base.eq_ignore_ascii_case(target_filename) {
+                continue;
+            }
+        }
+        return Some(hash.to_ascii_lowercase());
     }
     None
 }
 
+/// Verifies `path` against a 64-char hex SHA-256 digest (constant-time length-normalized compare).
+pub fn verify_ort_sha256(path: &Path, expected_hex: &str) -> bool {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        tracing::warn!("invalid expected ORT SHA-256 format");
+        return false;
+    }
+    let Ok(actual) = compute_file_sha256_hex(path) else {
+        return false;
+    };
+    let mut diff = 0u8;
+    for (a, b) in actual.as_bytes().iter().zip(expected.as_bytes().iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn validate_ort_candidate(path: PathBuf) -> Option<PathBuf> {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_else(|| ort_dylib_filename());
+
+    if let Ok(env_hash) = std::env::var("PHONECAM_ORT_SHA256") {
+        let trimmed = env_hash.trim();
+        if !trimmed.is_empty() && !verify_ort_sha256(&path, trimmed) {
+            tracing::warn!(
+                path = %path.display(),
+                "rejecting ONNX Runtime candidate: PHONECAM_ORT_SHA256 mismatch"
+            );
+            return None;
+        }
+    }
+
+    let sidecar_direct = PathBuf::from(format!("{}.sha256", path.display()));
+    let sidecar_dir = path.parent().map(|p| p.join("onnxruntime.sha256"));
+    for manifest in [Some(sidecar_direct), sidecar_dir].into_iter().flatten() {
+        if manifest.is_file() {
+            match parse_sha256_manifest(&manifest, file_name) {
+                Some(expected) if verify_ort_sha256(&path, &expected) => {}
+                _ => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        manifest = %manifest.display(),
+                        "rejecting ONNX Runtime candidate: SHA-256 manifest mismatch"
+                    );
+                    return None;
+                }
+            }
+        }
+    }
+
+    Some(path)
+}
+
 /// Discovers an ONNX Runtime dynamic library (`onnxruntime.dll` / `libonnxruntime.so` /
-/// `libonnxruntime.dylib`) using strictly dynamic/system paths (zero personal paths).
+/// `libonnxruntime.dylib`) using strictly trusted/system paths (avoiding untrusted CWD
+/// hijacking by default) and validating symlink safety + optional SHA-256 manifests.
 pub fn discover_ort_dylib(explicit: Option<&Path>) -> Option<PathBuf> {
     let fname = ort_dylib_filename();
 
     if let Some(p) = explicit {
         if let Some(found) = resolve_file_or_dir(p.to_path_buf(), fname) {
-            return Some(found);
+            return validate_ort_candidate(found);
         }
     }
 
@@ -264,7 +371,9 @@ pub fn discover_ort_dylib(explicit: Option<&Path>) -> Option<PathBuf> {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                if let Some(found) = resolve_file_or_dir(PathBuf::from(trimmed), fname) {
+                if let Some(found) = resolve_file_or_dir(PathBuf::from(trimmed), fname)
+                    .and_then(validate_ort_candidate)
+                {
                     return Some(found);
                 }
             }
@@ -274,30 +383,27 @@ pub fn discover_ort_dylib(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             for sub in [exe_dir.to_path_buf(), exe_dir.join("models")] {
-                if let Some(found) = resolve_file_or_dir(sub, fname) {
+                if let Some(found) =
+                    resolve_file_or_dir(sub, fname).and_then(validate_ort_candidate)
+                {
                     return Some(found);
                 }
             }
         }
     }
 
-    // Dev workspace relative staging directories.
-    for rel in ["dist/unpacked", "dist/unpacked/models"] {
-        if let Some(found) = resolve_file_or_dir(PathBuf::from(rel), fname) {
-            return Some(found);
-        }
-    }
-
-    // Standard OS-level shared locations (AGENTS.md §1.11).
+    // Standard OS-level shared locations (prefer admin-protected Program Files first).
     #[cfg(target_os = "windows")]
     {
         for sys_dir in [
-            r"C:\ProgramData\PhoneCam\models",
-            r"C:\ProgramData\PhoneCam",
             r"C:\Program Files\PhoneCam",
             r"C:\Program Files\PhoneCam\models",
+            r"C:\ProgramData\PhoneCam\models",
+            r"C:\ProgramData\PhoneCam",
         ] {
-            if let Some(found) = resolve_file_or_dir(PathBuf::from(sys_dir), fname) {
+            if let Some(found) =
+                resolve_file_or_dir(PathBuf::from(sys_dir), fname).and_then(validate_ort_candidate)
+            {
                 return Some(found);
             }
         }
@@ -311,7 +417,9 @@ pub fn discover_ort_dylib(explicit: Option<&Path>) -> Option<PathBuf> {
             "/usr/lib",
             "/usr/lib/x86_64-linux-gnu",
         ] {
-            if let Some(found) = resolve_file_or_dir(PathBuf::from(sys_dir), fname) {
+            if let Some(found) =
+                resolve_file_or_dir(PathBuf::from(sys_dir), fname).and_then(validate_ort_candidate)
+            {
                 return Some(found);
             }
         }
@@ -324,7 +432,23 @@ pub fn discover_ort_dylib(explicit: Option<&Path>) -> Option<PathBuf> {
             "/opt/homebrew/lib",
             "/Library/Application Support/PhoneCam/models",
         ] {
-            if let Some(found) = resolve_file_or_dir(PathBuf::from(sys_dir), fname) {
+            if let Some(found) =
+                resolve_file_or_dir(PathBuf::from(sys_dir), fname).and_then(validate_ort_candidate)
+            {
+                return Some(found);
+            }
+        }
+    }
+
+    // Opt-in dev workspace staging directories (disabled by default to prevent CWD DLL hijack).
+    if std::env::var("PHONECAM_ALLOW_CWD_ORT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        for rel in ["dist/unpacked", "dist/unpacked/models"] {
+            if let Some(found) =
+                resolve_file_or_dir(PathBuf::from(rel), fname).and_then(validate_ort_candidate)
+            {
                 return Some(found);
             }
         }
@@ -2362,5 +2486,42 @@ mod tests {
         assert_eq!(snap.active_candidate, Some(HandGesture::OpenPalm));
         assert!(snap.hold_progress > 0.0 && snap.hold_progress <= 1.0);
         drop(pipeline);
+    }
+
+    #[test]
+    fn ort_discovery_verifies_sha256_and_rejects_tampered_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "phonecam-ort-sec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dylib = dir.join(ort_dylib_filename());
+        std::fs::write(&dylib, b"dummy-ort-binary-v1").unwrap();
+
+        let good_hash = compute_file_sha256_hex(&dylib).unwrap();
+        assert!(verify_ort_sha256(&dylib, &good_hash));
+        assert!(!verify_ort_sha256(&dylib, &"0".repeat(64)));
+
+        // Without sidecar, explicit discovery finds it.
+        assert!(discover_ort_dylib(Some(&dylib)).is_some());
+
+        // With mismatched sidecar manifest, candidate is rejected (fail closed).
+        let sidecar = PathBuf::from(format!("{}.sha256", dylib.display()));
+        std::fs::write(
+            &sidecar,
+            format!("{}  {}\n", "f".repeat(64), ort_dylib_filename()),
+        )
+        .unwrap();
+        assert!(discover_ort_dylib(Some(&dylib)).is_none());
+
+        // With matching sidecar manifest, candidate is accepted.
+        std::fs::write(&sidecar, format!("{good_hash}  {}\n", ort_dylib_filename())).unwrap();
+        assert!(discover_ort_dylib(Some(&dylib)).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

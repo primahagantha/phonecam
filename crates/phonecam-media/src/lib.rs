@@ -604,6 +604,11 @@ fn clamp_u8(value: i32) -> u8 {
     (non_neg | ((255 - non_neg) >> 31)) as u8
 }
 
+/// Writes two horizontally adjacent BGRA pixels from `y_ptr[0..2]` using precomputed chroma terms.
+///
+/// # Safety
+/// - `y_ptr` must be valid for reading at least 2 contiguous bytes (`y_ptr` and `y_ptr.add(1)`).
+/// - `dst_ptr` must be valid for writing at least 8 contiguous bytes and must not overlap `y_ptr`.
 #[inline(always)]
 unsafe fn write_bgra_pair_ptr(
     y_ptr: *const u8,
@@ -626,6 +631,12 @@ unsafe fn write_bgra_pair_ptr(
     std::ptr::copy_nonoverlapping(out.as_ptr(), dst_ptr, 8);
 }
 
+/// Converts planar YUV420P `planes` to premultiplied BGRA in `dst` using AVX2 intrinsics.
+///
+/// # Safety
+/// - The caller must ensure the CPU supports `avx2` (checked via `is_x86_feature_detected!("avx2")`).
+/// - `planes` must have valid slice bounds for `width x height` with `y_stride`/`u_stride`/`v_stride`,
+///   and `dst` must hold at least `height * stride_pixels * 4` bytes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn write_planes_bgra_avx2(planes: &YuvPlanes<'_>, dst: &mut [u8], stride_pixels: usize) {

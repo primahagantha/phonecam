@@ -108,6 +108,24 @@ impl VideoFlags {
     }
 }
 
+/// Bit flags on an audio packet (§7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AudioFlags(pub u8);
+
+impl AudioFlags {
+    pub const NONE: Self = Self(0);
+    pub const END_OF_STREAM: Self = Self(1 << 0);
+    pub const DISCONTINUITY: Self = Self(1 << 1);
+
+    pub fn is_end_of_stream(self) -> bool {
+        self.0 & Self::END_OF_STREAM.0 != 0
+    }
+
+    pub fn is_discontinuity(self) -> bool {
+        self.0 & Self::DISCONTINUITY.0 != 0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum VideoCodec {
@@ -128,7 +146,7 @@ impl VideoCodec {
 /* ------------------------------------------------------------------ */
 
 /// Desktop → broadcast (§3.1). Advertises a PC ready to accept a phone.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopBeacon {
     pub t: String,
@@ -145,6 +163,12 @@ pub struct DesktopBeacon {
     /// the handshake's `busy` (§5.3) is the strict rule.
     pub busy: bool,
     pub version: String,
+    /// SHA-256 of the desktop's X.509 DER certificate (64 lowercase hex chars) for TLS 1.3 pinning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_sha256: Option<String>,
+    /// Additive v1.6.0+ protocol capabilities (e.g. `["tls1.3", "audio-pts-v1"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 impl DesktopBeacon {
@@ -173,7 +197,19 @@ impl DesktopBeacon {
             paired_device_ids,
             busy,
             version: version.into(),
+            tls_cert_sha256: None,
+            capabilities: Vec::new(),
         }
+    }
+
+    pub fn with_tls_cert_sha256(mut self, sha256: Option<String>) -> Self {
+        self.tls_cert_sha256 = sha256;
+        self
+    }
+
+    pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Self {
+        self.capabilities = capabilities;
+        self
     }
 }
 
@@ -226,7 +262,7 @@ pub enum DiscoveryMessage {
 /* ------------------------------------------------------------------ */
 
 /// The QR payload the desktop renders and the phone scans.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct QrPayload {
     pub protocol: String,
     pub version: u8,
@@ -237,10 +273,26 @@ pub struct QrPayload {
     pub name: String,
     #[serde(rename = "serverId")]
     pub server_id: String,
+    /// SHA-256 of the desktop's X.509 DER certificate (64 lowercase hex chars) for TLS 1.3 pinning.
+    #[serde(
+        rename = "tlsCertSha256",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tls_cert_sha256: Option<String>,
 }
 
 impl QrPayload {
+    pub fn with_tls_cert_sha256(mut self, sha256: Option<String>) -> Self {
+        self.tls_cert_sha256 = sha256;
+        self
+    }
+
     pub fn is_well_formed(&self) -> bool {
+        let cert_ok = match &self.tls_cert_sha256 {
+            Some(fp) => is_sha256_hex(fp),
+            None => true,
+        };
         self.protocol == "phonecam"
             && self.version == 1
             && !self.host.is_empty()
@@ -250,7 +302,15 @@ impl QrPayload {
                 .token
                 .chars()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            && cert_ok
     }
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
 /* ------------------------------------------------------------------ */
@@ -847,6 +907,12 @@ pub struct PairingStatus {
     pub hosts: Vec<String>,
     #[serde(rename = "qrPayloads")]
     pub qr_payloads: Vec<String>,
+    #[serde(
+        rename = "tlsCertSha256",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tls_cert_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1049,8 +1115,13 @@ mod tests {
             token: "9f2ab4c71de8036f5a1c9e2d4b7f0a63".into(),
             name: "DESKTOP-ABC".into(),
             server_id: "pc-7f3c1a9e".into(),
+            tls_cert_sha256: None,
         };
         assert!(good.is_well_formed());
+        let good_tls = good.clone().with_tls_cert_sha256(Some("a".repeat(64)));
+        assert!(good_tls.is_well_formed());
+        let bad_tls = good.clone().with_tls_cert_sha256(Some("NOT_HEX".into()));
+        assert!(!bad_tls.is_well_formed());
         let mut bad = good.clone();
         bad.token = "SHORT".into();
         assert!(!bad.is_well_formed());
@@ -1071,13 +1142,18 @@ mod tests {
             vec!["android-a".into()],
             false,
             "1.0.0",
-        );
+        )
+        .with_tls_cert_sha256(Some("f".repeat(64)))
+        .with_capabilities(crate::protocol_capabilities());
         let v = serde_json::to_value(&b).unwrap();
         assert_eq!(v["t"], "phonecam.beacon");
         assert_eq!(v["serverId"], "pc-1");
         assert_eq!(v["pairingOpen"], true);
         assert_eq!(v["pairingId"], "b41c");
         assert_eq!(v["pairedDeviceIds"][0], "android-a");
+        assert_eq!(v["tlsCertSha256"], "f".repeat(64));
+        assert_eq!(v["capabilities"][0], crate::CAPABILITY_TLS13);
+        assert_eq!(v["capabilities"][1], crate::CAPABILITY_AUDIO_PTS_V1);
     }
 
     #[test]

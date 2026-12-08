@@ -111,4 +111,18 @@ fn main() {
         std::hint::black_box(&nv12_1080);
         std::hint::black_box(&bgra_1080);
     });
+
+    let lut = phonecam_media::Lut3D::from_preset(phonecam_media::LutPreset::WarmStudio);
+    bench("1080p apply_lut_with_strength (1.0)", 100, || {
+        phonecam_media::apply_lut_with_strength(&mut bgra_1080, lut, 1.0);
+        std::hint::black_box(&bgra_1080);
+    });
+    bench("1080p apply_lut_with_strength (0.5)", 100, || {
+        phonecam_media::apply_lut_with_strength(&mut bgra_1080, lut, 0.5);
+        std::hint::black_box(&bgra_1080);
+    });
+    bench("1080p bgra_to_nv12", 100, || {
+        phonecam_media::effects::bgra_to_nv12(&bgra_1080, 1920, 1080, &mut nv12_1080);
+        std::hint::black_box(&nv12_1080);
+    });
 }

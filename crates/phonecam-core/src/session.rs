@@ -338,6 +338,17 @@ impl Authenticator<'_> {
     ///
     /// On success the connection is left positioned for framed traffic.
     pub fn authenticate(&self, conn: &Connection, allow_loopback: bool) -> HandshakeOutcome {
+        self.authenticate_with_tls(conn, allow_loopback, None)
+    }
+
+    /// Reads the greeting/handshake exchange, validates the credential, and embeds
+    /// optional `tlsCertSha256` + v1.6.0 `capabilities` in the JSON response.
+    pub fn authenticate_with_tls(
+        &self,
+        conn: &Connection,
+        allow_loopback: bool,
+        tls_cert_sha256: Option<&str>,
+    ) -> HandshakeOutcome {
         let is_loopback = conn.is_loopback();
 
         // A nonce we cannot generate is a reason to refuse, never a reason to
@@ -439,7 +450,17 @@ impl Authenticator<'_> {
                 }
                 // Every successful handshake must send a response frame, or the
                 // client waits forever on a channel it cannot know is open.
-                self.refuse(conn, handshake.role, HandshakeStatus::Ok, "{}");
+                let mut ok_body = serde_json::json!({
+                    "capabilities": phonecam_protocol::protocol_capabilities(),
+                });
+                if let Some(fp) = tls_cert_sha256 {
+                    ok_body["tlsCertSha256"] = serde_json::Value::String(fp.to_string());
+                }
+                if let Ok(bytes) =
+                    write_server_response(HandshakeStatus::Ok, handshake.role, &ok_body)
+                {
+                    conn.write_all(&bytes);
+                }
                 HandshakeOutcome {
                     ok: true,
                     device_id: "local-ui".into(),
@@ -450,9 +471,15 @@ impl Authenticator<'_> {
                     error: String::new(),
                 }
             }
-            AuthMode::PairingToken => self.pairing_token(conn, &handshake),
-            AuthMode::DeviceSecret => self.device_secret(conn, &handshake, &server_nonce),
-            AuthMode::PairRequest => self.pair_request(conn, &handshake, &server_nonce),
+            AuthMode::PairingToken => {
+                self.pairing_token_with_tls(conn, &handshake, tls_cert_sha256)
+            }
+            AuthMode::DeviceSecret => {
+                self.device_secret_with_tls(conn, &handshake, &server_nonce, tls_cert_sha256)
+            }
+            AuthMode::PairRequest => {
+                self.pair_request_with_tls(conn, &handshake, &server_nonce, tls_cert_sha256)
+            }
         };
 
         outcome.is_loopback = is_loopback;
@@ -461,7 +488,17 @@ impl Authenticator<'_> {
     }
 
     /// Auth mode 1: the one-time token from the QR code, or an approval token.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn pairing_token(&self, conn: &Connection, handshake: &ClientHandshake) -> HandshakeOutcome {
+        self.pairing_token_with_tls(conn, handshake, None)
+    }
+
+    fn pairing_token_with_tls(
+        &self,
+        conn: &Connection,
+        handshake: &ClientHandshake,
+        tls_cert_sha256: Option<&str>,
+    ) -> HandshakeOutcome {
         let mut pairing = self.pairing.lock();
 
         // Peek first. A `busy` refusal means "wait and retry", so it must not
@@ -511,12 +548,16 @@ impl Authenticator<'_> {
             }
         }
 
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "deviceId": device_id,
             "deviceSecret": secret,
             "serverId": self.server_id,
             "name": self.server_name,
+            "capabilities": phonecam_protocol::protocol_capabilities(),
         });
+        if let Some(fp) = tls_cert_sha256 {
+            body["tlsCertSha256"] = serde_json::Value::String(fp.to_string());
+        }
         if let Ok(bytes) = write_server_response(HandshakeStatus::Ok, handshake.role, &body) {
             conn.write_all(&bytes);
         }
@@ -533,11 +574,22 @@ impl Authenticator<'_> {
     }
 
     /// Auth mode 2: `deviceId:hexHmac` over `serverNonce || clientNonce`.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn device_secret(
         &self,
         conn: &Connection,
         handshake: &ClientHandshake,
         server_nonce: &[u8],
+    ) -> HandshakeOutcome {
+        self.device_secret_with_tls(conn, handshake, server_nonce, None)
+    }
+
+    fn device_secret_with_tls(
+        &self,
+        conn: &Connection,
+        handshake: &ClientHandshake,
+        server_nonce: &[u8],
+        tls_cert_sha256: Option<&str>,
     ) -> HandshakeOutcome {
         let parts: Vec<&str> = handshake.auth.split(':').collect();
         if parts.len() != 2 {
@@ -617,7 +669,15 @@ impl Authenticator<'_> {
                 .unwrap_or_else(|| "Android phone".into())
         };
 
-        self.refuse(conn, handshake.role, HandshakeStatus::Ok, "{}");
+        let mut ok_body = serde_json::json!({
+            "capabilities": phonecam_protocol::protocol_capabilities(),
+        });
+        if let Some(fp) = tls_cert_sha256 {
+            ok_body["tlsCertSha256"] = serde_json::Value::String(fp.to_string());
+        }
+        if let Ok(bytes) = write_server_response(HandshakeStatus::Ok, handshake.role, &ok_body) {
+            conn.write_all(&bytes);
+        }
 
         HandshakeOutcome {
             ok: true,
@@ -631,11 +691,22 @@ impl Authenticator<'_> {
     }
 
     /// Auth mode 3: `deviceId:request:hexHmac`, raising a human prompt.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn pair_request(
         &self,
         conn: &Connection,
         handshake: &ClientHandshake,
         server_nonce: &[u8],
+    ) -> HandshakeOutcome {
+        self.pair_request_with_tls(conn, handshake, server_nonce, None)
+    }
+
+    fn pair_request_with_tls(
+        &self,
+        conn: &Connection,
+        handshake: &ClientHandshake,
+        server_nonce: &[u8],
+        tls_cert_sha256: Option<&str>,
     ) -> HandshakeOutcome {
         let parts: Vec<&str> = handshake.auth.split(':').collect();
         if parts.len() != 3 || parts[1] != "request" {
@@ -647,12 +718,13 @@ impl Authenticator<'_> {
         // The HMAC proves the requester saw the fresh nonce, which stops blind
         // spraying. It does **not** authenticate the device: the human approval
         // is what authorises the pairing.
-        let known_secret = {
+        let (known_secret, persisted_floor) = {
             let registry = self.registry.lock();
             registry
                 .iter()
                 .find(|r| r.device_id == device_id)
-                .map(|r| r.secret_hex.clone())
+                .map(|r| (Some(r.secret_hex.clone()), r.last_nonce))
+                .unwrap_or((None, 0))
         };
         if !phonecam_protocol::verify_pair_request(
             device_id,
@@ -663,6 +735,26 @@ impl Authenticator<'_> {
         ) {
             self.refuse(conn, handshake.role, HandshakeStatus::Denied, "{}");
             return HandshakeOutcome::refused("the pair request did not verify");
+        }
+
+        // Enforce strictly monotonic client_nonce on PairRequest (Issue #1) so
+        // captured pair requests cannot be replayed against the desktop prompt.
+        let accepted = {
+            let mut pairing = self.pairing.lock();
+            pairing.seed_nonce(device_id, persisted_floor);
+            pairing.accept_nonce(device_id, handshake.client_nonce)
+        };
+        if !accepted {
+            self.refuse(conn, handshake.role, HandshakeStatus::Denied, "{}");
+            return HandshakeOutcome::refused("replayed client nonce");
+        }
+        if known_secret.is_some() {
+            let mut registry = self.registry.lock();
+            if let Some(record) = registry.iter_mut().find(|r| r.device_id == device_id) {
+                if handshake.client_nonce > record.last_nonce {
+                    record.last_nonce = handshake.client_nonce;
+                }
+            }
         }
 
         if self.is_busy_for(device_id) {
@@ -680,7 +772,13 @@ impl Authenticator<'_> {
             });
         }
 
-        let body = serde_json::json!({ "deviceId": device_id });
+        let mut body = serde_json::json!({
+            "deviceId": device_id,
+            "capabilities": phonecam_protocol::protocol_capabilities(),
+        });
+        if let Some(fp) = tls_cert_sha256 {
+            body["tlsCertSha256"] = serde_json::Value::String(fp.to_string());
+        }
         if let Ok(bytes) =
             write_server_response(HandshakeStatus::ApprovalPending, handshake.role, &body)
         {
@@ -1404,5 +1502,65 @@ mod tests {
         let fresh = attempt(101);
         assert!(fresh.ok, "fresh nonce must authenticate: {}", fresh.error);
         assert_eq!(registry.lock()[0].last_nonce, 101);
+    }
+
+    #[test]
+    fn pair_request_rejects_replayed_and_stale_client_nonces() {
+        let state = session();
+        let pairing = Mutex::new(PairingManager::new());
+        let secret_hex = "cd".repeat(32);
+        let mut record = DeviceRecord::new("android-pr1", &secret_hex, 0);
+        record.last_nonce = 50;
+        let registry = Mutex::new(vec![record]);
+
+        let auth = Authenticator {
+            pairing: &pairing,
+            registry: &registry,
+            session: &state,
+            server_id: "pc-1",
+            server_name: "DESKTOP",
+            now_ms: 1_000,
+        };
+        let server_nonce = [9u8; 32];
+
+        let attempt = |device_id: &str, known_secret: Option<&str>, client_nonce: u64| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let (server_stream, _) = listener.accept().unwrap();
+            let conn = Connection::new(server_stream).unwrap();
+            let handshake = ClientHandshake {
+                proto_version: PROTOCOL_VERSION,
+                role: ChannelRole::Control,
+                client_nonce,
+                auth_mode: AuthMode::PairRequest,
+                auth: phonecam_protocol::pair_request_auth(
+                    device_id,
+                    known_secret,
+                    &server_nonce,
+                    client_nonce,
+                )
+                .unwrap(),
+            };
+            auth.pair_request(&conn, &handshake, &server_nonce)
+        };
+
+        // Replayed nonce <= persisted floor (50) for known device is rejected.
+        let stale = attempt("android-pr1", Some(&secret_hex), 50);
+        assert!(!stale.ok);
+        assert_eq!(stale.error, "replayed client nonce");
+        assert!(!pairing.lock().has_pending_request("android-pr1"));
+
+        // Strictly greater nonce succeeds and advances persisted floor.
+        let ok = attempt("android-pr1", Some(&secret_hex), 51);
+        assert!(ok.ok && ok.approval_pending);
+        assert_eq!(registry.lock()[0].last_nonce, 51);
+
+        // Unpaired device: first nonce accepted, repeat of same/lower nonce rejected.
+        let first_unpaired = attempt("android-new", None, 10);
+        assert!(first_unpaired.ok && first_unpaired.approval_pending);
+        let replay_unpaired = attempt("android-new", None, 10);
+        assert!(!replay_unpaired.ok);
+        assert_eq!(replay_unpaired.error, "replayed client nonce");
     }
 }

@@ -13,7 +13,31 @@
 
 use std::collections::HashMap;
 
-use phonecam_protocol::{secret_fingerprint, to_hex, DEVICE_SECRET_BYTES, PAIRING_TOKEN_BYTES};
+use phonecam_protocol::{
+    secret_fingerprint, to_hex, QrPayload, DEVICE_SECRET_BYTES, PAIRING_TOKEN_BYTES,
+    PROTOCOL_VERSION,
+};
+
+/// Builds a [`QrPayload`] with optional TLS 1.3 certificate SHA-256 fingerprint pinning.
+pub fn build_qr_payload(
+    host: impl Into<String>,
+    port: u16,
+    token: impl Into<String>,
+    name: impl Into<String>,
+    server_id: impl Into<String>,
+    tls_cert_sha256: Option<&str>,
+) -> QrPayload {
+    QrPayload {
+        protocol: "phonecam".into(),
+        version: PROTOCOL_VERSION,
+        host: host.into(),
+        port,
+        token: token.into(),
+        name: name.into(),
+        server_id: server_id.into(),
+        tls_cert_sha256: tls_cert_sha256.map(|s| s.to_string()),
+    }
+}
 
 /// A phone that has completed pairing (PRD Â§37).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
