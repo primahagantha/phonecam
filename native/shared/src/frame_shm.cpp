@@ -39,7 +39,7 @@ bool GrantFrameServerRead(const std::wstring& path) {
   // process; the write access exists for the four-byte counter.
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)(A;;GRGW;;;LS)",
+          L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)(A;;GRGW;;;LS)",
           SDDL_REVISION_1, &descriptor, nullptr)) {
     LastError() = "the frame buffer ACL could not be built (error " +
                   std::to_string(GetLastError()) + ")";
@@ -309,23 +309,23 @@ uint32_t FrameReader::MappedCapacity() const {
 }
 
 FrameReader::Snapshot FrameReader::Peek() const {
-  Snapshot snapshot;
-  if (header_ == nullptr) return snapshot;
+  if (header_ == nullptr) return Snapshot{};
   for (int attempt = 0; attempt < 4; ++attempt) {
     const uint32_t before = header_->seq;
     if (before & 1u) continue;
     std::atomic_thread_fence(std::memory_order_acquire);
-    snapshot.width = header_->width;
-    snapshot.height = header_->height;
-    snapshot.ptsUs = header_->ptsUs;
-    snapshot.frameIndex = header_->frameIndex;
-    snapshot.state = header_->state;
-    snapshot.mirror = header_->mirror != 0;
-    snapshot.rotation = header_->rotation;
+    Snapshot local;
+    local.width = header_->width;
+    local.height = header_->height;
+    local.ptsUs = header_->ptsUs;
+    local.frameIndex = header_->frameIndex;
+    local.state = header_->state;
+    local.mirror = header_->mirror != 0;
+    local.rotation = header_->rotation;
     std::atomic_thread_fence(std::memory_order_acquire);
-    if (before == header_->seq) return snapshot;
+    if (before == header_->seq) return local;
   }
-  return snapshot;
+  return Snapshot{};
 }
 
 bool FrameReader::HasNewFrame(uint64_t lastFrameIndex) const {

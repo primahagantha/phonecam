@@ -1031,7 +1031,10 @@ fn handle_tray_command(
             let _ = window.update(cx, |_, window, _| {
                 persist_window_geometry(window, runtime);
             });
+            runtime.running.store(false, Ordering::Relaxed);
             runtime.stop_track_devices();
+            runtime.publish_disconnected_slate("quit from tray");
+            *runtime.tray.lock() = None;
             runtime.log_info("quit from the tray");
             let _ = cx.update(|cx| cx.quit());
         }
@@ -1135,6 +1138,8 @@ fn start_tray(
                     tracing::info!("window close requested; minimize_to_tray is false, quitting");
                     close_runtime.running.store(false, Ordering::Relaxed);
                     close_runtime.stop_track_devices();
+                    close_runtime.publish_disconnected_slate("window closed");
+                    *close_runtime.tray.lock() = None;
                     cx.quit();
                     true
                 }

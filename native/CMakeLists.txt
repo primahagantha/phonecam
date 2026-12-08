@@ -38,3 +38,5 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 add_subdirectory(virtual-camera)
 add_subdirectory(directshow-camera)
+enable_testing()
+add_subdirectory(tests)

@@ -782,7 +782,7 @@ pub(crate) fn resolved_gesture_chip_label(state: &AppState) -> Option<String> {
         phonecam_media::HandGesture::ShakaCall => Some("Shaka: Reset framing".to_string()),
         phonecam_media::HandGesture::PinchOk => Some("Pinch: 2.2x macro".to_string()),
         phonecam_media::HandGesture::ThumbsUp => {
-            Some("Thumbs up: Zoom toggled (1.0x / 2.0x)".to_string())
+            Some("Thumbs up: Reset framing (1.0x)".to_string())
         }
         phonecam_media::HandGesture::None => None,
     })
@@ -1652,8 +1652,12 @@ mod tests {
         let _feedback_pinch = stage_gesture_feedback(&state);
 
         state.active_gesture = Some(phonecam_media::HandGesture::ThumbsUp);
-        state.gesture_action = Some("👍 Thumbs Up: Zoom Toggled (1.0x / 2.0x)".into());
-        state.toast = Some("👍 Thumbs Up: Zoom Toggled (1.0x / 2.0x)".into());
+        state.gesture_action = Some("👍 Thumbs Up: Reset Framing (1.0x)".into());
+        state.toast = Some("👍 Thumbs Up: Reset Framing (1.0x)".into());
+        assert_eq!(
+            resolved_gesture_chip_label(&state).as_deref(),
+            Some("Thumbs Up: Reset Framing (1.0x)")
+        );
         let _feedback_thumbs = stage_gesture_feedback(&state);
 
         assert_eq!(

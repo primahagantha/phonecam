@@ -1244,6 +1244,138 @@ pub fn connect_panel_with_ui(
             .into_any_element(),
     );
 
+    // Post-pair "Verify in Zoom / OBS" checklist card
+    if connected || state.settings.last_device_id.is_some() {
+        let vcam_running = state.vcam_state() == Some("running");
+        let consumers = state.vcam_consumers();
+        let checklist_row = |step: &'static str,
+                             label: &'static str,
+                             done: bool,
+                             status_text: &'static str,
+                             tone: Tone| {
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(Space::SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(Space::XS))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font(numeric_font_with_weight(
+                                    Fonts::SANS,
+                                    gpui::FontWeight::BOLD,
+                                ))
+                                .text_size(px(Type::XS))
+                                .text_color(if done { Status::OK } else { Accent::HOVER })
+                                .child(step),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .font(Fonts::sans())
+                                .text_size(px(Type::XS))
+                                .text_color(Text::BODY)
+                                .child(label),
+                        ),
+                )
+                .child(chip(status_text, tone))
+        };
+
+        children.push(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .rounded(px(Radius::MD))
+                .border_1()
+                .border_color(if vcam_running && streaming && consumers > 0 {
+                    Status::OK.alpha(0.5)
+                } else {
+                    SHELL.border
+                })
+                .bg(SHELL.recessed)
+                .p(px(16.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .font(Fonts::sans())
+                                .text_size(px(Type::TWO_SM))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(Text::PRIMARY)
+                                .child("Verify in Zoom / OBS"),
+                        )
+                        .child(chip(
+                            if consumers > 0 && streaming {
+                                "Verified"
+                            } else if vcam_running && streaming {
+                                "Ready to select"
+                            } else {
+                                "Checklist"
+                            },
+                            if consumers > 0 && streaming {
+                                Tone::Ok
+                            } else if vcam_running && streaming {
+                                Tone::Accent
+                            } else {
+                                Tone::Neutral
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(checklist_row(
+                            "1.",
+                            "Enable Virtual Camera in Output tab",
+                            vcam_running,
+                            if vcam_running { "Running" } else { "Off" },
+                            if vcam_running { Tone::Ok } else { Tone::Neutral },
+                        ))
+                        .child(checklist_row(
+                            "2.",
+                            "Start streaming from your phone",
+                            streaming,
+                            if streaming { "Live" } else { "Idle" },
+                            if streaming { Tone::Ok } else { Tone::Neutral },
+                        ))
+                        .child(checklist_row(
+                            "3.",
+                            "Select \"PhoneCam Camera\" in Zoom, Meet, or OBS",
+                            consumers > 0,
+                            if consumers > 0 { "In use" } else { "Waiting" },
+                            if consumers > 0 { Tone::Ok } else { Tone::Neutral },
+                        )),
+                )
+                .child(prose(
+                    "If \"PhoneCam Camera\" does not appear in a running app, restart that app so it re-enumerates cameras.",
+                ))
+                .into_any_element(),
+        );
+    }
+
     // Companion Android APK download helper for first-time setup
     children.push(
         div()
@@ -2128,7 +2260,7 @@ pub fn paired_phone_panel(state: &AppState) -> AnyElement {
 /// Paired phone panel with keyboard focus tracking.
 ///
 /// The Forget button is two-step (`state::ForgetConfirm`): the first click
-/// arms it and relabels it "Yakin hapus?", the second executes. `AppView`
+/// arms it and relabels it "Confirm forget?", the second executes. `AppView`
 /// owns the arm state and passes the flag plus the click callback; with no
 /// callback wired the button keeps the old single-click behaviour.
 pub fn paired_phone_panel_with_focus(
@@ -2248,7 +2380,6 @@ pub fn paired_phone_panel_with_focus(
 enum GesturePoseDiagram {
     OpenPalm,
     PeaceV,
-    ThumbsUp,
     ShakaCall,
 }
 
@@ -2334,36 +2465,6 @@ fn gesture_pose_diagram(kind: GesturePoseDiagram, highlighted: bool) -> AnyEleme
                     .bg(palm_bg),
             )
             .into_any_element(),
-        GesturePoseDiagram::ThumbsUp => div()
-            .flex()
-            .flex_row()
-            .items_end()
-            .gap(px(3.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(bar(4.5, 16.0, fg))
-                    .child(div().h(px(8.0))),
-            )
-            .child(
-                div()
-                    .w(px(17.0))
-                    .h(px(15.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(fg)
-                    .bg(palm_bg)
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(px(3.0))
-                    .px(px(3.0))
-                    .child(div().w_full().h(px(1.5)).bg(curled))
-                    .child(div().w_full().h(px(1.5)).bg(curled)),
-            )
-            .into_any_element(),
         GesturePoseDiagram::ShakaCall => div()
             .flex()
             .flex_col()
@@ -2408,7 +2509,7 @@ fn gesture_pose_diagram(kind: GesturePoseDiagram, highlighted: bool) -> AnyEleme
         .into_any_element()
 }
 
-/// Hand gesture toggle and collapsible 4-pose visual reference inside Labs.
+/// Hand gesture toggle and collapsible 3-pose (`CoreThree`) visual reference inside Labs.
 pub fn hand_gesture_guide_card(state: &AppState) -> AnyElement {
     hand_gesture_guide_card_with_ui(state, true, None, None)
 }
@@ -2426,12 +2527,11 @@ fn hand_gesture_guide_card_with_ui(
             match gesture {
                 phonecam_media::HandGesture::OpenPalm => chip("Open Palm detected", Tone::Ok),
                 phonecam_media::HandGesture::PeaceV => chip("V-Sign detected", Tone::Ok),
-                phonecam_media::HandGesture::ThumbsUp => chip("Thumbs Up detected", Tone::Ok),
                 phonecam_media::HandGesture::ShakaCall => chip("Shaka detected", Tone::Ok),
-                _ => chip("Active (4 poses)", Tone::Ok),
+                _ => chip("Active (3 poses)", Tone::Ok),
             }
         } else {
-            chip("Active (4 poses)", Tone::Ok)
+            chip("Active (3 poses)", Tone::Ok)
         }
     } else {
         chip("Experimental", Tone::Neutral)
@@ -2441,7 +2541,7 @@ fn hand_gesture_guide_card_with_ui(
         .id("labs-hand-gestures")
         .focus_with(focus.as_deref_mut(), "labs-hand-gestures")
         .detail(Some(if gestures_enabled {
-            "Hold 0.5s · 1.5s cooldown · Palm Lock | Peace 2.0x | Thumbs/Shaka Reset"
+            "Hold 0.5s · 1.5s cooldown · Palm Lock | V-Sign 2.0x | Shaka Reset"
         } else {
             "Off · Hold a clear pose for 0.5s when enabled"
         }))
@@ -2476,15 +2576,6 @@ fn hand_gesture_guide_card_with_ui(
             action: "Toggle Zoom (1.0x <-> 2.0x)",
             requires_auto_framing: false,
             gesture: phonecam_media::HandGesture::PeaceV,
-        },
-        GestureInfo {
-            diagram: GesturePoseDiagram::ThumbsUp,
-            name: "Thumbs Up",
-            pose_instruction: "Closed fist with thumb straight up",
-            pose_detail: "Keep fingers curled into a compact fist with thumb upright on the side.",
-            action: "Reset Framing & Zoom (1.0x)",
-            requires_auto_framing: false,
-            gesture: phonecam_media::HandGesture::ThumbsUp,
         },
         GestureInfo {
             diagram: GesturePoseDiagram::ShakaCall,
@@ -2542,7 +2633,7 @@ fn hand_gesture_guide_card_with_ui(
                         .text_size(px(Type::XS))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(Text::BODY)
-                        .child("Supported gestures (4)"),
+                        .child("Supported gestures (3)"),
                 )
                 .child(
                     Button::ghost(if ref_expanded {
@@ -3727,15 +3818,130 @@ pub fn capture_panel_with_ui(
         ],
     ));
 
+    // --- Color Grading (3D LUT) surfaced directly on Camera tab ---
+    let current_lut = state.settings.lut_preset;
+    let lut_strength = state.settings.lut_strength.clamp(0.0, 1.0);
+    let lut_strength_pct = (lut_strength * 100.0).round() as u32;
+    let custom_lut = state
+        .settings
+        .custom_lut_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let lut_active = current_lut != phonecam_media::LutPreset::None || custom_lut.is_some();
+    let lut_hint: SharedString = match custom_lut {
+        Some(name) => format!("{name} · {lut_strength_pct}%").into(),
+        None if current_lut != phonecam_media::LutPreset::None => {
+            format!("{} · {lut_strength_pct}%", current_lut.display_name()).into()
+        }
+        None => current_lut.display_name().into(),
+    };
+
+    let mut lut_actions = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(Space::SM))
+        .child(
+            Button::new("Load .cube LUT")
+                .id("labs-load-cube-lut")
+                .focus_with(focus.as_deref_mut(), "labs-load-cube-lut")
+                .on_click(|_window, _cx| push_effect(SideEffect::LoadCustomLut)),
+        );
+    if let Some(name) = custom_lut {
+        lut_actions = lut_actions
+            .child(chip_truncated(name.to_string(), Tone::Accent, 168.0))
+            .child(
+                Button::ghost("Clear")
+                    .id("labs-clear-cube-lut")
+                    .focus_with(focus.as_deref_mut(), "labs-clear-cube-lut")
+                    .on_click(|_window, _cx| push_effect(SideEffect::ClearCustomLut)),
+            );
+    }
+
+    let lut_selector = crate::views::widgets::field(
+        "Color LUT Filter",
+        Some(lut_hint),
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(Space::SM))
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(Space::SM))
+                    .children(phonecam_media::LutPreset::all().iter().map(|&preset| {
+                        let active = custom_lut.is_none() && current_lut == preset;
+                        pill_button(
+                            format!("lut-{}", preset.display_name()),
+                            preset.display_name(),
+                            active,
+                            false,
+                            focus.as_deref_mut(),
+                            move |_window, _cx| push_effect(SideEffect::SetLutFilter(preset)),
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(Space::SM))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .font(Fonts::sans())
+                            .text_size(px(Type::XS))
+                            .text_color(Text::MUTED)
+                            .child("LUT strength"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font(numeric_font(Fonts::MONO))
+                            .text_size(px(Type::XS))
+                            .text_color(if lut_active {
+                                Text::PRIMARY
+                            } else {
+                                Text::MUTED
+                            })
+                            .child(format!("{lut_strength_pct}%")),
+                    ),
+            )
+            .child(
+                Slider::new("slider-lut-strength", lut_strength, 0.0, 1.0)
+                    .step(0.05)
+                    .disabled(!lut_active)
+                    .focus_with(focus.as_deref_mut(), "slider-lut-strength")
+                    .on_change(|amt, _window, _cx| {
+                        push_effect(SideEffect::SetLutStrength(amt.clamp(0.0, 1.0)))
+                    }),
+            )
+            .child(lut_actions)
+            .into_any_element(),
+        Some("Applies 3D LUT color grading to both Preview & Virtual Camera.".into()),
+    );
+    children.push(section("Color & Look", vec![lut_selector]));
+
     // --- Single Collapsible Experimental (Labs) Card (collapsed by default) ---
-    let lut_active = state.settings.lut_preset != phonecam_media::LutPreset::None
-        || state.settings.custom_lut_name.is_some();
     let active_labs_count = [
         state.settings.auto_framing,
         state.settings.hand_gestures,
         state.settings.portrait_blur,
-        lut_active,
-        state.settings.stream_audio,
     ]
     .into_iter()
     .filter(|&x| x)
@@ -3810,122 +4016,6 @@ pub fn capture_panel_with_ui(
     let mut labs_children: Vec<AnyElement> = vec![labs_header.into_any_element()];
 
     if ui.labs_expanded {
-        let current_lut = state.settings.lut_preset;
-        let lut_strength = state.settings.lut_strength.clamp(0.0, 1.0);
-        let lut_strength_pct = (lut_strength * 100.0).round() as u32;
-        let custom_lut = state
-            .settings
-            .custom_lut_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let lut_hint: SharedString = match custom_lut {
-            Some(name) => format!("{name} · {lut_strength_pct}%").into(),
-            None if current_lut != phonecam_media::LutPreset::None => {
-                format!("{} · {lut_strength_pct}%", current_lut.display_name()).into()
-            }
-            None => current_lut.display_name().into(),
-        };
-
-        let mut lut_actions = div()
-            .w_full()
-            .min_w(px(0.0))
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(Space::SM))
-            .child(
-                Button::new("Load .cube LUT")
-                    .id("labs-load-cube-lut")
-                    .focus_with(focus.as_deref_mut(), "labs-load-cube-lut")
-                    .on_click(|_window, _cx| push_effect(SideEffect::LoadCustomLut)),
-            );
-        if let Some(name) = custom_lut {
-            lut_actions = lut_actions
-                .child(chip_truncated(name.to_string(), Tone::Accent, 168.0))
-                .child(
-                    Button::ghost("Clear")
-                        .id("labs-clear-cube-lut")
-                        .focus_with(focus.as_deref_mut(), "labs-clear-cube-lut")
-                        .on_click(|_window, _cx| push_effect(SideEffect::ClearCustomLut)),
-                );
-        }
-
-        let lut_selector = crate::views::widgets::field(
-            "Color LUT Filter",
-            Some(lut_hint),
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(Space::SM))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(Space::SM))
-                        .children(phonecam_media::LutPreset::all().iter().map(|&preset| {
-                            let active = custom_lut.is_none() && current_lut == preset;
-                            pill_button(
-                                format!("lut-{}", preset.display_name()),
-                                preset.display_name(),
-                                active,
-                                false,
-                                focus.as_deref_mut(),
-                                move |_window, _cx| push_effect(SideEffect::SetLutFilter(preset)),
-                            )
-                        })),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(Space::SM))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .font(Fonts::sans())
-                                .text_size(px(Type::XS))
-                                .text_color(Text::MUTED)
-                                .child("LUT strength"),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font(numeric_font(Fonts::MONO))
-                                .text_size(px(Type::XS))
-                                .text_color(if lut_active {
-                                    Text::PRIMARY
-                                } else {
-                                    Text::MUTED
-                                })
-                                .child(format!("{lut_strength_pct}%")),
-                        ),
-                )
-                .child(
-                    Slider::new("slider-lut-strength", lut_strength, 0.0, 1.0)
-                        .step(0.05)
-                        .disabled(!lut_active)
-                        .focus_with(focus.as_deref_mut(), "slider-lut-strength")
-                        .on_change(|amt, _window, _cx| {
-                            push_effect(SideEffect::SetLutStrength(amt.clamp(0.0, 1.0)))
-                        }),
-                )
-                .child(lut_actions)
-                .into_any_element(),
-            Some("Applies 3D LUT color grading to both Preview & Virtual Camera.".into()),
-        );
-
         let blur_enabled = state.settings.portrait_blur;
         let blur_intensity = state.settings.portrait_blur_intensity.clamp(0.1, 1.0);
         let blur_pct = (blur_intensity * 100.0).round() as u32;
@@ -4148,239 +4238,6 @@ pub fn capture_panel_with_ui(
             ),
         );
 
-        let audio_stream_enabled = state.settings.stream_audio;
-        let audio_level = state.audio_level.clamp(0.0, 1.0);
-        let selected_audio_out = state
-            .settings
-            .audio_output_device
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "monitor_only");
-        let audio_out_label: SharedString = match selected_audio_out {
-            None => "Monitor only".into(),
-            Some("default") => "Windows default".into(),
-            Some(dev) => dev.to_string().into(),
-        };
-        let sync_offset_ms = state.audio_sync_offset_ms;
-        // Same cable-name patterns used for the device rows below.
-        let looks_like_cable = |name: &str| {
-            let lower = name.to_ascii_lowercase();
-            lower.contains("cable input")
-                || lower.contains("vb-audio")
-                || lower.contains("vb-cable")
-                || lower.contains("virtual audio")
-                || lower.contains("voicemeeter")
-        };
-        let virtual_cable_detected = selected_audio_out.is_some_and(looks_like_cable)
-            || state
-                .available_audio_devices
-                .iter()
-                .any(|dev| looks_like_cable(dev));
-
-        let mut audio_content = div()
-            .w_full()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(Space::SM))
-            .child(
-                Toggle::new("Audio Monitor & Output", audio_stream_enabled)
-                    .id("labs-audio-monitor")
-                    .focus_with(focus.as_deref_mut(), "labs-audio-monitor")
-                    .detail(Some(if audio_stream_enabled {
-                        if selected_audio_out.is_some() {
-                            "Streaming & Playing"
-                        } else {
-                            "Monitoring (VU only)"
-                        }
-                    } else {
-                        "Off"
-                    }))
-                    .on_change(|enabled, _window, _cx| {
-                        push_effect(SideEffect::SetAudioStream(enabled))
-                    })
-                    .into_element(),
-            );
-        if audio_stream_enabled {
-            audio_content = audio_content.child(audio_vu_row(audio_level, true, "Input level"));
-            let sync_label = match sync_offset_ms {
-                Some(ms) => format!("{ms:+} ms"),
-                None => "— ms".to_string(),
-            };
-            audio_content = audio_content.child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(Space::SM))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .font(Fonts::sans())
-                            .text_size(px(Type::TWO_XS))
-                            .text_color(Text::MUTED)
-                            .child("A/V arrival skew on this PC"),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .font(numeric_font(Fonts::MONO))
-                            .text_size(px(Type::TWO_XS))
-                            .text_color(Text::PRIMARY)
-                            .child(sync_label),
-                    ),
-            );
-        }
-        if virtual_cable_detected {
-            audio_content = audio_content.child(
-                div()
-                    .w_full()
-                    .rounded(px(Radius::SM))
-                    .bg(SHELL.recessed)
-                    .border_1()
-                    .border_color(SHELL.border.alpha(0.5))
-                    .px(px(Space::SM))
-                    .py(px(Space::XS))
-                    .child(
-                        div()
-                            .font(Fonts::sans())
-                            .text_size(px(Type::XS))
-                            .text_color(Text::PRIMARY)
-                            .child("Kabel virtual terdeteksi"),
-                    ),
-            );
-        }
-        audio_content = audio_content.child(prose(
-            "Use a virtual microphone in Zoom, Discord or OBS in three steps: \
-             1. Install a virtual audio cable (e.g. VB-CABLE or Voicemeeter). \
-             2. Point PhoneCam's audio output at that cable's input in the picker below. \
-             3. Select that cable's output as the microphone in Zoom/Discord/OBS. \
-             PhoneCam itself does not install any driver. \
-             A positive arrival skew means audio arrives after video on this PC; \
-             network jitter is included and smoothed by the estimator.",
-        ));
-
-        let mut device_rows = div()
-            .w_full()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(Space::XS))
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(Space::XS))
-                    .child(pill_button_compact(
-                        "audio-out-monitor-only",
-                        "Monitor only (VU meter)",
-                        selected_audio_out.is_none(),
-                        false,
-                        focus.as_deref_mut(),
-                        move |_window, _cx| push_effect(SideEffect::SetAudioOutputDevice(None)),
-                    ))
-                    .child(pill_button_compact(
-                        "audio-out-default",
-                        "Windows default",
-                        selected_audio_out == Some("default"),
-                        false,
-                        focus.as_deref_mut(),
-                        move |_window, _cx| {
-                            push_effect(SideEffect::SetAudioOutputDevice(Some("default".into())))
-                        },
-                    )),
-            );
-
-        for (idx, dev_name) in state.available_audio_devices.iter().enumerate() {
-            let is_selected = selected_audio_out == Some(dev_name.as_str());
-            let is_vbcable = looks_like_cable(dev_name);
-            let dev_clone = dev_name.clone();
-            let dev_key_clone = dev_name.clone();
-            let row_key = format!("audio-out-dev-{idx}");
-            let label = if is_vbcable {
-                format!("{dev_name} [Virtual Cable]")
-            } else {
-                dev_name.clone()
-            };
-            let mut dev_el = div()
-                .id(gpui::ElementId::Name(SharedString::from(row_key.clone())))
-                .key_context("Control")
-                .w_full()
-                .min_w(px(0.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(Space::SM))
-                .rounded(px(Radius::MD))
-                .border_1()
-                .border_color(if is_selected {
-                    Accent::DEFAULT
-                } else {
-                    SHELL.control_border
-                })
-                .bg(SHELL.control)
-                .px(px(Space::MD))
-                .py(px(Space::XS))
-                .cursor_pointer()
-                .hover(|s| s.border_color(Accent::HOVER).bg(SHELL.hover))
-                .focus(|s| s.border_color(Accent::HOVER))
-                .child(
-                    div()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .font(Fonts::sans())
-                        .text_size(px(Type::XS))
-                        .font_weight(if is_selected {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::MEDIUM
-                        })
-                        .text_color(if is_selected {
-                            Accent::HOVER
-                        } else {
-                            Text::PRIMARY
-                        })
-                        .child(label),
-                )
-                .on_click(move |_event, _window, _cx| {
-                    push_effect(SideEffect::SetAudioOutputDevice(Some(dev_clone.clone())))
-                })
-                .on_key_down(move |ev, _window, cx| {
-                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                        push_effect(SideEffect::SetAudioOutputDevice(Some(
-                            dev_key_clone.clone(),
-                        )));
-                        cx.stop_propagation();
-                    }
-                });
-            if let Some(ctx) = focus.as_deref_mut() {
-                let (handle, tab_idx) = ctx.acquire(&row_key);
-                dev_el = dev_el.track_focus(&handle).tab_index(tab_idx);
-            }
-            device_rows = device_rows.child(dev_el);
-        }
-
-        audio_content = audio_content.child(device_rows);
-
-        let audio_element = crate::views::widgets::field(
-            "Audio Monitor & Output",
-            Some(if audio_stream_enabled {
-                audio_out_label
-            } else {
-                "Off".into()
-            }),
-            audio_content.into_any_element(),
-            Some("Routes phone audio to VB-Audio Virtual Cable or a Windows playback device, or stays Monitor only to prevent speaker feedback. Native kernel virtual mic driver is still Roadmap.".into()),
-        );
-
         let hand_gestures_element = hand_gesture_guide_card_with_ui(
             state,
             ui.gesture_ref_expanded,
@@ -4389,17 +4246,15 @@ pub fn capture_panel_with_ui(
         );
 
         labs_children.push(prose(
-            "Applies to Preview & Virtual Camera (100% local processing). Audio Monitor & Output can optionally route to a Windows playback device or VB-Audio Virtual Cable.",
+            "Applies to Preview & Virtual Camera (100% local processing).",
         ));
         labs_children.push(auto_framing_element);
         labs_children.push(guides_element);
         labs_children.push(blur_element);
-        labs_children.push(lut_selector);
         labs_children.push(hand_gestures_element);
-        labs_children.push(audio_element);
     } else {
         labs_children.push(prose(
-            "Auto-Framing, Portrait Bokeh, 3D Color LUTs, Hand Gestures, and Audio Monitor & Output (applies to Preview & Virtual Camera).",
+            "Auto-Framing, Portrait Bokeh, and Hand Gestures (applies to Preview & Virtual Camera).",
         ));
     }
 
@@ -4851,6 +4706,236 @@ pub fn publish_panel_with_focus(
         status_rows.push(key_value("Driver backend", backend.to_string(), false));
     }
 
+    // --- Audio Stream & VU Meter surfaced directly on Output tab ---
+    let audio_stream_enabled = state.settings.stream_audio;
+    let audio_level = state.audio_level.clamp(0.0, 1.0);
+    let selected_audio_out = state
+        .settings
+        .audio_output_device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "monitor_only");
+    let audio_out_label: SharedString = match selected_audio_out {
+        None => "Monitor only".into(),
+        Some("default") => "Windows default".into(),
+        Some(dev) => dev.to_string().into(),
+    };
+    let sync_offset_ms = state.audio_sync_offset_ms;
+    let looks_like_cable = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("cable input")
+            || lower.contains("vb-audio")
+            || lower.contains("vb-cable")
+            || lower.contains("virtual audio")
+            || lower.contains("voicemeeter")
+    };
+    let virtual_cable_detected = selected_audio_out.is_some_and(looks_like_cable)
+        || state
+            .available_audio_devices
+            .iter()
+            .any(|dev| looks_like_cable(dev));
+
+    let mut audio_content = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(Space::SM))
+        .child(
+            Toggle::new("Audio Monitor & Output", audio_stream_enabled)
+                .id("labs-audio-monitor")
+                .focus_with(focus.as_deref_mut(), "labs-audio-monitor")
+                .detail(Some(if audio_stream_enabled {
+                    if selected_audio_out.is_some() {
+                        "Streaming & Playing"
+                    } else {
+                        "Monitoring (VU only)"
+                    }
+                } else {
+                    "Off"
+                }))
+                .on_change(|enabled, _window, _cx| push_effect(SideEffect::SetAudioStream(enabled)))
+                .into_element(),
+        );
+    if audio_stream_enabled {
+        audio_content = audio_content.child(audio_vu_row(audio_level, true, "Input level"));
+        let sync_label = match sync_offset_ms {
+            Some(ms) => format!("{ms:+} ms"),
+            None => "— ms".to_string(),
+        };
+        audio_content = audio_content.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(Space::SM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .font(Fonts::sans())
+                        .text_size(px(Type::TWO_XS))
+                        .text_color(Text::MUTED)
+                        .child("A/V sync offset on this PC"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font(numeric_font(Fonts::MONO))
+                        .text_size(px(Type::TWO_XS))
+                        .text_color(Text::PRIMARY)
+                        .child(sync_label),
+                ),
+        );
+    }
+    if virtual_cable_detected {
+        audio_content = audio_content.child(
+            div()
+                .w_full()
+                .rounded(px(Radius::SM))
+                .bg(SHELL.recessed)
+                .border_1()
+                .border_color(SHELL.border.alpha(0.5))
+                .px(px(Space::SM))
+                .py(px(Space::XS))
+                .child(
+                    div()
+                        .font(Fonts::sans())
+                        .text_size(px(Type::XS))
+                        .text_color(Text::PRIMARY)
+                        .child("Virtual audio cable detected"),
+                ),
+        );
+    }
+    audio_content = audio_content.child(prose(
+        "Use a virtual microphone in Zoom, Discord or OBS in three steps: \
+         1. Install a virtual audio cable (e.g. VB-CABLE or Voicemeeter). \
+         2. Point PhoneCam's audio output at that cable's input in the picker below. \
+         3. Select that cable's output as the microphone in Zoom/Discord/OBS. \
+         PhoneCam itself does not install any driver.",
+    ));
+
+    let mut device_rows = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(Space::XS))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(Space::XS))
+                .child(pill_button_compact(
+                    "audio-out-monitor-only",
+                    "Monitor only (VU meter)",
+                    selected_audio_out.is_none(),
+                    false,
+                    focus.as_deref_mut(),
+                    move |_window, _cx| push_effect(SideEffect::SetAudioOutputDevice(None)),
+                ))
+                .child(pill_button_compact(
+                    "audio-out-default",
+                    "Windows default",
+                    selected_audio_out == Some("default"),
+                    false,
+                    focus.as_deref_mut(),
+                    move |_window, _cx| {
+                        push_effect(SideEffect::SetAudioOutputDevice(Some("default".into())))
+                    },
+                )),
+        );
+
+    for (idx, dev_name) in state.available_audio_devices.iter().enumerate() {
+        let is_selected = selected_audio_out == Some(dev_name.as_str());
+        let is_vbcable = looks_like_cable(dev_name);
+        let dev_clone = dev_name.clone();
+        let dev_key_clone = dev_name.clone();
+        let row_key = format!("audio-out-dev-{idx}");
+        let label = if is_vbcable {
+            format!("{dev_name} [Virtual Cable]")
+        } else {
+            dev_name.clone()
+        };
+        let mut dev_el = div()
+            .id(gpui::ElementId::Name(SharedString::from(row_key.clone())))
+            .key_context("Control")
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(Space::SM))
+            .rounded(px(Radius::MD))
+            .border_1()
+            .border_color(if is_selected {
+                Accent::DEFAULT
+            } else {
+                SHELL.control_border
+            })
+            .bg(SHELL.control)
+            .px(px(Space::MD))
+            .py(px(Space::XS))
+            .cursor_pointer()
+            .hover(|s| s.border_color(Accent::HOVER).bg(SHELL.hover))
+            .focus(|s| s.border_color(Accent::HOVER))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .font(Fonts::sans())
+                    .text_size(px(Type::XS))
+                    .font_weight(if is_selected {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if is_selected {
+                        Accent::HOVER
+                    } else {
+                        Text::PRIMARY
+                    })
+                    .child(label),
+            )
+            .on_click(move |_event, _window, _cx| {
+                push_effect(SideEffect::SetAudioOutputDevice(Some(dev_clone.clone())))
+            })
+            .on_key_down(move |ev, _window, cx| {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    push_effect(SideEffect::SetAudioOutputDevice(Some(
+                        dev_key_clone.clone(),
+                    )));
+                    cx.stop_propagation();
+                }
+            });
+        if let Some(ctx) = focus.as_deref_mut() {
+            let (handle, tab_idx) = ctx.acquire(&row_key);
+            dev_el = dev_el.track_focus(&handle).tab_index(tab_idx);
+        }
+        device_rows = device_rows.child(dev_el);
+    }
+
+    audio_content = audio_content.child(device_rows);
+
+    let audio_element = crate::views::widgets::field(
+        "Audio Monitor & Output",
+        Some(if audio_stream_enabled {
+            audio_out_label
+        } else {
+            "Off".into()
+        }),
+        audio_content.into_any_element(),
+        Some("Routes phone audio to VB-Audio Virtual Cable or a Windows playback device, or stays Monitor only to prevent speaker feedback. Native kernel virtual mic driver is still Roadmap.".into()),
+    );
+    children.push(section("Audio & Virtual Mic", vec![audio_element]));
+
     children.push(section("Right now", status_rows));
 
     panel.children(children).into_element()
@@ -4964,21 +5049,21 @@ pub fn diagnostics_panel_with_ui(
         diag_rows.push(prose(status.clone()));
     } else {
         diag_rows.push(prose(
-            "Belum diuji. Uji untuk membuktikan framebus kamera virtual bisa dibaca balik.",
+            "Not tested yet. Run a check to verify the virtual camera framebus can be read back.",
         ));
     }
     if let Some(detail) = &state.vcam_diagnostic_detail {
         diag_rows.push(prose(detail.clone()));
     }
     if let Some(at_ms) = state.vcam_diagnostic_at_ms {
-        diag_rows.push(prose(format!("Terakhir diuji: {}", format_log_time(at_ms))));
+        diag_rows.push(prose(format!("Last tested: {}", format_log_time(at_ms))));
     }
     let diag_body = div()
         .flex()
         .flex_col()
         .gap(px(10.0))
         .child(
-            Button::new("Uji Sekarang")
+            Button::new("Test Now")
                 .id("diag-vcam-test")
                 .focus_with(focus.as_deref_mut(), "diag-vcam-test")
                 .full_width()
@@ -4986,7 +5071,7 @@ pub fn diagnostics_panel_with_ui(
         )
         .children(diag_rows)
         .into_any_element();
-    children.push(section("Diagnosa Kamera Virtual", vec![diag_body]));
+    children.push(section("Virtual Camera Diagnostics", vec![diag_body]));
 
     // 3. Structured System & Device Info Cards
     let device = state.core.as_ref().and_then(|c| c.device.as_ref());

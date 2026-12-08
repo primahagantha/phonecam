@@ -764,11 +764,11 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-        GetCursorPos, GetSystemMetrics, LoadIconW, LoadImageW, RegisterClassW, SetForegroundWindow,
-        ShowWindow, TrackPopupMenu, HICON, IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, LR_SHARED,
-        MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SM_CXSMICON, SM_CYSMICON, SW_SHOW,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU,
-        WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+        DestroyWindow, GetCursorPos, GetSystemMetrics, LoadIconW, LoadImageW, RegisterClassW,
+        SetForegroundWindow, ShowWindow, TrackPopupMenu, HICON, IDI_APPLICATION, IMAGE_ICON,
+        LR_LOADFROMFILE, LR_SHARED, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SM_CXSMICON,
+        SM_CYSMICON, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
     };
 
     /// The message the tray posts when its icon is clicked.
@@ -1100,6 +1100,12 @@ mod imp {
             if let Some(icon) = self.owned_icon.take() {
                 // SAFETY: `icon` was loaded by `LoadImageW` and has not been destroyed yet.
                 let _ = unsafe { DestroyIcon(icon) };
+            }
+            if !self.hwnd.is_invalid() {
+                // SAFETY: `self.hwnd` is the message-only window created by
+                // `create_message_window` and owned exclusively by this `Tray`.
+                let _ = unsafe { DestroyWindow(self.hwnd) };
+                self.hwnd = HWND::default();
             }
         }
     }

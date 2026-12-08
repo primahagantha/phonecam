@@ -14,6 +14,20 @@ pub const RING_SLOTS: usize = 8;
 /// Byte capacity of each pre-allocated PCM slot (matches `run_audio` read buffer).
 pub const SLOT_CAPACITY_BYTES: usize = 4096;
 
+/// Target A/V skew deadband in microseconds (±25 ms). Inside this window audio
+/// passes through bit-exact with no sample slip or drop.
+pub const SYNC_DEADBAND_US: i64 = 25_000;
+
+/// Sample slip/drop stride when skew exceeds `SYNC_DEADBAND_US` (~1.56% rate nudge).
+const SLIP_STRIDE_SAMPLES: usize = 64;
+
+/// If audio lags behind video by more than this (150 ms), snap-drop excess stale
+/// samples from the packet rather than slowly slipping over several seconds.
+const HARD_DROP_THRESHOLD_US: i64 = 150_000;
+
+/// Maximum microsecond compensation accumulated in `AvSyncBuffer`.
+const MAX_COMPENSATION_US: i64 = 1_000_000;
+
 /// Returns `true` if `name` looks like a virtual audio cable / loopback input
 /// device (e.g. VB-Audio Virtual Cable `"CABLE Input"`).
 pub fn is_virtual_audio_cable(name: &str) -> bool {
@@ -103,6 +117,156 @@ impl SyncEstimator {
     pub fn reset(&mut self) {
         self.ema_us_q8 = 0;
         self.seeded = false;
+    }
+}
+
+/// Zero-allocation jitter & drift A/V sync buffer using [`SyncEstimator`] and
+/// adaptive sample slip/drop to hold A/V skew within ±25 ms (`SYNC_DEADBAND_US`).
+///
+/// Pre-allocates its output scratch buffer once at construction so steady-state
+/// audio processing performs zero heap allocations.
+pub struct AvSyncBuffer {
+    estimator: SyncEstimator,
+    sample_rate: u32,
+    sample_us: i64,
+    compensation_us: i64,
+    sample_counter: usize,
+    last_sample: i16,
+    scratch: Vec<u8>,
+}
+
+impl AvSyncBuffer {
+    pub fn new(sample_rate: u32) -> Self {
+        let rate = if sample_rate == 0 {
+            48_000
+        } else {
+            sample_rate
+        };
+        Self {
+            estimator: SyncEstimator::new(),
+            sample_rate: rate,
+            sample_us: (1_000_000_i64 / i64::from(rate)).max(1),
+            compensation_us: 0,
+            sample_counter: 0,
+            last_sample: 0,
+            scratch: Vec::with_capacity(SLOT_CAPACITY_BYTES * 2),
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let rate = if sample_rate == 0 {
+            48_000
+        } else {
+            sample_rate
+        };
+        if rate != self.sample_rate {
+            self.sample_rate = rate;
+            self.sample_us = (1_000_000_i64 / i64::from(rate)).max(1);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.estimator.reset();
+        self.compensation_us = 0;
+        self.sample_counter = 0;
+        self.last_sample = 0;
+        self.scratch.clear();
+    }
+
+    /// Current smoothed A/V offset in milliseconds (positive = audio behind video).
+    pub fn offset_ms(&self) -> Option<i32> {
+        self.estimator.offset_ms()
+    }
+
+    /// Processes an incoming 16-bit LE mono PCM packet aligned against `video_pts_us`
+    /// and `audio_pts_us` (in the same monotonic microsecond clock domain).
+    ///
+    /// Returns a slice of adjusted 16-bit LE mono PCM bytes backed by `self.scratch`
+    /// (zero allocations) and the updated smoothed A/V offset in milliseconds.
+    pub fn process(
+        &mut self,
+        pcm: &[u8],
+        video_pts_us: Option<i64>,
+        audio_pts_us: Option<i64>,
+        discontinuity: bool,
+    ) -> (&[u8], Option<i32>) {
+        if discontinuity {
+            self.reset();
+        }
+
+        self.scratch.clear();
+        let aligned_len = pcm.len() & !1;
+        if aligned_len == 0 {
+            return (&self.scratch, self.estimator.offset_ms());
+        }
+
+        let Some((v_pts, a_pts)) = video_pts_us.zip(audio_pts_us) else {
+            self.scratch.extend_from_slice(&pcm[..aligned_len]);
+            return (&self.scratch, self.estimator.offset_ms());
+        };
+
+        let effective_audio_pts = a_pts.saturating_add(self.compensation_us);
+        let offset_ms = self.estimator.push(v_pts, effective_audio_pts);
+        let skew_us = i64::from(offset_ms) * 1000;
+
+        if skew_us.abs() <= SYNC_DEADBAND_US {
+            // Inside ±25 ms deadband: bit-exact passthrough.
+            let last_idx = aligned_len - 2;
+            self.last_sample = i16::from_le_bytes([pcm[last_idx], pcm[last_idx + 1]]);
+            self.scratch.extend_from_slice(&pcm[..aligned_len]);
+            return (&self.scratch, Some(offset_ms));
+        }
+
+        if skew_us > HARD_DROP_THRESHOLD_US {
+            // Severe audio lag (>150 ms): drop half of the packet cleanly to snap back quickly.
+            let sample_count = aligned_len / 2;
+            let drop_samples = (sample_count / 2).max(1);
+            let keep_start = drop_samples * 2;
+            self.compensation_us = self
+                .compensation_us
+                .saturating_add((drop_samples as i64) * self.sample_us)
+                .clamp(-MAX_COMPENSATION_US, MAX_COMPENSATION_US);
+            self.scratch
+                .extend_from_slice(&pcm[keep_start..aligned_len]);
+            if self.scratch.len() >= 2 {
+                let last_idx = self.scratch.len() - 2;
+                self.last_sample =
+                    i16::from_le_bytes([self.scratch[last_idx], self.scratch[last_idx + 1]]);
+            }
+            return (&self.scratch, Some(offset_ms));
+        }
+
+        // Smooth adaptive sample slip/drop (1 sample per SLIP_STRIDE_SAMPLES).
+        let drop_mode = skew_us > SYNC_DEADBAND_US;
+        for pair in pcm[..aligned_len].as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes([pair[0], pair[1]]);
+            self.sample_counter = self.sample_counter.wrapping_add(1);
+            let at_slip_point = self.sample_counter % SLIP_STRIDE_SAMPLES == 0;
+
+            if drop_mode && at_slip_point {
+                self.compensation_us = self
+                    .compensation_us
+                    .saturating_add(self.sample_us)
+                    .clamp(-MAX_COMPENSATION_US, MAX_COMPENSATION_US);
+                self.last_sample = sample;
+                continue;
+            }
+
+            if !drop_mode && at_slip_point {
+                // Insert linearly interpolated sample to gently slow playback without clicks.
+                let interp = ((i32::from(self.last_sample) + i32::from(sample)) / 2) as i16;
+                self.scratch.extend_from_slice(&interp.to_le_bytes());
+                self.compensation_us = self
+                    .compensation_us
+                    .saturating_sub(self.sample_us)
+                    .clamp(-MAX_COMPENSATION_US, MAX_COMPENSATION_US);
+            }
+
+            self.scratch.extend_from_slice(pair);
+            self.last_sample = sample;
+        }
+
+        (&self.scratch, Some(offset_ms))
     }
 }
 
@@ -322,6 +486,21 @@ mod platform {
             &self.device_name
         }
 
+        /// Approximate microseconds of audio currently queued in WinMM `WAVEHDR` buffers.
+        pub fn queued_duration_us(&self) -> i64 {
+            let queued_bytes: usize = self
+                .slots
+                .iter()
+                .filter(|s| s.in_flight && !s.is_done())
+                .map(|s| {
+                    // SAFETY: `s.hdr` is a valid heap-allocated `WAVEHDR` (`#[repr(C, packed(1))]`).
+                    unsafe { std::ptr::addr_of!(s.hdr.dwBufferLength).read_unaligned() as usize }
+                })
+                .sum();
+            let samples = (queued_bytes / 2) as i64;
+            samples.saturating_mul(1_000_000) / i64::from(self.sample_rate.max(1))
+        }
+
         /// Stops playback, unprepares all pre-prepared `WAVEHDR` buffers once, and closes `hwo`.
         pub fn close(&mut self) {
             if !self.hwo.is_invalid() {
@@ -450,6 +629,10 @@ mod platform {
 
         pub fn device_name(&self) -> &str {
             &self.device_name
+        }
+
+        pub fn queued_duration_us(&self) -> i64 {
+            0
         }
 
         pub fn write_pcm(&mut self, _pcm: &[u8]) -> Result<(), String> {
@@ -595,5 +778,55 @@ mod tests {
     fn opening_nonexistent_device_returns_clean_error() {
         let res = WaveOutPlayer::open("__NonExistent_PhoneCam_Audio_Device__", 48_000);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn av_sync_buffer_passthrough_within_deadband_and_converges_skew() {
+        // 1. Inside ±25 ms deadband: output is bit-exact.
+        let mut buf = AvSyncBuffer::new(48_000);
+        let mut pcm = Vec::with_capacity(2048);
+        for i in 0..1024_i16 {
+            pcm.extend_from_slice(&(i.wrapping_mul(17)).to_le_bytes());
+        }
+        let (out, offset) = buf.process(&pcm, Some(1_010_000), Some(1_000_000), false);
+        assert_eq!(out, pcm.as_slice());
+        assert_eq!(offset, Some(10));
+
+        // 2. Sustained +60 ms lag (audio behind video): adaptive drop brings skew within ±25 ms.
+        let mut lag_buf = AvSyncBuffer::new(48_000);
+        let mut v_pts = 1_060_000_i64;
+        let mut a_pts = 1_000_000_i64;
+        let mut last_offset = 60;
+        for _ in 0..250 {
+            let (out_slice, off) = lag_buf.process(&pcm, Some(v_pts), Some(a_pts), false);
+            assert!(out_slice.len() <= pcm.len());
+            last_offset = off.unwrap();
+            v_pts += 21_333;
+            a_pts += 21_333;
+        }
+        assert!(
+            last_offset.abs() <= 25,
+            "lag skew should converge within ±25 ms, got {last_offset} ms"
+        );
+
+        // 3. Sustained -60 ms lead (audio ahead of video): adaptive slip brings skew within ±25 ms.
+        let mut lead_buf = AvSyncBuffer::new(48_000);
+        v_pts = 1_000_000;
+        a_pts = 1_060_000;
+        for _ in 0..250 {
+            let (out_slice, off) = lead_buf.process(&pcm, Some(v_pts), Some(a_pts), false);
+            assert!(out_slice.len() >= pcm.len());
+            last_offset = off.unwrap();
+            v_pts += 21_333;
+            a_pts += 21_333;
+        }
+        assert!(
+            last_offset.abs() <= 25,
+            "lead skew should converge within ±25 ms, got {last_offset} ms"
+        );
+
+        // 4. Discontinuity resets compensation & estimator.
+        let (_, reset_off) = lead_buf.process(&pcm, Some(5_000_000), Some(5_000_000), true);
+        assert_eq!(reset_off, Some(0));
     }
 }

@@ -397,6 +397,7 @@ HRESULT PhoneCamMediaStream::Start() {
   lastDeliveredFrameIndex_ = 0;
   lastDeliveredLive_ = false;
   ptsAnchored_ = false;
+  stalenessTracker_.Reset();
   if (stopEvent_) ResetEvent(stopEvent_);
   return eventQueue_->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, nullptr);
 }
@@ -455,9 +456,13 @@ HRESULT PhoneCamMediaStream::DeliverFrame(IUnknown* pToken) {
       const bool readOk = frameReader_.Read(&shmBuffer_, &snap);
       lastReadOk_ = readOk;
       lastSnapshot_ = snap;
-      if (readOk && snap.state == phonecam::shm::FrameState::kLive &&
+      const bool stateLive =
+          readOk && snap.state == phonecam::shm::FrameState::kLive &&
           snap.width > 0 && snap.height > 0 &&
-          snap.width <= 7680u && snap.height <= 4320u) {
+          snap.width <= 7680u && snap.height <= 4320u;
+      const bool withinFreshnessWindow = stalenessTracker_.Update(
+          stateLive, snap.frameIndex, snap.ptsUs, GetTickCount64());
+      if (stateLive && withinFreshnessWindow) {
         // The frame's own presentation time, so the sample can be stamped with
         // it rather than with the moment the consumer happened to ask.
         deliveredPtsUs_ = snap.ptsUs;
@@ -549,12 +554,13 @@ HRESULT PhoneCamMediaStream::DeliverFrame(IUnknown* pToken) {
       // different fixes. One line with the numbers separates them.
       char detail[256];
       std::snprintf(detail, sizeof(detail),
-                    "no live frame (buffer %s, read %s, %ux%u, state %u, capacity %u)",
+                    "no live frame (buffer %s, read %s, %ux%u, state %u, stale %s, capacity %u)",
                     shmOpened_ ? "open" : "unavailable",
                     lastReadOk_ ? "ok" : "failed",
                     static_cast<unsigned>(lastSnapshot_.width),
                     static_cast<unsigned>(lastSnapshot_.height),
                     static_cast<unsigned>(lastSnapshot_.state),
+                    stalenessTracker_.IsStale() ? "yes" : "no",
                     static_cast<unsigned>(frameReader_.MappedCapacity()));
       VcamLog(detail);
     }

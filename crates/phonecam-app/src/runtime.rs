@@ -76,6 +76,72 @@ fn u8_to_lut(v: u8) -> phonecam_media::LutPreset {
     }
 }
 
+/// Pre-allocated video ingest buffer size (1 MiB, handles 4K30/1080p60 IDR frames without realloc).
+const VIDEO_INGEST_BUF_CAPACITY: usize = 1_048_576;
+
+/// 20-byte big-endian `PCMA` audio packet header (v1.6.0 wire spec).
+const AUDIO_MAGIC_BYTES: [u8; 4] = *b"PCMA";
+const AUDIO_HEADER_SIZE: usize = 20;
+const MAX_AUDIO_PAYLOAD: usize = 65_536;
+const AUDIO_FLAG_DISCONTINUITY: u8 = 0x02;
+/// Minimum interval (ms) between emergency thermal step-downs in manual quality mode.
+const MANUAL_THERMAL_COOLDOWN_MS: i64 = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedAudioHeader {
+    flags: u8,
+    channels: u8,
+    pts_us: u64,
+    payload_len: usize,
+}
+
+fn parse_audio_packet_header(header: &[u8; AUDIO_HEADER_SIZE]) -> Option<ParsedAudioHeader> {
+    if header[0..4] != AUDIO_MAGIC_BYTES {
+        return None;
+    }
+    let flags = header[4];
+    let channels = header[5];
+    let pts_us = u64::from_be_bytes([
+        header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+        header[15],
+    ]);
+    let payload_len = u32::from_be_bytes([header[16], header[17], header[18], header[19]]) as usize;
+    if payload_len > MAX_AUDIO_PAYLOAD {
+        return None;
+    }
+    Some(ParsedAudioHeader {
+        flags,
+        channels,
+        pts_us,
+        payload_len,
+    })
+}
+
+/// Reads the remainder of a 20B `PCMA` audio packet whose first 4 magic bytes are
+/// already known to match `b"PCMA"`, storing the PCM payload into `payload_buf`
+/// without heap allocation. Returns `None` on timeout/EOF/corruption.
+fn read_framed_audio_packet_after_magic(
+    conn: &Connection,
+    first_4: [u8; 4],
+    payload_buf: &mut Vec<u8>,
+) -> Option<ParsedAudioHeader> {
+    let mut header = [0u8; AUDIO_HEADER_SIZE];
+    header[0..4].copy_from_slice(&first_4);
+    match conn.read_exact(&mut header[4..]) {
+        ReadResult::Ok(_) => {}
+        _ => return None,
+    }
+    let parsed = parse_audio_packet_header(&header)?;
+    payload_buf.resize(parsed.payload_len, 0);
+    if parsed.payload_len > 0 {
+        match conn.read_exact(payload_buf) {
+            ReadResult::Ok(_) => {}
+            _ => return None,
+        }
+    }
+    Some(parsed)
+}
+
 /// A framed H.264 video packet queued from TCP ingest to the in-process decoder.
 struct IngestPacket {
     flags: VideoFlags,
@@ -371,10 +437,11 @@ pub struct Runtime {
     /// Nonce of the most recently transmitted `Ping` packet, validated on `Pong`.
     last_ping_nonce: AtomicU64,
     /// Desktop-monotonic `now_us()` of the most recent `publish_planes` call.
-    /// The wire audio format carries no timestamp, so the A/V sync estimator
-    /// is fed desktop arrival times for both streams (same `now_us` epoch):
-    /// this value for video, the audio read instant for audio.
     last_video_publish_us: AtomicI64,
+    /// Phone-clock `pts_us` of the most recently published video frame (0 if unknown).
+    last_video_phone_pts_us: AtomicU64,
+    /// Timestamp (ms) of the last emergency thermal step-down while in Manual mode.
+    last_manual_thermal_step_ms: AtomicI64,
     /// Expiration timestamp (ms) for auto-clearing `state.gesture_action` HUD chip (~2.5s).
     gesture_action_expires_at_ms: AtomicI64,
     /// Whether the desktop window is visible (false when minimized or hidden in tray).
@@ -533,6 +600,8 @@ impl Runtime {
             ping_nonce_seq: AtomicU64::new(0),
             last_ping_nonce: AtomicU64::new(0),
             last_video_publish_us: AtomicI64::new(0),
+            last_video_phone_pts_us: AtomicU64::new(0),
+            last_manual_thermal_step_ms: AtomicI64::new(0),
             gesture_action_expires_at_ms: AtomicI64::new(0),
             window_visible: AtomicBool::new(true),
             has_active_toast: AtomicBool::new(false),
@@ -554,6 +623,17 @@ impl Runtime {
             track_fallback_logged: AtomicBool::new(false),
             forwarding_cache: Mutex::new(None),
         })
+    }
+
+    /// Publishes `FrameState::Disconnected` placeholder slate to the shared-memory
+    /// framebus if a `FrameWriter` is active.
+    pub fn publish_disconnected_slate(&self, reason: &str) {
+        let mut writer = self.writer.lock();
+        if let Some(writer) = writer.as_mut() {
+            if writer.publish_placeholder(reason).is_ok() {
+                self.placeholder_published.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Updates `window_visible` so preview BGRA conversion & mailbox publishing
@@ -1507,7 +1587,7 @@ impl Runtime {
         let (packet_tx, packet_rx) = sync_channel::<IngestPacket>(3);
         let (buf_return_tx, buf_return_rx) = sync_channel::<Vec<u8>>(4);
         for _ in 0..4 {
-            let _ = buf_return_tx.send(Vec::with_capacity(256 * 1024));
+            let _ = buf_return_tx.send(Vec::with_capacity(VIDEO_INGEST_BUF_CAPACITY));
         }
         let decode_queue_len = Arc::new(AtomicI64::new(0));
 
@@ -1524,7 +1604,7 @@ impl Runtime {
                     {
                         let mut packet_buf = buf_return_rx
                             .try_recv()
-                            .unwrap_or_else(|_| Vec::with_capacity(256 * 1024));
+                            .unwrap_or_else(|_| Vec::with_capacity(VIDEO_INGEST_BUF_CAPACITY));
                         let read_started = now_us();
                         let Some((flags, pts, total_len)) =
                             read_video_packet_into(&reader_conn, &mut packet_buf)
@@ -1747,8 +1827,9 @@ impl Runtime {
         }
     }
 
-    /// The audio channel: reads incoming PCM 16-bit audio payloads, calculates
-    /// live VU levels, and optionally plays audio to the configured Windows output device.
+    /// The audio channel: reads incoming `PCMA`-framed (or legacy raw) 16-bit
+    /// LE mono PCM audio payloads, applies jitter/drift A/V sync (`AvSyncBuffer`),
+    /// calculates live VU levels, and optionally plays audio to Windows playback.
     fn run_audio(self: &Arc<Self>, conn: Connection) {
         let audio_gen = self.audio_generation.fetch_add(1, Ordering::SeqCst) + 1;
         conn.set_read_timeout(Some(std::time::Duration::from_millis(500)))
@@ -1756,14 +1837,18 @@ impl Runtime {
         tracing::info!("audio channel opened");
         self.log_info("audio channel connected");
         let mut buf = vec![0u8; 4096];
+        let mut framed_payload = Vec::with_capacity(MAX_AUDIO_PAYLOAD);
         let mut aligned_pcm = Vec::with_capacity(4098);
         let mut leftover: Option<u8> = None;
+        // `None` until first bytes arrive; `Some(true)` = 20B `PCMA` packets; `Some(false)` = legacy raw PCM.
+        let mut framed_mode: Option<bool> = None;
         let mut last_report_ms = 0i64;
         let mut last_published_level: f32 = 0.0;
         let mut last_published_db: f32 = -60.0;
         let mut smoothed_level: f32 = 0.0;
-        // A/V sync estimator state (pure integer EMA, no per-packet allocation).
-        let mut sync_estimator = crate::audio_out::SyncEstimator::new();
+        // Jitter & drift A/V sync buffer (zero per-packet heap allocation, ±25 ms deadband).
+        let initial_rate = self.audio_sample_rate.load(Ordering::Relaxed);
+        let mut av_sync = crate::audio_out::AvSyncBuffer::new(initial_rate);
         let mut last_published_sync_ms: Option<i32> = None;
         let mut last_sync_report_ms: i64 = 0;
         let mut sync_over_logged = false;
@@ -1776,6 +1861,9 @@ impl Runtime {
                 return;
             }
 
+            let sample_rate = self.audio_sample_rate.load(Ordering::Relaxed);
+            av_sync.set_sample_rate(sample_rate);
+
             let current_out_gen = self.audio_out_generation.load(Ordering::Acquire);
             if current_out_gen != active_out_gen {
                 player = None;
@@ -1787,7 +1875,6 @@ impl Runtime {
                     )
                 };
                 if let Some(dev) = target_device {
-                    let sample_rate = self.audio_sample_rate.load(Ordering::Relaxed);
                     match crate::audio_out::WaveOutPlayer::open(&dev, sample_rate) {
                         Ok(p) => {
                             tracing::info!(
@@ -1810,187 +1897,276 @@ impl Runtime {
                 }
             }
 
-            match conn.read_some(&mut buf) {
-                ReadResult::Ok(n) => {
-                    self.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                    let slice = &buf[..n];
-                    if slice.is_empty() {
-                        continue;
-                    }
+            let mut packet_pts_us: Option<u64> = None;
+            let mut packet_discontinuity = false;
+            let mut raw_len: usize = 0;
 
-                    let mut sum_sq: f64 = 0.0;
-                    let mut sample_count = 0usize;
-                    let mut peak: f32 = 0.0;
-
-                    let fast_aligned = leftover.is_none() && (slice.len() & 1) == 0;
-                    if !fast_aligned {
-                        aligned_pcm.clear();
-                    }
-
-                    let mut i = 0;
-                    if let Some(prev) = leftover.take() {
-                        let sample = i16::from_le_bytes([prev, slice[0]]);
-                        let norm = (sample as f32).abs() / 32768.0;
-                        if norm > peak {
-                            peak = norm;
-                        }
-                        sum_sq += (sample as f64) * (sample as f64);
-                        sample_count += 1;
-                        if !fast_aligned {
-                            aligned_pcm.push(prev);
-                            aligned_pcm.push(slice[0]);
-                        }
-                        i = 1;
-                    }
-
-                    while i + 1 < slice.len() {
-                        let sample = i16::from_le_bytes([slice[i], slice[i + 1]]);
-                        let norm = (sample as f32).abs() / 32768.0;
-                        if norm > peak {
-                            peak = norm;
-                        }
-                        sum_sq += (sample as f64) * (sample as f64);
-                        sample_count += 1;
-                        i += 2;
-                    }
-
-                    if !fast_aligned {
-                        // A stitched leading sample (leftover byte + slice[0]) is
-                        // already in aligned_pcm, so body bytes start after it even
-                        // when no further sample follows in this packet.
-                        let body_start = if aligned_pcm.len() >= 2 { 1 } else { 0 };
-                        if i > body_start {
-                            aligned_pcm.extend_from_slice(&slice[body_start..i]);
-                        }
-                    }
-
-                    if i < slice.len() {
-                        leftover = Some(slice[i]);
-                    }
-
-                    if let Some(ref mut p) = player {
-                        let pcm_bytes = if fast_aligned {
-                            slice
-                        } else {
-                            aligned_pcm.as_slice()
-                        };
-                        if !pcm_bytes.is_empty() {
-                            if let Err(err) = p.write_pcm(pcm_bytes) {
-                                tracing::warn!("audio output write failed: {err}");
-                                self.log_error("audio_out_write_failed", &err);
-                                player = None;
+            let got_audio = match framed_mode {
+                Some(true) => {
+                    let mut magic = [0u8; 4];
+                    match conn.read_exact(&mut magic) {
+                        ReadResult::Ok(_) => {
+                            self.bytes_in.fetch_add(4, Ordering::Relaxed);
+                            if magic != AUDIO_MAGIC_BYTES {
+                                tracing::warn!("invalid audio packet magic; closing audio channel");
+                                break;
                             }
-                        }
-                    }
-
-                    if sample_count > 0 {
-                        let rms = ((sum_sq / sample_count as f64).sqrt() / 32768.0) as f32;
-                        let to_dbfs = |amp: f32| -> f32 {
-                            if amp <= 1e-3 {
-                                -60.0
-                            } else {
-                                (20.0 * amp.log10()).clamp(-60.0, 0.0)
-                            }
-                        };
-                        let peak_db = to_dbfs(peak);
-                        let rms_db = to_dbfs(rms);
-                        // Blend true Peak and RMS in dBFS, preserving digital clipping spikes (>= -0.5 dBFS).
-                        let combined_db = if peak >= 0.95 {
-                            peak_db
-                        } else {
-                            (peak_db * 0.65 + rms_db * 0.35).clamp(-60.0, 0.0)
-                        };
-                        let raw_level = if combined_db <= -59.5 {
-                            0.0
-                        } else {
-                            10.0_f32.powf(combined_db / 20.0).clamp(0.0, 1.0)
-                        };
-                        // Fast attack, smooth broadcast release ballistics.
-                        smoothed_level = if raw_level >= smoothed_level {
-                            raw_level
-                        } else {
-                            (smoothed_level * 0.80).max(raw_level)
-                        };
-                        if smoothed_level < 1e-3 {
-                            smoothed_level = 0.0;
-                        }
-                        let meter_db = to_dbfs(smoothed_level);
-                        let now = now_ms();
-                        // Throttle UI VU updates to ~30 Hz (33 ms) with 0.5 dB deadband.
-                        if now.saturating_sub(last_report_ms) >= 33
-                            && ((meter_db - last_published_db).abs() >= 0.5
-                                || (smoothed_level == 0.0 && last_published_level > 0.0))
-                        {
-                            last_report_ms = now;
-                            last_published_level = smoothed_level;
-                            last_published_db = meter_db;
-                            {
-                                let mut state = self.state.lock();
-                                state.audio_level = smoothed_level;
-                            }
-                            self.bump_state_version();
-                        }
-
-                        // Feed the sync estimator with desktop arrival times:
-                        // the audio wire format is raw PCM with no timestamp,
-                        // so both sides use the shared `now_us` epoch (last
-                        // video publish vs. this audio packet's read instant).
-                        let last_video_us = self.last_video_publish_us.load(Ordering::Relaxed);
-                        if last_video_us > 0 {
-                            let offset_ms = sync_estimator.push(last_video_us, now_us());
-                            if offset_ms.abs() > 80 {
-                                if !sync_over_logged {
-                                    sync_over_logged = true;
-                                    tracing::warn!(
-                                        "audio/video sync offset {offset_ms} ms exceeds \
-                                         80 ms (positive = audio behind video)"
-                                    );
+                            let Some(hdr) = read_framed_audio_packet_after_magic(
+                                &conn,
+                                magic,
+                                &mut framed_payload,
+                            ) else {
+                                if conn.is_closed() {
+                                    break;
                                 }
-                            } else {
-                                sync_over_logged = false;
-                            }
-                            // Publish only on a >=5 ms change or at most once
-                            // per second, alongside the VU publish cadence.
-                            let sync_changed = last_published_sync_ms
-                                .is_none_or(|prev| (offset_ms - prev).abs() >= 5);
-                            if sync_changed || now.saturating_sub(last_sync_report_ms) >= 1_000 {
-                                last_sync_report_ms = now;
-                                last_published_sync_ms = Some(offset_ms);
-                                {
-                                    let mut state = self.state.lock();
-                                    state.audio_sync_offset_ms = Some(offset_ms);
-                                }
-                                self.bump_state_version();
-                            }
+                                continue;
+                            };
+                            self.bytes_in.fetch_add(
+                                (AUDIO_HEADER_SIZE - 4 + hdr.payload_len) as u64,
+                                Ordering::Relaxed,
+                            );
+                            packet_pts_us = Some(hdr.pts_us);
+                            packet_discontinuity = (hdr.flags & AUDIO_FLAG_DISCONTINUITY) != 0;
+                            let _ = hdr.channels;
+                            true
                         }
+                        ReadResult::Timeout => false,
+                        ReadResult::Closed => break,
                     }
                 }
-                ReadResult::Timeout => {
-                    let decayed = {
-                        let mut state = self.state.lock();
-                        if state.audio_level > 0.0 {
-                            state.audio_level = (state.audio_level * 0.8).max(0.0);
-                            if state.audio_level < 1e-3 {
-                                state.audio_level = 0.0;
-                            }
-                            smoothed_level = state.audio_level;
-                            last_published_level = state.audio_level;
-                            last_published_db = if state.audio_level <= 1e-3 {
-                                -60.0
+                None => {
+                    // Auto-detect 20B `PCMA` framed stream vs legacy raw PCM on first read.
+                    let mut first4 = [0u8; 4];
+                    match conn.read_exact(&mut first4) {
+                        ReadResult::Ok(_) => {
+                            self.bytes_in.fetch_add(4, Ordering::Relaxed);
+                            if first4 == AUDIO_MAGIC_BYTES {
+                                framed_mode = Some(true);
+                                let Some(hdr) = read_framed_audio_packet_after_magic(
+                                    &conn,
+                                    first4,
+                                    &mut framed_payload,
+                                ) else {
+                                    if conn.is_closed() {
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                self.bytes_in.fetch_add(
+                                    (AUDIO_HEADER_SIZE - 4 + hdr.payload_len) as u64,
+                                    Ordering::Relaxed,
+                                );
+                                packet_pts_us = Some(hdr.pts_us);
+                                packet_discontinuity = (hdr.flags & AUDIO_FLAG_DISCONTINUITY) != 0;
+                                true
                             } else {
-                                (20.0 * state.audio_level.log10()).clamp(-60.0, 0.0)
-                            };
-                            true
-                        } else {
-                            false
+                                framed_mode = Some(false);
+                                buf[0..4].copy_from_slice(&first4);
+                                raw_len = 4;
+                                if let ReadResult::Ok(extra) = conn.read_some(&mut buf[4..]) {
+                                    self.bytes_in.fetch_add(extra as u64, Ordering::Relaxed);
+                                    raw_len += extra;
+                                }
+                                true
+                            }
                         }
-                    };
-                    if decayed {
-                        self.bump_state_version();
+                        ReadResult::Timeout => false,
+                        ReadResult::Closed => break,
                     }
+                }
+                Some(false) => match conn.read_some(&mut buf) {
+                    ReadResult::Ok(n) => {
+                        self.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+                        raw_len = n;
+                        true
+                    }
+                    ReadResult::Timeout => false,
+                    ReadResult::Closed => break,
+                },
+            };
+
+            if !got_audio {
+                let decayed = {
+                    let mut state = self.state.lock();
+                    if state.audio_level > 0.0 {
+                        state.audio_level = (state.audio_level * 0.8).max(0.0);
+                        if state.audio_level < 1e-3 {
+                            state.audio_level = 0.0;
+                        }
+                        smoothed_level = state.audio_level;
+                        last_published_level = state.audio_level;
+                        last_published_db = if state.audio_level <= 1e-3 {
+                            -60.0
+                        } else {
+                            (20.0 * state.audio_level.log10()).clamp(-60.0, 0.0)
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if decayed {
+                    self.bump_state_version();
+                }
+                continue;
+            }
+
+            let pcm_slice: &[u8] = if framed_mode == Some(true) {
+                &framed_payload
+            } else {
+                let slice = &buf[..raw_len];
+                if slice.is_empty() {
                     continue;
                 }
-                ReadResult::Closed => break,
+                let fast_aligned = leftover.is_none() && (slice.len() & 1) == 0;
+                if fast_aligned {
+                    slice
+                } else {
+                    aligned_pcm.clear();
+                    let mut start = 0;
+                    if let Some(prev) = leftover.take() {
+                        aligned_pcm.push(prev);
+                        aligned_pcm.push(slice[0]);
+                        start = 1;
+                    }
+                    let rem = slice.len() - start;
+                    let even_rem = rem & !1;
+                    if even_rem > 0 {
+                        aligned_pcm.extend_from_slice(&slice[start..start + even_rem]);
+                    }
+                    if start + even_rem < slice.len() {
+                        leftover = Some(slice[start + even_rem]);
+                    }
+                    aligned_pcm.as_slice()
+                }
+            };
+
+            if pcm_slice.is_empty() {
+                continue;
+            }
+
+            let last_video_publish_us = self.last_video_publish_us.load(Ordering::Relaxed);
+            let last_video_phone_pts = self.last_video_phone_pts_us.load(Ordering::Relaxed);
+            let queued_us = player.as_ref().map_or(0, |p| p.queued_duration_us());
+
+            let (video_sync_pts, audio_sync_pts) = match packet_pts_us {
+                Some(a_pts)
+                    if a_pts > 0 && last_video_phone_pts > 0 && last_video_publish_us > 0 =>
+                {
+                    let elapsed_since_video = now_us()
+                        .saturating_sub(last_video_publish_us)
+                        .clamp(0, 200_000);
+                    let v_pts_now =
+                        (last_video_phone_pts as i64).saturating_add(elapsed_since_video);
+                    let a_pts_played = (a_pts as i64).saturating_sub(queued_us);
+                    (Some(v_pts_now), Some(a_pts_played))
+                }
+                _ if last_video_publish_us > 0 => (
+                    Some(last_video_publish_us),
+                    Some(now_us().saturating_sub(queued_us)),
+                ),
+                _ => (None, None),
+            };
+
+            let (synced_pcm, sync_offset_ms) = av_sync.process(
+                pcm_slice,
+                video_sync_pts,
+                audio_sync_pts,
+                packet_discontinuity,
+            );
+
+            if let Some(ref mut p) = player {
+                if !synced_pcm.is_empty() {
+                    if let Err(err) = p.write_pcm(synced_pcm) {
+                        tracing::warn!("audio output write failed: {err}");
+                        self.log_error("audio_out_write_failed", &err);
+                        player = None;
+                    }
+                }
+            }
+
+            let mut sum_sq: f64 = 0.0;
+            let mut sample_count = 0usize;
+            let mut peak: f32 = 0.0;
+            for pair in synced_pcm.as_chunks::<2>().0 {
+                let sample = i16::from_le_bytes([pair[0], pair[1]]);
+                let norm = (sample as f32).abs() / 32768.0;
+                if norm > peak {
+                    peak = norm;
+                }
+                sum_sq += (sample as f64) * (sample as f64);
+                sample_count += 1;
+            }
+
+            if sample_count > 0 {
+                let rms = ((sum_sq / sample_count as f64).sqrt() / 32768.0) as f32;
+                let to_dbfs = |amp: f32| -> f32 {
+                    if amp <= 1e-3 {
+                        -60.0
+                    } else {
+                        (20.0 * amp.log10()).clamp(-60.0, 0.0)
+                    }
+                };
+                let peak_db = to_dbfs(peak);
+                let rms_db = to_dbfs(rms);
+                let combined_db = if peak >= 0.95 {
+                    peak_db
+                } else {
+                    (peak_db * 0.65 + rms_db * 0.35).clamp(-60.0, 0.0)
+                };
+                let raw_level = if combined_db <= -59.5 {
+                    0.0
+                } else {
+                    10.0_f32.powf(combined_db / 20.0).clamp(0.0, 1.0)
+                };
+                smoothed_level = if raw_level >= smoothed_level {
+                    raw_level
+                } else {
+                    (smoothed_level * 0.80).max(raw_level)
+                };
+                if smoothed_level < 1e-3 {
+                    smoothed_level = 0.0;
+                }
+                let meter_db = to_dbfs(smoothed_level);
+                let now = now_ms();
+                if now.saturating_sub(last_report_ms) >= 33
+                    && ((meter_db - last_published_db).abs() >= 0.5
+                        || (smoothed_level == 0.0 && last_published_level > 0.0))
+                {
+                    last_report_ms = now;
+                    last_published_level = smoothed_level;
+                    last_published_db = meter_db;
+                    {
+                        let mut state = self.state.lock();
+                        state.audio_level = smoothed_level;
+                    }
+                    self.bump_state_version();
+                }
+
+                if let Some(offset_ms) = sync_offset_ms {
+                    if offset_ms.abs() > 80 {
+                        if !sync_over_logged {
+                            sync_over_logged = true;
+                            tracing::warn!(
+                                "audio/video sync offset {offset_ms} ms exceeds \
+                                 80 ms (positive = audio behind video)"
+                            );
+                        }
+                    } else {
+                        sync_over_logged = false;
+                    }
+                    let sync_changed =
+                        last_published_sync_ms.is_none_or(|prev| (offset_ms - prev).abs() >= 5);
+                    if sync_changed || now.saturating_sub(last_sync_report_ms) >= 1_000 {
+                        last_sync_report_ms = now;
+                        last_published_sync_ms = Some(offset_ms);
+                        {
+                            let mut state = self.state.lock();
+                            state.audio_sync_offset_ms = Some(offset_ms);
+                        }
+                        self.bump_state_version();
+                    }
+                }
             }
         }
 
@@ -2269,6 +2445,10 @@ impl Runtime {
         // Timestamped at the producer, so the interval is the real one.
         let now = now_us();
         self.last_video_publish_us.store(now, Ordering::Relaxed);
+        if pts_us > 0 {
+            self.last_video_phone_pts_us
+                .store(pts_us, Ordering::Relaxed);
+        }
         let previous = self.last_publish_us.swap(now, Ordering::Relaxed);
         if previous != 0 && self.frame_interval_count.load(Ordering::Relaxed) < 4096 {
             let mut intervals = self.frame_intervals_us.lock();
@@ -2759,12 +2939,10 @@ impl Runtime {
         });
     }
 
-    /// One adaptive-ladder tick.
+    /// One adaptive-ladder tick (including emergency thermal protection in manual mode).
     fn tick_quality(&self) {
         let mut quality = self.quality.lock();
-        if !quality.enabled() {
-            return;
-        }
+        let adaptive_enabled = quality.enabled();
 
         let max_rung = {
             let state = self.state.lock();
@@ -2779,20 +2957,57 @@ impl Runtime {
             .and_then(|s| QualityRung::for_stream(&s.actual_resolution, s.actual_fps))
             .unwrap_or_else(|| quality.current());
 
+        let thermal = self.session.thermal();
+        let now = now_ms();
+
+        if !adaptive_enabled {
+            drop(quality);
+            if thermal.is_critical() {
+                let last_step = self.last_manual_thermal_step_ms.load(Ordering::Relaxed);
+                if now.saturating_sub(last_step) >= MANUAL_THERMAL_COOLDOWN_MS {
+                    if let Some(target) = current.step_down() {
+                        self.last_manual_thermal_step_ms
+                            .store(now, Ordering::Relaxed);
+                        tracing::warn!(
+                            "emergency thermal override in manual mode: stepping down to {}",
+                            target.label()
+                        );
+                        self.log_info(&format!(
+                            "quality: {} (emergency thermal override in manual mode)",
+                            target.label()
+                        ));
+                        self.send_to_phone(DesktopToPhone::SetVideo {
+                            resolution: target.resolution().into(),
+                            fps: phonecam_protocol::FpsValue::fixed(target.fps()),
+                            bitrate: target.bitrate(),
+                        });
+                        self.set_notice(
+                            FailureCode::QualityChanged,
+                            vec![("rung".into(), target.label().into())],
+                            "quality-changed",
+                        );
+                    }
+                }
+            } else {
+                self.last_manual_thermal_step_ms.store(0, Ordering::Relaxed);
+            }
+            return;
+        }
+
         let sample = QualitySample {
             current,
             max_rung,
             dropped_percent: self.session.phone_dropped_permille.load(Ordering::Relaxed) as f64
                 / 10.0,
             rtt_us: self.session.rtt_us.load(Ordering::Relaxed),
-            thermal: self.session.thermal(),
+            thermal,
             decode_struggling: self
                 .session
                 .decode_struggling
                 .swap(false, Ordering::Relaxed),
         };
 
-        let decision = quality.observe(&sample, now_ms());
+        let decision = quality.observe(&sample, now);
         drop(quality);
 
         if let Some(target) = decision.target() {
@@ -6577,5 +6792,66 @@ LUT_3D_SIZE 2
                 height: 1080
             })
         );
+    }
+
+    #[test]
+    fn parse_audio_packet_header_validates_pcma_and_bounds() {
+        let mut hdr = [0u8; AUDIO_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(&AUDIO_MAGIC_BYTES);
+        hdr[4] = AUDIO_FLAG_DISCONTINUITY;
+        hdr[5] = 1;
+        hdr[8..16].copy_from_slice(&987_654_321_u64.to_be_bytes());
+        hdr[16..20].copy_from_slice(&2048_u32.to_be_bytes());
+
+        let parsed = parse_audio_packet_header(&hdr).expect("valid PCMA header");
+        assert_eq!(parsed.flags, AUDIO_FLAG_DISCONTINUITY);
+        assert_eq!(parsed.channels, 1);
+        assert_eq!(parsed.pts_us, 987_654_321);
+        assert_eq!(parsed.payload_len, 2048);
+
+        let mut bad_magic = hdr;
+        bad_magic[0] = b'X';
+        assert!(parse_audio_packet_header(&bad_magic).is_none());
+
+        let mut too_big = hdr;
+        too_big[16..20].copy_from_slice(&((MAX_AUDIO_PAYLOAD as u32) + 1).to_be_bytes());
+        assert!(parse_audio_packet_header(&too_big).is_none());
+    }
+
+    #[test]
+    fn manual_quality_mode_triggers_emergency_thermal_override_on_critical() {
+        let dir = std::env::temp_dir().join(format!("phonecam-rt-thermal-{}", std::process::id()));
+        crate::settings::set_data_dir_override_for_test(Some(dir.clone()));
+
+        let settings = phonecam_ui::views::state::Settings {
+            quality_mode: QualityMode::Manual,
+            resolution: "1920x1080".into(),
+            fps: 60,
+            ..Default::default()
+        };
+        let runtime = Runtime::new(&settings);
+        *runtime.session.phone_state.lock() = Some(phonecam_protocol::PhoneState {
+            actual_resolution: "1920x1080".into(),
+            actual_fps: 60,
+            thermal: phonecam_protocol::ThermalState::Moderate,
+            ..Default::default()
+        });
+        *runtime.session.phone_thermal.lock() = phonecam_protocol::ThermalState::Moderate;
+
+        // Moderate thermal in manual mode must hold (respect user's manual lock).
+        runtime.tick_quality();
+        assert!(runtime.outbox.lock().is_empty());
+
+        // Critical thermal must override manual mode and step down one rung.
+        *runtime.session.phone_thermal.lock() = phonecam_protocol::ThermalState::Critical;
+        runtime.tick_quality();
+        let outbox = runtime.outbox.lock().clone();
+        assert!(
+            matches!(outbox.as_slice(), [DesktopToPhone::SetVideo { .. }]),
+            "expected emergency SetVideo step-down in manual mode, got {outbox:?}"
+        );
+
+        crate::settings::set_data_dir_override_for_test(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

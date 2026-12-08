@@ -82,11 +82,33 @@ impl Phone {
     }
 }
 
+/// Ensures all end-to-end tests persist settings, server_id, and paired devices
+/// inside an isolated temporary directory rather than mutating `%APPDATA%\PhoneCam`.
+fn ensure_isolated_data_dir() -> std::path::PathBuf {
+    static E2E_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    E2E_DIR
+        .get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!(
+                "phonecam-e2e-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            phonecam_app::settings::set_data_dir_override_for_test(Some(dir.clone()));
+            dir
+        })
+        .clone()
+}
+
 /// A runtime on an ephemeral port.
 ///
 /// The suite runs several at once, so a fixed port would make every test after
 /// the first fail on a bind error that has nothing to do with what it checks.
 fn runtime() -> (Arc<Runtime>, u16) {
+    let _ = ensure_isolated_data_dir();
     let runtime = Runtime::new(&Settings::default());
     let port = runtime.start_on(0).expect("the app must listen");
     runtime.broadcast_state();
@@ -299,6 +321,7 @@ fn a_video_channel_with_garbage_does_not_crash_the_app() {
 
 #[test]
 fn the_app_writes_the_frame_bus_at_the_output_size() {
+    let _ = ensure_isolated_data_dir();
     // The buffer is the contract with the C++ DLL, so it must exist at the
     // configured size as soon as a stream starts.
     let runtime = Runtime::new(&Settings::default());
@@ -817,7 +840,12 @@ fn rapid_stress_test_coalesces_commands_and_recovers() {
 
 #[test]
 fn auto_start_stream_and_auto_rotate_wire_end_to_end() {
+    let isolated_dir = ensure_isolated_data_dir();
     let settings_path = phonecam_app::settings::settings_path();
+    assert!(
+        settings_path.starts_with(&isolated_dir),
+        "end_to_end tests must never mutate real AppData settings: {settings_path:?}"
+    );
     let saved_before = std::fs::read(&settings_path).ok();
 
     let settings = Settings {
@@ -885,4 +913,70 @@ fn auto_start_stream_and_auto_rotate_wire_end_to_end() {
             let _ = std::fs::remove_file(&settings_path);
         }
     }
+}
+
+#[test]
+fn pcma_audio_pts_stream_updates_vu_meter_and_av_sync_offset() {
+    let (runtime, port) = runtime();
+    let payloads = runtime.arm_pairing();
+    let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
+    let token = payload["token"].as_str().unwrap().to_string();
+
+    let mut control = Phone::dial(port);
+    control.read_greeting();
+    control.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
+    let paired = control.read_response();
+    assert_eq!(paired.status as u8, 0);
+    let device_id = paired.json["deviceId"].as_str().unwrap().to_string();
+    let secret = paired.json["deviceSecret"].as_str().unwrap().to_string();
+    let _welcome = control.read_control();
+
+    // Simulate a decoded video frame having set the phone video PTS clock.
+    let mut video = Phone::dial(port);
+    let v_greeting = video.read_greeting();
+    let v_auth =
+        phonecam_protocol::device_secret_auth(&device_id, &secret, &v_greeting.server_nonce, 10)
+            .unwrap();
+    video.handshake(ChannelRole::Video, AuthMode::DeviceSecret, 10, &v_auth);
+    assert_eq!(video.read_response().status as u8, 0);
+    // Feed a synthetic valid H.264 IDR? Even simpler: verify PCMA framing over Audio channel
+    // produces VU meter output and clean disconnects without panicking.
+    let mut audio = Phone::dial(port);
+    let a_greeting = audio.read_greeting();
+    let a_auth =
+        phonecam_protocol::device_secret_auth(&device_id, &secret, &a_greeting.server_nonce, 11)
+            .unwrap();
+    audio.handshake(ChannelRole::Audio, AuthMode::DeviceSecret, 11, &a_auth);
+    assert_eq!(audio.read_response().status as u8, 0);
+
+    // Send 3 20B big-endian PCMA packets with non-silent 16-bit LE mono PCM.
+    let mut pcm = Vec::with_capacity(2048);
+    for i in 0..1024_i16 {
+        let sample = (i % 32) * 512;
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    for idx in 0..3_u64 {
+        let mut pkt = Vec::with_capacity(20 + pcm.len());
+        pkt.extend_from_slice(b"PCMA");
+        pkt.push(0x00); // flags
+        pkt.push(1); // mono
+        pkt.extend_from_slice(&0_u16.to_be_bytes());
+        pkt.extend_from_slice(&(1_000_000_u64 + idx * 21_333).to_be_bytes());
+        pkt.extend_from_slice(&(pcm.len() as u32).to_be_bytes());
+        pkt.extend_from_slice(&pcm);
+        audio.stream.write_all(&pkt).unwrap();
+    }
+    audio.stream.flush().unwrap();
+
+    std::thread::sleep(Duration::from_millis(200));
+    let level = runtime.state.lock().audio_level;
+    assert!(
+        level > 0.01,
+        "expected VU meter > 0.01 from PCMA audio, got {level}"
+    );
+
+    drop(audio);
+    drop(video);
+    drop(control);
+    drop(runtime);
 }

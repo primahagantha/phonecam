@@ -220,13 +220,23 @@ bool RegisterMfComServer(const std::wstring& dllPath) {
   return true;
 }
 
-void UnregisterMfComServerUserKey() {
+bool UnregisterMfComServerKeys() {
   std::wstring subKey = L"Software\\Classes\\CLSID\\";
   subKey += kClsidMfVirtualCameraString;
-  // Intentionally keep the HKLM CLSID key so toggling MF vcam off/on does not
-  // require repeated UAC elevation; MFCreateVirtualCamera::Remove removes the
-  // enumerable device entry.
   RegDeleteTreeW(HKEY_CURRENT_USER, subKey.c_str());
+
+  const LSTATUS lmDel = RegDeleteTreeW(HKEY_LOCAL_MACHINE, subKey.c_str());
+  if (lmDel == ERROR_SUCCESS || lmDel == ERROR_FILE_NOT_FOUND) {
+    return true;
+  }
+  if (lmDel == ERROR_ACCESS_DENIED) {
+    std::wcerr << L"ERROR: Media Foundation COM unregistration failed: Access is denied. "
+                  L"Re-run as administrator.\n";
+  } else {
+    std::wcerr << L"WARNING: RegDeleteTreeW(HKLM\\" << subKey << L") failed with error "
+               << lmDel << L"\n";
+  }
+  return false;
 }
 
 bool CheckComServerRegistered(const wchar_t* clsidString) {
@@ -470,7 +480,9 @@ int DoUnregister() {
       MFShutdown();
     }
   }
-  UnregisterMfComServerUserKey();
+  if (!UnregisterMfComServerKeys()) {
+    exitCode = 1;
+  }
 
   // 2. Unregister DirectShow virtual camera if present/registered.
   const bool dshowWasRegistered =

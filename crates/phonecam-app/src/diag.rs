@@ -100,14 +100,14 @@ pub fn run_vcam_diagnostics_at(path: &str) -> VcamDiagnostics {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return VcamDiagnostics::blank(
                 "file_missing",
-                "Belum ada framebus: kamera virtual belum menerbitkan frame.".to_string(),
+                "No framebus yet: the virtual camera has not published a frame.".to_string(),
                 format!("vcam-diag ok=false failure=file_missing path={path}"),
             );
         }
         Err(err) => {
             return VcamDiagnostics::blank(
                 "open_failed",
-                "Framebus tidak bisa dibaca: file framebus tidak dapat dibuka.".to_string(),
+                "Framebus unreadable: could not open the framebus file.".to_string(),
                 format!("vcam-diag ok=false failure=open_failed path={path} error={err}"),
             );
         }
@@ -115,7 +115,7 @@ pub fn run_vcam_diagnostics_at(path: &str) -> VcamDiagnostics {
     if metadata.len() < HEADER_SIZE as u64 {
         return VcamDiagnostics::blank(
             "file_too_small",
-            "Belum ada framebus: kamera virtual belum menerbitkan frame (file framebus terlalu kecil).".to_string(),
+            "No framebus yet: the virtual camera has not published a frame (framebus file too small).".to_string(),
             format!(
                 "vcam-diag ok=false failure=file_too_small path={path} len={}",
                 metadata.len()
@@ -131,21 +131,21 @@ pub fn run_vcam_diagnostics_at(path: &str) -> VcamDiagnostics {
         Err(ReaderError::BadHeader) => {
             return VcamDiagnostics::blank(
                 "bad_header",
-                "Framebus terbaca sebagai file, tapi headernya rusak: kamera virtual belum menerbitkan frame yang valid.".to_string(),
+                "Framebus file exists, but its header is corrupted: the virtual camera has not published a valid frame.".to_string(),
                 format!("vcam-diag ok=false failure=bad_header path={path}"),
             );
         }
         Err(ReaderError::TooSmall) => {
             return VcamDiagnostics::blank(
                 "file_too_small",
-                "Belum ada framebus: kamera virtual belum menerbitkan frame (file framebus terlalu kecil).".to_string(),
+                "No framebus yet: the virtual camera has not published a frame (framebus file too small).".to_string(),
                 format!("vcam-diag ok=false failure=file_too_small path={path}"),
             );
         }
         Err(err) => {
             return VcamDiagnostics::blank(
                 "open_failed",
-                "Framebus tidak bisa dibaca: file framebus tidak dapat dibuka.".to_string(),
+                "Framebus unreadable: could not open the framebus file.".to_string(),
                 format!("vcam-diag ok=false failure=open_failed path={path} error={err}"),
             );
         }
@@ -263,28 +263,28 @@ fn diagnostic_summary(
     if !ok {
         return match state {
             _ if width == 0 || height == 0 => {
-                "Framebus terbaca, tapi dimensinya belum valid: kamera virtual belum menerbitkan frame.".to_string()
+                "Framebus readable, but dimensions are not valid yet: the virtual camera has not published a frame.".to_string()
             }
             _ => {
-                "Framebus terbaca, tapi nomor urutnya tidak stabil saat dibaca: kamera virtual mungkin sedang bermasalah.".to_string()
+                "Framebus readable, but its sequence number was unstable during read: the virtual camera may be stalling.".to_string()
             }
         };
     }
     match state {
         Some(FrameState::Live) => format!(
-            "Kamera virtual sehat: framebus terbaca balik dan sedang Live ({width}x{height}, {readers} pembaca aktif)."
+            "Virtual camera healthy: framebus read back Live ({width}x{height}, {readers} active readers)."
         ),
         Some(FrameState::Disconnected) => format!(
-            "Framebus terbaca, tapi telepon terputus: kamera virtual sedang menampilkan layar hitam/Disconnected ({width}x{height}, {readers} pembaca aktif)."
+            "Framebus readable, phone disconnected: virtual camera is showing the disconnected slate ({width}x{height}, {readers} active readers)."
         ),
         Some(FrameState::Waiting) => {
-            "Belum ada framebus: kamera virtual belum menerbitkan frame (menunggu frame pertama).".to_string()
+            "No framebus yet: the virtual camera has not published a frame (waiting for first frame).".to_string()
         }
         Some(FrameState::Stale) => format!(
-            "Framebus terbaca, tapi statusnya usang (Stale): kamera virtual belum menerima frame baru ({width}x{height}, {readers} pembaca aktif)."
+            "Framebus readable, but status is Stale: the virtual camera has not received a new frame ({width}x{height}, {readers} active readers)."
         ),
         None => format!(
-            "Framebus terbaca, tapi statusnya tidak dikenal ({state_raw}): {width}x{height}, {readers} pembaca aktif."
+            "Framebus readable, unknown state ({state_raw}): {width}x{height}, {readers} active readers."
         ),
     }
 }
@@ -368,7 +368,7 @@ mod tests {
         );
         assert_eq!(result.state, Some(FrameState::Disconnected));
         assert!(
-            result.summary.contains("terputus"),
+            result.summary.contains("disconnected"),
             "summary must say the phone is gone: {}",
             result.summary
         );
@@ -389,12 +389,12 @@ mod tests {
         assert_eq!(result.state, Some(FrameState::Waiting));
         assert_eq!(result.frame_index, Some(0));
         assert!(
-            result.summary.contains("Belum ada framebus"),
+            result.summary.contains("No framebus yet"),
             "summary: {}",
             result.summary
         );
         assert!(
-            result.summary.contains("belum menerbitkan frame"),
+            result.summary.contains("has not published a frame"),
             "summary: {}",
             result.summary
         );
@@ -415,12 +415,12 @@ mod tests {
         assert!(!result.file_ok);
         assert_eq!(result.failure, Some("file_missing"));
         assert!(
-            result.summary.contains("Belum ada framebus"),
+            result.summary.contains("No framebus yet"),
             "summary: {}",
             result.summary
         );
         assert!(
-            result.summary.contains("belum menerbitkan frame"),
+            result.summary.contains("has not published a frame"),
             "summary: {}",
             result.summary
         );
@@ -463,7 +463,7 @@ mod tests {
             result.detail
         );
         assert!(
-            result.summary.contains("headernya rusak"),
+            result.summary.contains("header is corrupted"),
             "summary: {}",
             result.summary
         );

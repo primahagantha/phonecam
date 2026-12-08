@@ -25,6 +25,7 @@
 #include <string>
 
 #include "phonecam/frame_shm.hpp"
+#include "phonecam/staleness_tracker.hpp"
 #include "placeholder_generator.hpp"
 
 namespace phonecam::vcam {
@@ -139,6 +140,7 @@ class PhoneCamMediaStream : public IMFMediaStream2 {
   bool ptsAnchored_{false};
 
   phonecam::shm::FrameReader frameReader_;
+  phonecam::shm::StalenessTracker stalenessTracker_{phonecam::shm::kDefaultStalenessMs};
   bool shmOpened_{false};
   bool forceTestPattern_{false};
 

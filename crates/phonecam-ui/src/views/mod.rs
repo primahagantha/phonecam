@@ -226,7 +226,7 @@ impl AppView {
         self.state = state;
         // A forget confirmation has nothing to act on once there is no
         // connected device and no remembered phone left: disarm so the next
-        // phone that pairs does not inherit a stale "Yakin hapus?".
+        // phone that pairs does not inherit a stale "Confirm forget?".
         if self
             .state
             .core

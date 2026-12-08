@@ -255,8 +255,8 @@ pub enum ForgetClick {
 /// Two-step confirmation for forgetting a paired phone.
 ///
 /// Forgetting deletes the phone's credentials from this PC in one
-/// irreversible step, so the first click only arms the button ("Yakin
-/// hapus?") and a second click executes. The state lives in the view
+/// irreversible step, so the first click only arms the button ("Confirm
+/// forget?") and a second click executes. The state lives in the view
 /// (`AppView`), not in an `AppState` snapshot: snapshots are rebuilt by the
 /// host on every core tick, and an arm that a tick silently cleared would
 /// make the second click unreachable. Execution disarms immediately.
@@ -300,7 +300,7 @@ impl ForgetConfirm {
 /// machine above and by panel rendering, which only sees the armed flag.
 pub fn forget_button_label(armed: bool, name: &str) -> String {
     if armed {
-        "Yakin hapus?".to_string()
+        "Confirm forget?".to_string()
     } else {
         format!("Forget {name}")
     }
@@ -1299,8 +1299,8 @@ mod tests {
         // First click only arms; nothing may execute yet.
         assert_eq!(confirm.click(), ForgetClick::Arm);
         assert!(confirm.is_armed());
-        assert_eq!(confirm.button_label("Pixel 8"), "Yakin hapus?");
-        assert_eq!(forget_button_label(true, "Pixel 8"), "Yakin hapus?");
+        assert_eq!(confirm.button_label("Pixel 8"), "Confirm forget?");
+        assert_eq!(forget_button_label(true, "Pixel 8"), "Confirm forget?");
         assert_eq!(forget_button_label(false, "Pixel 8"), "Forget Pixel 8");
 
         // Second click executes and disarms, so a later stray click arms

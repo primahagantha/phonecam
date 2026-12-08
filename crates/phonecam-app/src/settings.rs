@@ -12,12 +12,31 @@ use phonecam_protocol::{AntiFlickerMode, LogLevel, QualityMode, ScreenMode};
 use phonecam_ui::views::state::Settings;
 use serde::{Deserialize, Serialize};
 
+static TEST_DATA_DIR_OVERRIDE: parking_lot::RwLock<Option<PathBuf>> =
+    parking_lot::RwLock::new(None);
+
+/// Overrides the PhoneCam app-data directory for tests so test runs never
+/// read or mutate the user's real `%APPDATA%\PhoneCam` directory.
+pub fn set_data_dir_override_for_test(dir: Option<PathBuf>) {
+    *TEST_DATA_DIR_OVERRIDE.write() = dir;
+}
+
+/// Base directory where PhoneCam persists settings, paired devices, and logs.
+pub fn data_dir() -> PathBuf {
+    if let Some(override_dir) = TEST_DATA_DIR_OVERRIDE.read().clone() {
+        return override_dir;
+    }
+    if let Some(env_dir) = std::env::var_os("PHONECAM_DATA_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(env_dir);
+    }
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("PhoneCam")
+}
+
 /// Where the settings live, beside the platform's app-data directory.
 pub fn settings_path() -> PathBuf {
-    let base = dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("PhoneCam");
-    base.join("desktop-settings.json")
+    data_dir().join("desktop-settings.json")
 }
 
 /// The on-disk shape. Every field is optional so a partial file still loads.
@@ -710,6 +729,187 @@ struct DevicesFile {
     devices: Vec<StoredDevice>,
 }
 
+const DPAPI_PREFIX: &str = "dpapi:";
+
+#[cfg(windows)]
+mod dpapi {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+
+    #[repr(C)]
+    struct CryptDataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            pDataIn: *const CryptDataBlob,
+            szDataDescr: *const u16,
+            pOptionalEntropy: *const CryptDataBlob,
+            pvReserved: *mut c_void,
+            pPromptStruct: *mut c_void,
+            dwFlags: u32,
+            pDataOut: *mut CryptDataBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            pDataIn: *const CryptDataBlob,
+            ppszDataDescr: *mut *mut u16,
+            pOptionalEntropy: *const CryptDataBlob,
+            pvReserved: *mut c_void,
+            pPromptStruct: *mut c_void,
+            dwFlags: u32,
+            pDataOut: *mut CryptDataBlob,
+        ) -> i32;
+    }
+
+    pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u32::try_from(plaintext.len()).map_err(|_| "secret too large".to_string())?;
+        let input = CryptDataBlob {
+            cb_data: len,
+            pb_data: plaintext.as_ptr() as *mut u8,
+        };
+        let mut output = CryptDataBlob {
+            cb_data: 0,
+            pb_data: core::ptr::null_mut(),
+        };
+        let descr: [u16; 9] = [
+            b'P' as u16,
+            b'h' as u16,
+            b'o' as u16,
+            b'n' as u16,
+            b'e' as u16,
+            b'C' as u16,
+            b'a' as u16,
+            b'm' as u16,
+            0,
+        ];
+        // SAFETY: `input` points to `plaintext` for the duration of the call, `descr` is
+        // null-terminated UTF-16, and `output` receives a LocalAlloc buffer freed below.
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                descr.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err("CryptProtectData failed".to_string());
+        }
+        // SAFETY: `output.pb_data` is valid for `output.cb_data` bytes and allocated via LocalAlloc.
+        let bytes = unsafe {
+            let slice = core::slice::from_raw_parts(output.pb_data, output.cb_data as usize);
+            let copied = slice.to_vec();
+            let _ = LocalFree(Some(HLOCAL(output.pb_data as *mut c_void)));
+            copied
+        };
+        Ok(bytes)
+    }
+
+    pub fn unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        let len =
+            u32::try_from(ciphertext.len()).map_err(|_| "ciphertext too large".to_string())?;
+        let input = CryptDataBlob {
+            cb_data: len,
+            pb_data: ciphertext.as_ptr() as *mut u8,
+        };
+        let mut output = CryptDataBlob {
+            cb_data: 0,
+            pb_data: core::ptr::null_mut(),
+        };
+        // SAFETY: `input` points to `ciphertext` for the duration of the call, `ppszDataDescr`
+        // is null, and `output` receives a LocalAlloc buffer freed below.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err("CryptUnprotectData failed".to_string());
+        }
+        // SAFETY: `output.pb_data` is valid for `output.cb_data` bytes and allocated via LocalAlloc.
+        let bytes = unsafe {
+            let slice = core::slice::from_raw_parts(output.pb_data, output.cb_data as usize);
+            let copied = slice.to_vec();
+            let _ = LocalFree(Some(HLOCAL(output.pb_data as *mut c_void)));
+            copied
+        };
+        Ok(bytes)
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = (bytes[i] as char).to_digit(16)? as u8;
+        let lo = (bytes[i + 1] as char).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn protect_secret_for_disk(secret_hex: &str) -> String {
+    if secret_hex.is_empty() || secret_hex.starts_with(DPAPI_PREFIX) {
+        return secret_hex.to_string();
+    }
+    #[cfg(windows)]
+    {
+        match dpapi::protect(secret_hex.as_bytes()) {
+            Ok(cipher) => return format!("{DPAPI_PREFIX}{}", encode_hex(&cipher)),
+            Err(err) => {
+                tracing::warn!("DPAPI protect failed, falling back to plain storage: {err}");
+            }
+        }
+    }
+    secret_hex.to_string()
+}
+
+fn unprotect_secret_from_disk(stored: &str) -> Option<String> {
+    if let Some(hex_cipher) = stored.strip_prefix(DPAPI_PREFIX) {
+        #[cfg(windows)]
+        {
+            let cipher = decode_hex(hex_cipher)?;
+            let plain = dpapi::unprotect(&cipher).ok()?;
+            return String::from_utf8(plain).ok();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = hex_cipher;
+            return None;
+        }
+    }
+    // Legacy plaintext entry (pre-v1.6.0): accepted on load and upgraded to DPAPI on next save.
+    Some(stored.to_string())
+}
+
 /// Where the paired devices live.
 pub fn devices_path() -> PathBuf {
     settings_path().with_file_name("devices.json")
@@ -721,11 +921,34 @@ pub fn devices_path() -> PathBuf {
 /// warned about and skipped, because throwing away a user's pairing because of one
 /// bad field is worse than ignoring it.
 pub fn load_devices() -> Vec<StoredDevice> {
-    let Ok(text) = std::fs::read_to_string(devices_path()) else {
+    load_devices_at(&devices_path())
+}
+
+fn load_devices_at(path: &std::path::Path) -> Vec<StoredDevice> {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
     match serde_json::from_str::<DevicesFile>(&text) {
-        Ok(file) => file.devices,
+        Ok(file) => file
+            .devices
+            .into_iter()
+            .filter_map(|mut dev| {
+                let decrypted = unprotect_secret_from_disk(&dev.secret_hex);
+                match decrypted {
+                    Some(secret) => {
+                        dev.secret_hex = secret;
+                        Some(dev)
+                    }
+                    None => {
+                        tracing::warn!(
+                            "skipping paired device {} whose DPAPI secret could not be decrypted",
+                            dev.device_id
+                        );
+                        None
+                    }
+                }
+            })
+            .collect(),
         Err(error) => {
             tracing::warn!("devices.json is unreadable, starting empty: {error}");
             Vec::new()
@@ -733,18 +956,95 @@ pub fn load_devices() -> Vec<StoredDevice> {
     }
 }
 
-/// Writes the paired devices atomically.
+/// Writes the paired devices atomically, encrypting secrets with Windows DPAPI.
 ///
 /// Secrets are written to a user-private file and never to a log.
 pub fn save_devices(devices: &[StoredDevice]) -> std::io::Result<()> {
-    if let Some(parent) = devices_path().parent() {
+    save_devices_at(&devices_path(), devices)
+}
+
+fn save_devices_at(path: &std::path::Path, devices: &[StoredDevice]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let text = serde_json::to_string_pretty(&DevicesFile {
-        devices: devices.to_vec(),
-    })?;
-    let temp = devices_path().with_extension("json.tmp");
+    let encrypted: Vec<StoredDevice> = devices
+        .iter()
+        .cloned()
+        .map(|mut d| {
+            d.secret_hex = protect_secret_for_disk(&d.secret_hex);
+            d
+        })
+        .collect();
+    let text = serde_json::to_string_pretty(&DevicesFile { devices: encrypted })?;
+    let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, devices_path())?;
+    std::fs::rename(&temp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod dpapi_and_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn data_dir_override_isolates_settings_and_devices_paths() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "phonecam-settings-isolation-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        set_data_dir_override_for_test(Some(temp_dir.clone()));
+
+        assert_eq!(settings_path(), temp_dir.join("desktop-settings.json"));
+        assert_eq!(devices_path(), temp_dir.join("devices.json"));
+
+        set_data_dir_override_for_test(None);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn devices_json_encrypts_secret_with_dpapi_and_migrates_legacy_plaintext() {
+        let dir = std::env::temp_dir().join(format!("phonecam-dpapi-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("devices.json");
+
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let dev = StoredDevice {
+            device_id: "phone-1".into(),
+            name: "Pixel".into(),
+            secret_hex: secret.into(),
+            last_seen_ms: 1234,
+            preferred_camera: "back".into(),
+            preferred_resolution: "1280x720".into(),
+            preferred_fps: 30,
+            preferred_connection: "auto".into(),
+            last_nonce: 42,
+        };
+
+        save_devices_at(&path, std::slice::from_ref(&dev)).unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            on_disk.contains("\"dpapi:"),
+            "expected dpapi-prefixed secret on disk, got: {on_disk}"
+        );
+        assert!(
+            !on_disk.contains(secret),
+            "plaintext secret must never appear on disk"
+        );
+
+        let loaded = load_devices_at(&path);
+        assert_eq!(loaded, vec![dev.clone()]);
+
+        // Legacy plaintext file still loads seamlessly.
+        let legacy_json = serde_json::to_string_pretty(&DevicesFile {
+            devices: vec![dev.clone()],
+        })
+        .unwrap();
+        std::fs::write(&path, legacy_json).unwrap();
+        assert_eq!(load_devices_at(&path), vec![dev]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
