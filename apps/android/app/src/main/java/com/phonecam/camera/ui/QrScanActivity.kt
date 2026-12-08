@@ -113,6 +113,9 @@ class QrScanActivity : ComponentActivity() {
                 putExtra(EXTRA_PORT, payload.port)
                 putExtra(EXTRA_TOKEN, payload.token)
                 putExtra(EXTRA_SERVER_NAME, payload.name)
+                if (payload.tlsCertSha256 != null) {
+                    putExtra(EXTRA_TLS_CERT_SHA256, payload.tlsCertSha256)
+                }
             },
         )
         finish()
@@ -126,6 +129,7 @@ class QrScanActivity : ComponentActivity() {
         const val EXTRA_PORT = "port"
         const val EXTRA_TOKEN = "token"
         const val EXTRA_SERVER_NAME = "serverName"
+        const val EXTRA_TLS_CERT_SHA256 = "tlsCertSha256"
     }
 }
 
@@ -325,6 +329,7 @@ data class QrPayload(
     val token: String,
     val name: String?,
     val serverId: String?,
+    val tlsCertSha256: String? = null,
 )
 
 @Serializable
@@ -336,6 +341,7 @@ private data class NormalizedQrPayload(
     val token: String,
     val name: String? = null,
     val serverId: String? = null,
+    val tlsCertSha256: String? = null,
 )
 
 private val qrJson = Json { ignoreUnknownKeys = true }
@@ -356,5 +362,6 @@ fun parseQrPayload(raw: String): QrPayload? {
         token = parsed.token,
         name = parsed.name?.takeIf { it.isNotBlank() },
         serverId = parsed.serverId?.takeIf { it.isNotBlank() },
+        tlsCertSha256 = parsed.tlsCertSha256?.takeIf { it.isNotBlank() },
     )
 }

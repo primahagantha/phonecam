@@ -52,4 +52,15 @@ class QrPayloadTest {
         val badToken = """{"protocol":"phonecam","version":${Proto.VERSION},"host":"192.168.1.24","port":8765,"token":"nope"}"""
         assertNull(parseQrPayload(badToken))
     }
+
+    @Test
+    fun `tlsCertSha256 is normalized when valid and rejected when malformed`() {
+        val fp = "0123456789ABCDEF".repeat(4)
+        val valid = """{"protocol":"phonecam","version":${Proto.VERSION},"host":"192.168.1.24","port":48721,"token":"${"a".repeat(32)}","tlsCertSha256":"$fp"}"""
+        val parsed = parseQrPayload(valid)
+        assertEquals(fp.lowercase(), parsed?.tlsCertSha256)
+
+        val bad = """{"protocol":"phonecam","version":${Proto.VERSION},"host":"192.168.1.24","port":48721,"token":"${"a".repeat(32)}","tlsCertSha256":"not-sha256"}"""
+        assertNull(parseQrPayload(bad))
+    }
 }

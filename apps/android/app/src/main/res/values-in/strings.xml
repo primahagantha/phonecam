@@ -211,6 +211,7 @@
     <string name="reason_no_focus">Kamera ini tidak mendukung autofokus.</string>
     <string name="reason_no_exposure">Kamera ini tidak melaporkan kontrol eksposur.</string>
     <string name="reason_no_white_balance">Kamera ini tidak melaporkan kontrol white balance.</string>
+    <string name="pro_controls_locked_high_speed">Eksposur, white balance, dan anti-kedip tidak tersedia pada sesi kecepatan tinggi 60 fps dan akan aktif kembali di bawah 60 fps. Fokus tetap berfungsi.</string>
     <string name="capability_resolutions">Resolusi</string>
     <string name="capability_fps">Frame rate</string>
     <string name="capability_zoom">Rentang zoom</string>

@@ -40,6 +40,11 @@ object Proto {
     const val VIDEO_HEADER_SIZE = 24
     const val VIDEO_FRAME_PREFIX_SIZE = 4 + VIDEO_HEADER_SIZE
 
+    /** `"PCMA"` as a big-endian u32. */
+    const val AUDIO_MAGIC = 0x50434D41
+    const val AUDIO_HEADER_SIZE = 20
+    const val MAX_AUDIO_PAYLOAD = 65_536
+
     const val MAX_HANDSHAKE_AUTH = 512
 }
 
@@ -85,6 +90,12 @@ object VideoFlags {
     const val KEYFRAME = 1 shl 0
     const val CODEC_CONFIG = 1 shl 1
     const val END_OF_STREAM = 1 shl 2
+}
+
+object AudioFlags {
+    const val NONE = 0
+    const val END_OF_STREAM = 1 shl 0
+    const val DISCONTINUITY = 1 shl 1
 }
 
 data class ServerGreeting(
@@ -306,5 +317,49 @@ object Framing {
             codec = fields[3].toInt(),
             payloadLen = fields[4].toInt(),
         )
+    }
+
+    /**
+     * Writes the 20-byte big-endian `PCMA` audio header + [payloadLength] bytes
+     * of 16-bit LE PCM into [output] using a caller-owned [packetBuffer]
+     * (`>= Proto.AUDIO_HEADER_SIZE + payloadLength`) with zero heap allocations.
+     */
+    @Throws(IOException::class)
+    fun writeAudioPacket(
+        output: OutputStream,
+        flags: Int,
+        channels: Int,
+        ptsUs: Long,
+        pcmPayload: ByteArray,
+        payloadOffset: Int = 0,
+        payloadLength: Int = pcmPayload.size,
+        packetBuffer: ByteArray,
+        flush: Boolean = true,
+    ) {
+        if (payloadOffset < 0 || payloadLength < 0 || payloadOffset + payloadLength > pcmPayload.size) {
+            throw IOException("audio payload slice out of bounds: offset=$payloadOffset length=$payloadLength size=${pcmPayload.size}")
+        }
+        if (payloadLength > Proto.MAX_AUDIO_PAYLOAD) {
+            throw IOException("audio payload length out of range: $payloadLength")
+        }
+        val totalSize = Proto.AUDIO_HEADER_SIZE + payloadLength
+        if (packetBuffer.size < totalSize) {
+            throw IllegalArgumentException("packetBuffer must be at least $totalSize bytes")
+        }
+        NativeCore.encodeAudioPacketHeaderInto(
+            dst = packetBuffer,
+            offset = 0,
+            flags = flags,
+            channels = channels,
+            ptsUs = ptsUs,
+            payloadLen = payloadLength,
+        )
+        if (payloadLength > 0) {
+            System.arraycopy(pcmPayload, payloadOffset, packetBuffer, Proto.AUDIO_HEADER_SIZE, payloadLength)
+        }
+        output.write(packetBuffer, 0, totalSize)
+        if (flush) {
+            output.flush()
+        }
     }
 }

@@ -930,22 +930,9 @@ class CameraController(private val context: Context) {
                 tapAeRegion?.let { set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it.toMeteringRectangle())) }
                 set(
                     CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                    // A floor below the target, not a lock at it.
-                    //
-                    // Pinning the range to `fps..fps` forbids the camera from
-                    // lengthening its exposure, and a webcam is used indoors far
-                    // more often than in daylight. When the room dims, or a moving
-                    // subject needs a shorter exposure to stay sharp, the camera
-                    // had no headroom: it either underexposed or held a frame back
-                    // waiting for light, which reaches the viewer as a freeze in
-                    // exactly the conditions the user reports (movement, a room
-                    // that is not bright).
-                    //
-                    // Allowing the range to fall to half the target lets AE trade
-                    // frame rate for exposure when it must, which is the same
-                    // choice a phone camera makes for video. The encoder is told
-                    // the target rate, so a dropped frame is a gap rather than a
-                    // timing error.
+                    // `selectFpsRange` / `selectHighSpeedRange` prefer fixed `[fps, fps]` when the
+                    // sensor supports it (falling back to the narrowest variable range covering
+                    // `fps`), keeping frame pacing steady at the requested rate.
                     fpsRange,
                 )
                 // Manual exposure (Camera2 contract): SENSOR_EXPOSURE_TIME /
@@ -1681,9 +1668,11 @@ class CameraController(private val context: Context) {
         val cameraHandler = handler
         val rebuild = Runnable {
             if (this@CameraController.previewSurface !== surface) return@Runnable
-            // Constrained high-speed sessions omit the preview surface so Camera2
-            // never rejects mismatched viewfinder sizes; avoid disrupting the live 60 FPS stream.
-            if (session is CameraConstrainedHighSpeedCaptureSession) return@Runnable
+            // When attaching a new preview surface while a constrained high-speed session is
+            // already running, avoid disrupting the live 60 FPS stream. When `surface == null`
+            // (TextureView destroyed / activity backgrounded), we must tear down and recreate
+            // the session without the destroyed surface so Camera2 does not write to a dead target.
+            if (shouldSkipPreviewSurfaceRebuild(surface, session is CameraConstrainedHighSpeedCaptureSession)) return@Runnable
             val request = sessionRequest ?: return@Runnable
             val camera = device ?: return@Runnable
             // Camera2 does not allow overlapping capture sessions on one device.
@@ -1993,6 +1982,11 @@ class CameraController(private val context: Context) {
         }
 
         fun kelvinToRggb(kelvin: Int): RggbChannelVector = kelvinToColorGains(kelvin).toRggbVector()
+
+        internal fun shouldSkipPreviewSurfaceRebuild(
+            surface: Surface?,
+            isHighSpeedSession: Boolean,
+        ): Boolean = surface != null && isHighSpeedSession
 
         /**
          * Selects a valid 60 fps constrained high-speed range per Camera2 contract:

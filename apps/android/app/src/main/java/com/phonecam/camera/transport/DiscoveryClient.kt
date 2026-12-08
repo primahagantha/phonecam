@@ -37,6 +37,8 @@ data class DiscoveredServer(
     val knowsThisDevice: Boolean,
     val busy: Boolean,
     val lastSeenMs: Long,
+    val tlsCertSha256: String? = null,
+    val capabilities: List<String> = emptyList(),
 )
 
 /**
@@ -340,6 +342,8 @@ class DiscoveryClient(
         val pairedDeviceIds: List<String> = emptyList(),
         val busy: Boolean = false,
         val version: String = "",
+        val tlsCertSha256: String? = null,
+        val capabilities: List<String> = emptyList(),
     )
 
     companion object {
@@ -378,6 +382,8 @@ class DiscoveryClient(
                 knowsThisDevice = parsed.pairedDeviceIds.contains(deviceId),
                 busy = parsed.busy,
                 lastSeenMs = nowMs,
+                tlsCertSha256 = parsed.tlsCertSha256?.takeIf { it.isNotBlank() },
+                capabilities = parsed.capabilities,
             )
         }
     }

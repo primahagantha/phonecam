@@ -64,6 +64,7 @@ class CameraStreamService : Service() {
     private var session: StreamSession? = null
     private var stateJob: Job? = null
     private var foregroundStarted = false
+    private var foregroundServiceType = 0
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -192,6 +193,7 @@ class CameraStreamService : Service() {
                 val host = intent.getStringExtra(SessionIntents.EXTRA_HOST)
                 val port = intent.getIntExtra(SessionIntents.EXTRA_PORT, SessionIntents.DEFAULT_PORT)
                 val serverId = intent.getStringExtra(SessionIntents.EXTRA_SERVER_ID)
+                val tlsCertSha256 = intent.getStringExtra(SessionIntents.EXTRA_TLS_CERT_SHA256)
                 val discovered = active.state.value.discovered
                     .firstOrNull { it.serverId == serverId && it.host == host }
                 val targetHost = discovered?.host ?: host
@@ -202,7 +204,7 @@ class CameraStreamService : Service() {
                 } else {
                     when {
                         discovered != null -> active.connectTo(discovered)
-                        host != null -> active.connectManually(host, port)
+                        host != null -> active.connectManually(host, port, tlsCertSha256)
                         else -> Log.w("connect request without a host")
                     }
                 }
@@ -223,12 +225,13 @@ class CameraStreamService : Service() {
                 val host = intent.getStringExtra(SessionIntents.EXTRA_HOST)
                 val port = intent.getIntExtra(SessionIntents.EXTRA_PORT, SessionIntents.DEFAULT_PORT)
                 val token = intent.getStringExtra(SessionIntents.EXTRA_TOKEN)
+                val tlsCertSha256 = intent.getStringExtra(SessionIntents.EXTRA_TLS_CERT_SHA256)
                 when {
                     host.isNullOrBlank() || token.isNullOrBlank() ->
                         Log.w("pairing connect without a host or token")
                     !isAuthorizedConnectTarget(intent, host) ->
                         Log.w("rejected external $action for non-loopback host")
-                    else -> active.connectWithToken(host, port, token)
+                    else -> active.connectWithToken(host, port, token, tlsCertSha256)
                 }
             }
 
@@ -299,6 +302,7 @@ class CameraStreamService : Service() {
         releaseStreamLocks()
         stopSessionOffMain()
         foregroundStarted = false
+        foregroundServiceType = 0
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         publish(idleState())
         setRunning(false)
@@ -384,35 +388,38 @@ class CameraStreamService : Service() {
     private fun startForegroundNow(): Boolean {
         val cameraGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
-        if (foregroundStarted) return cameraGranted
+        val audioGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        val type = computeForegroundServiceType(Build.VERSION.SDK_INT, cameraGranted, audioGranted)
+        if (!shouldUpdateForeground(foregroundStarted, foregroundServiceType, type)) {
+            return cameraGranted
+        }
 
         val state = sessionState.value
         val built = buildNotification(state)
         lastNotificationSignature = signatureOf(state)
         // A camera-typed foreground service requires the camera permission. Without
         // it the slot is still claimed, untyped, so the contract is satisfied and
-        // the service can shut itself down cleanly.
-        val audioGranted = androidx.core.content.ContextCompat.checkSelfPermission(
-            this,
-            android.Manifest.permission.RECORD_AUDIO,
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            var flags = 0
-            if (cameraGranted) flags = flags or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            if (audioGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                flags = flags or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            }
-            flags
-        } else {
-            0
-        }
+        // the service can shut itself down cleanly. If RECORD_AUDIO is granted
+        // mid-stream, `type` changes and `startForeground` is re-invoked so
+        // Android 14+ includes `FOREGROUND_SERVICE_TYPE_MICROPHONE`.
         return runCatching {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, built, type)
             foregroundStarted = true
+            foregroundServiceType = type
             cameraGranted
         }.onFailure { error ->
             Log.w("could not become a foreground service: ${error.javaClass.simpleName}")
         }.getOrDefault(false)
+    }
+
+    internal fun refreshForegroundTypeIfRunning() {
+        if (!foregroundStarted) return
+        scope.launch {
+            startForegroundNow()
+        }
     }
 
     private fun updateNotification(state: SessionState) {
@@ -576,6 +583,30 @@ class CameraStreamService : Service() {
         private const val REQUEST_STOP = 11
         private const val WAKE_LOCK_TAG = "PhoneCam::StreamWakeLock"
         private const val WIFI_LOCK_TAG = "PhoneCam::WifiLock"
+
+        internal fun computeForegroundServiceType(
+            sdkInt: Int,
+            cameraGranted: Boolean,
+            audioGranted: Boolean,
+        ): Int {
+            if (sdkInt < Build.VERSION_CODES.Q) return 0
+            var flags = 0
+            if (cameraGranted) flags = flags or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            if (audioGranted && sdkInt >= Build.VERSION_CODES.R) {
+                flags = flags or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            return flags
+        }
+
+        internal fun shouldUpdateForeground(
+            foregroundStarted: Boolean,
+            activeType: Int,
+            desiredType: Int,
+        ): Boolean = !foregroundStarted || activeType != desiredType
+
+        fun refreshForegroundType() {
+            liveInstance?.refreshForegroundTypeIfRunning()
+        }
 
         internal fun isLoopbackHost(host: String?): Boolean {
             val normalized = host?.trim()?.lowercase() ?: return false

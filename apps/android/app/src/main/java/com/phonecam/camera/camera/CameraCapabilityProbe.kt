@@ -369,7 +369,12 @@ data class EncoderCapability(
             }
 
             val hardwareCandidates = candidates.filter { info ->
-                runCatching { info.isHardwareAccelerated }.getOrDefault(false)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    runCatching { info.isHardwareAccelerated }.getOrDefault(false)
+                } else {
+                    !info.name.startsWith("OMX.google.", ignoreCase = true) &&
+                        !info.name.startsWith("c2.android.", ignoreCase = true)
+                }
             }
             val activePool = hardwareCandidates.ifEmpty { listOf(candidates.first()) }
             val videoCapsList = activePool.mapNotNull { info ->

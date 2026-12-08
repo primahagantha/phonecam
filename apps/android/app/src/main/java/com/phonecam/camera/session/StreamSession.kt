@@ -487,7 +487,13 @@ class StreamSession(
 
     private val camera = CameraController(context)
     private val health = DeviceHealth(context)
-    private val audioStreamer = AudioStreamer(identity, context) { _ ->
+    @Volatile
+    private var activeServerCertSha256: String? = null
+    private val audioStreamer = AudioStreamer(
+        identity = identity,
+        context = context,
+        certPinProvider = { activeServerCertSha256 ?: identity.pairedTlsCertSha256 },
+    ) { _ ->
         val phase = _state.value.phase
         if (phase == SessionState.Phase.CONNECTED || phase == SessionState.Phase.STREAMING) {
             sendState()
@@ -785,22 +791,29 @@ class StreamSession(
     fun connectTo(server: DiscoveredServer) {
         manualHost = server.host
         manualPort = server.port
-        connect(server.host, server.port, null)
+        val pin = identity.getTlsCertSha256(server.serverId) ?: server.tlsCertSha256
+        connect(server.host, server.port, null, pin)
     }
 
     /** Manual IP fallback, typed by the user on the phone (§9 priority 3). */
-    fun connectManually(host: String, port: Int) {
+    fun connectManually(host: String, port: Int, expectedCertSha256: String? = null) {
         manualHost = host
         manualPort = port
         identity.rememberEndpoint(host, port)
-        connect(host, port, null)
+        val pin = expectedCertSha256 ?: identity.pairedTlsCertSha256
+        connect(host, port, null, pin)
     }
 
     /** QR pairing (§9 priority 1). */
-    fun connectWithToken(host: String, port: Int, token: String) {
+    fun connectWithToken(
+        host: String,
+        port: Int,
+        token: String,
+        expectedCertSha256: String? = null,
+    ) {
         manualHost = host
         manualPort = port
-        connect(host, port, token)
+        connect(host, port, token, expectedCertSha256)
     }
 
     fun disconnect(notifyPeer: Boolean = true) {
@@ -820,6 +833,7 @@ class StreamSession(
             runCatching { control?.close() }
         }
         control = null
+        activeServerCertSha256 = null
         // Back to looking for a PC: the beacon had been off for the duration of
         // the connection, and a phone that has just lost its desktop is exactly
         // when the user needs to see it again.
@@ -844,7 +858,8 @@ class StreamSession(
                 ?: _state.value.discovered.firstOrNull { it.pairingOpen }
             if (known != null && control == null) {
                 Log.i("auto-connecting to discovered desktop ${known.serverId}")
-                connect(known.host, known.port, null)
+                val pin = identity.getTlsCertSha256(known.serverId) ?: known.tlsCertSha256
+                connect(known.host, known.port, null, pin)
                 return@launch
             }
 
@@ -852,7 +867,7 @@ class StreamSession(
             val port = manualPort ?: identity.lastPort.takeIf { it > 0 }
             if (host != null && port != null && control == null && identity.hasSecret) {
                 Log.i("auto-connecting to remembered endpoint $host:$port")
-                connect(host, port, null)
+                connect(host, port, null, identity.pairedTlsCertSha256)
             }
         }
     }
@@ -866,15 +881,25 @@ class StreamSession(
      * then dials. The reconnect timer deliberately does not come through here —
      * it must not reset the very counter that bounds it (see [dial]).
      */
-    private fun connect(host: String, port: Int, token: String?) {
+    private fun connect(
+        host: String,
+        port: Int,
+        token: String?,
+        expectedCertSha256: String? = null,
+    ) {
         if (controlJob?.isActive == true) return
         // A fresh connect supersedes any scheduled retry and starts a new budget.
         stopReconnecting()
-        dial(host, port, token)
+        dial(host, port, token, expectedCertSha256)
     }
 
     /** The dial itself, shared by a user connect and by the reconnect timer. */
-    private fun dial(host: String, port: Int, token: String?) {
+    private fun dial(
+        host: String,
+        port: Int,
+        token: String?,
+        expectedCertSha256: String? = null,
+    ) {
         if (controlJob?.isActive == true) return
 
         // A new attempt supersedes any approval wait the previous one left armed;
@@ -898,12 +923,14 @@ class StreamSession(
         )
 
         controlJob = scope.launch {
+            val resolvedPin = expectedCertSha256 ?: activeServerCertSha256
             var result = PeerConnection.dialWithTokenOrSecret(
                 identity = identity,
                 host = host,
                 port = port,
                 role = ChannelRole.CONTROL,
                 token = token,
+                expectedCertSha256 = resolvedPin,
             )
 
             // The PC does not know this phone any more.
@@ -927,10 +954,11 @@ class StreamSession(
                     port = port,
                     role = ChannelRole.CONTROL,
                     token = null,
+                    expectedCertSha256 = resolvedPin,
                 )
             }
 
-            handleDialResult(result, host, port, token)
+            handleDialResult(result, host, port, token, resolvedPin)
         }
     }
 
@@ -939,6 +967,7 @@ class StreamSession(
         host: String,
         port: Int,
         token: String?,
+        expectedCertSha256: String? = null,
     ) {
         when (result) {
             is DialResult.Ok -> {
@@ -954,19 +983,27 @@ class StreamSession(
 
                 // A token dial returns the freshly minted device secret (§4.2).
                 val body = connection.response.body
-                val secret = body.jsonObject()?.get("deviceSecret")?.jsonPrimitive?.contentOrNullSafe()
-                val serverId = body.jsonObject()?.get("serverId")?.jsonPrimitive?.contentOrNullSafe()
-                val serverName = body.jsonObject()?.get("name")?.jsonPrimitive?.contentOrNullSafe()
+                val jsonBody = body.jsonObject()
+                val secret = jsonBody?.get("deviceSecret")?.jsonPrimitive?.contentOrNullSafe()
+                val serverId = jsonBody?.get("serverId")?.jsonPrimitive?.contentOrNullSafe()
+                val serverName = jsonBody?.get("name")?.jsonPrimitive?.contentOrNullSafe()
+                val responseCert = jsonBody?.get("tlsCertSha256")?.jsonPrimitive?.contentOrNullSafe()
+                val verifiedCert = connection.peerCertSha256 ?: responseCert ?: expectedCertSha256
+                if (verifiedCert != null) {
+                    activeServerCertSha256 = verifiedCert
+                    identity.setTlsCertSha256(serverId ?: identity.pairedServerId, verifiedCert)
+                }
                 // The desktop keys the secret by the id it minted, so this must be
                 // stored with it or every later connection authenticates as a
                 // device the desktop has never seen (§4.2 step 4).
-                val assignedId = body.jsonObject()?.get("deviceId")?.jsonPrimitive?.contentOrNullSafe()
+                val assignedId = jsonBody?.get("deviceId")?.jsonPrimitive?.contentOrNullSafe()
                 if (secret != null && secret.hexToBytesOrNull() != null && serverId != null) {
                     identity.rememberPairing(
                         serverId = serverId,
                         serverName = serverName ?: "PhoneCam Desktop",
                         secretHex = secret,
                         deviceId = assignedId,
+                        tlsCertSha256 = verifiedCert,
                     )
                     Log.i("paired with ${serverName ?: serverId} (secret ${Auth.secretFingerprint(secret)})")
                 }
@@ -997,6 +1034,14 @@ class StreamSession(
                 // The desktop is prompting the user. Keep the socket open and wait
                 // for the decision, which arrives as a control message (§4.3).
                 control = result.connection
+                val jsonBody = result.connection.response.body.jsonObject()
+                val responseCert = jsonBody?.get("tlsCertSha256")?.jsonPrimitive?.contentOrNullSafe()
+                val serverId = jsonBody?.get("serverId")?.jsonPrimitive?.contentOrNullSafe()
+                val verifiedCert = result.connection.peerCertSha256 ?: responseCert ?: expectedCertSha256
+                if (verifiedCert != null) {
+                    activeServerCertSha256 = verifiedCert
+                    identity.setTlsCertSha256(serverId, verifiedCert)
+                }
                 Log.i("awaiting pairing approval on the desktop")
                 _state.value = _state.value.copy(
                     phase = SessionState.Phase.CONNECTING,
@@ -1062,6 +1107,7 @@ class StreamSession(
                     port,
                     token,
                     "PhoneCam couldn't reach your PC. Check that it is on and on the same network, then try again.",
+                    expectedCertSha256,
                 )
             }
             is DialResult.Failed -> fail(result.message)
@@ -1136,7 +1182,13 @@ class StreamSession(
         return (candidates.firstOrNull { it.knowsThisDevice } ?: candidates.firstOrNull())?.host
     }
 
-    private fun scheduleReconnect(host: String, port: Int, token: String?, finalMessage: String) {
+    private fun scheduleReconnect(
+        host: String,
+        port: Int,
+        token: String?,
+        finalMessage: String,
+        expectedCertSha256: String? = null,
+    ) {
         if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
             reconnectAttempts = 0
             // The phone is on its own again and the user needs to see it on the
@@ -1172,7 +1224,7 @@ class StreamSession(
             discovery.probe()
             delay(delayMs)
             reconnectAttempts++
-            dial(host, port, token)
+            dial(host, port, token, expectedCertSha256)
         }
     }
 
@@ -1452,6 +1504,7 @@ class StreamSession(
                     val host = _state.value.host
                     val port = _state.value.port
                     if (host != null && port != null) {
+                        com.phonecam.camera.service.CameraStreamService.refreshForegroundType()
                         audioStreamer.start(host, port)
                     }
                 } else {
@@ -1477,7 +1530,7 @@ class StreamSession(
                 runCatching { control?.close() }
                 control = null
                 if (host != null && port != null) {
-                    connect(host, port, message.token)
+                    connect(host, port, message.token, activeServerCertSha256 ?: identity.pairedTlsCertSha256)
                 }
             }
 
@@ -1874,6 +1927,7 @@ class StreamSession(
                         host = host,
                         port = port,
                         role = ChannelRole.VIDEO,
+                        expectedCertSha256 = activeServerCertSha256 ?: identity.pairedTlsCertSha256,
                     )
                     if (videoResult !is DialResult.Ok) {
                         Log.w("video channel rejected: ${videoResult.javaClass.simpleName}")

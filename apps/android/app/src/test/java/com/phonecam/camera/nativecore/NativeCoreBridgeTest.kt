@@ -208,6 +208,13 @@ class NativeCoreBridgeTest {
         assertNull(NativeCore.validateQrPayload("""{"protocol":"phonecam","version":2,"host":"1.2.3.4","port":48721,"token":"$token"}"""))
         assertNull(NativeCore.validateQrPayload("""{"protocol":"phonecam","version":1,"host":"1.2.3.4","port":0,"token":"$token"}"""))
         assertNull(NativeCore.validateQrPayload("""{"protocol":"phonecam","version":1,"host":"1.2.3.4","port":48721,"token":"not-hex"}"""))
+
+        val certFp = "ab".repeat(32)
+        val withTls = """{"protocol":"phonecam","version":1,"host":"192.168.1.50","port":48721,"token":"$token","tlsCertSha256":"$certFp"}"""
+        val normTls = NativeCore.validateQrPayload(withTls)
+        assertNotNull(normTls)
+        assertEquals(certFp, Json.parseToJsonElement(normTls!!).jsonObject["tlsCertSha256"]!!.jsonPrimitive.content)
+        assertNull(NativeCore.validateQrPayload("""{"protocol":"phonecam","version":1,"host":"192.168.1.50","port":48721,"token":"$token","tlsCertSha256":"bad"}"""))
     }
 
     @Test
@@ -224,7 +231,9 @@ class NativeCoreBridgeTest {
               "pairingOpen":true,
               "pairedDeviceIds":["android-aaa","android-bbb"],
               "busy":false,
-              "version":"1.0.0"
+              "version":"1.6.0",
+              "tlsCertSha256":"${"cd".repeat(32)}",
+              "capabilities":["tls1.3","audio-pts-v1"]
             }
         """.trimIndent().toByteArray(Charsets.UTF_8)
 
@@ -245,6 +254,8 @@ class NativeCoreBridgeTest {
         assertTrue(server.knowsThisDevice)
         assertFalse(server.busy)
         assertEquals(42_000L, server.lastSeenMs)
+        assertEquals("cd".repeat(32), server.tlsCertSha256)
+        assertEquals(listOf("tls1.3", "audio-pts-v1"), server.capabilities)
 
         val probe = """{"t":"phonecam.probe","v":1,"role":"phone"}""".toByteArray(Charsets.UTF_8)
         assertNull(NativeCore.parseDiscoveryBeacon(probe))
@@ -340,5 +351,38 @@ class NativeCoreBridgeTest {
         )
         assertTrue("10k JNI header encodes took ${hdrMs}ms (expected < 500ms)", hdrMs < 500.0)
         assertTrue("1k JNI auth calls took ${authMs}ms (expected < 1000ms)", authMs < 1000.0)
+    }
+
+    @Test
+    fun `encodeAudioPacketHeaderInto and decodeAudioPacketHeader match PCMA 20B big-endian wire contract`() {
+        val scratch = ByteArray(28) { 0x33 }
+        NativeCore.encodeAudioPacketHeaderInto(
+            dst = scratch,
+            offset = 4,
+            flags = 2,
+            channels = 1,
+            ptsUs = 0x0102_0304_0506_0708L,
+            payloadLen = 2048,
+        )
+        assertArrayEquals(byteArrayOf(0x33, 0x33, 0x33, 0x33), scratch.copyOfRange(0, 4))
+        assertArrayEquals(byteArrayOf(0x33, 0x33, 0x33, 0x33), scratch.copyOfRange(24, 28))
+
+        val buf = ByteBuffer.wrap(scratch, 4, Proto.AUDIO_HEADER_SIZE).order(ByteOrder.BIG_ENDIAN)
+        assertEquals(Proto.AUDIO_MAGIC, buf.int)
+        assertEquals(2, buf.get().toInt() and 0xFF)
+        assertEquals(1, buf.get().toInt() and 0xFF)
+        assertEquals(0, buf.short.toInt())
+        assertEquals(0x0102_0304_0506_0708L, buf.long)
+        assertEquals(2048, buf.int)
+
+        val decoded = NativeCore.decodeAudioPacketHeader(scratch.copyOfRange(4, 24))
+        assertArrayEquals(longArrayOf(2L, 1L, 0x0102_0304_0506_0708L, 2048L), decoded)
+
+        try {
+            NativeCore.encodeAudioPacketHeaderInto(scratch, 0, 0, 1, 0L, Proto.MAX_AUDIO_PAYLOAD + 1)
+            fail("expected IOException for oversized audio payload")
+        } catch (_: IOException) {
+            // expected
+        }
     }
 }

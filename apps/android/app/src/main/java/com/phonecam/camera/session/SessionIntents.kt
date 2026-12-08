@@ -57,6 +57,7 @@ object SessionIntents {
     const val EXTRA_PORT = "port"
     const val EXTRA_TOKEN = "token"
     const val EXTRA_SERVER_ID = "serverId"
+    const val EXTRA_TLS_CERT_SHA256 = "tlsCertSha256"
     const val EXTRA_CAMERA = "camera"
     const val EXTRA_RESOLUTION = "resolution"
     const val EXTRA_FPS = "fps"
@@ -104,11 +105,18 @@ object SessionIntents {
 
     fun disconnect(context: Context): Intent = intent(context, ACTION_DISCONNECT)
 
-    fun connectDiscovered(context: Context, serverId: String, host: String, port: Int): Intent =
+    fun connectDiscovered(
+        context: Context,
+        serverId: String,
+        host: String,
+        port: Int,
+        tlsCertSha256: String? = null,
+    ): Intent =
         intent(context, ACTION_CONNECT_DISCOVERED) {
             putExtra(EXTRA_SERVER_ID, serverId)
             putExtra(EXTRA_HOST, host)
             putExtra(EXTRA_PORT, port)
+            if (tlsCertSha256 != null) putExtra(EXTRA_TLS_CERT_SHA256, tlsCertSha256)
         }
 
     fun connectManual(context: Context, host: String, port: Int): Intent =
@@ -117,11 +125,18 @@ object SessionIntents {
             putExtra(EXTRA_PORT, port)
         }
 
-    fun connectWithToken(context: Context, host: String, port: Int, token: String): Intent =
+    fun connectWithToken(
+        context: Context,
+        host: String,
+        port: Int,
+        token: String,
+        tlsCertSha256: String? = null,
+    ): Intent =
         intent(context, ACTION_CONNECT_TOKEN) {
             putExtra(EXTRA_HOST, host)
             putExtra(EXTRA_PORT, port)
             putExtra(EXTRA_TOKEN, token)
+            if (tlsCertSha256 != null) putExtra(EXTRA_TLS_CERT_SHA256, tlsCertSha256)
         }
 
     fun refreshCapabilities(context: Context): Intent = intent(context, ACTION_REFRESH_CAPABILITIES)

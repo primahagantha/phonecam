@@ -119,6 +119,17 @@ object NativeCore {
 
     external fun decodeVideoPacketHeader(header24: ByteArray): LongArray
 
+    external fun encodeAudioPacketHeaderInto(
+        dst: ByteArray,
+        offset: Int,
+        flags: Int,
+        channels: Int,
+        ptsUs: Long,
+        payloadLen: Int,
+    )
+
+    external fun decodeAudioPacketHeader(header20: ByteArray): LongArray
+
     external fun validateQrPayload(raw: String): String?
 
     external fun parseDiscoveryBeacon(jsonBytes: ByteArray): String?

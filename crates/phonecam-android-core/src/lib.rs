@@ -17,6 +17,11 @@ use phonecam_protocol::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const AUDIO_MAGIC: u32 = 0x5043_4D41;
+pub const AUDIO_MAGIC_BYTES: [u8; 4] = [0x50, 0x43, 0x4D, 0x41];
+pub const AUDIO_HEADER_SIZE: usize = 20;
+pub const MAX_AUDIO_PAYLOAD: usize = 65_536;
+
 pub const NATIVE_VERSION: &str = concat!(
     "phonecam-android-core/",
     env!("CARGO_PKG_VERSION"),
@@ -165,6 +170,9 @@ fn build_video_header_frame(
     codec: i32,
     payload_len: i32,
 ) -> Result<[u8; 4 + VIDEO_HEADER_SIZE], NativeError> {
+    let frame_id_u32 = u32::try_from(frame_id).map_err(|_| {
+        NativeError::IllegalArgument(format!("frameId out of u32 range: {frame_id}"))
+    })?;
     if payload_len < 0 || (payload_len as usize) > MAX_VIDEO_PAYLOAD {
         return Err(NativeError::Io(format!(
             "video payload length out of range: {payload_len}"
@@ -173,7 +181,7 @@ fn build_video_header_frame(
     let total_len = (VIDEO_HEADER_SIZE + payload_len as usize) as u32;
     let mut out = [0u8; 4 + VIDEO_HEADER_SIZE];
     out[0..4].copy_from_slice(&total_len.to_be_bytes());
-    out[4..8].copy_from_slice(&(frame_id as u32).to_be_bytes());
+    out[4..8].copy_from_slice(&frame_id_u32.to_be_bytes());
     out[8..16].copy_from_slice(&pts_us.to_be_bytes());
     out[16] = flags as u8;
     out[17] = codec as u8;
@@ -275,6 +283,99 @@ pub fn decode_video_packet_header(header24: &[u8]) -> Result<[i64; 5], NativeErr
     Ok([frame_id, pts_us, flags, codec, payload_len])
 }
 
+fn build_audio_header_frame(
+    flags: i32,
+    channels: i32,
+    pts_us: i64,
+    payload_len: i32,
+) -> Result<[u8; AUDIO_HEADER_SIZE], NativeError> {
+    let flags_u8 = u8::try_from(flags)
+        .map_err(|_| NativeError::IllegalArgument(format!("audio flags out of range: {flags}")))?;
+    let channels_u8 = u8::try_from(channels).map_err(|_| {
+        NativeError::IllegalArgument(format!("audio channels out of range: {channels}"))
+    })?;
+    if channels_u8 == 0 {
+        return Err(NativeError::IllegalArgument(
+            "audio channels must be at least 1".into(),
+        ));
+    }
+    let pts = u64::try_from(pts_us).map_err(|_| {
+        NativeError::IllegalArgument(format!("audio pts_us must be non-negative: {pts_us}"))
+    })?;
+    if payload_len < 0 || (payload_len as usize) > MAX_AUDIO_PAYLOAD {
+        return Err(NativeError::Io(format!(
+            "audio payload length out of range: {payload_len}"
+        )));
+    }
+    let mut out = [0u8; AUDIO_HEADER_SIZE];
+    out[0..4].copy_from_slice(&AUDIO_MAGIC_BYTES);
+    out[4] = flags_u8;
+    out[5] = channels_u8;
+    // out[6..8] reserved = 0
+    out[8..16].copy_from_slice(&pts.to_be_bytes());
+    out[16..20].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    Ok(out)
+}
+
+/// Writes the 20-byte big-endian audio packet header into `dst[offset..offset + 20]` without allocating.
+pub fn encode_audio_packet_header_into(
+    dst: &mut [u8],
+    offset: i32,
+    flags: i32,
+    channels: i32,
+    pts_us: i64,
+    payload_len: i32,
+) -> Result<(), NativeError> {
+    if offset < 0 {
+        return Err(NativeError::IndexOutOfBounds(format!(
+            "negative destination offset: {offset}"
+        )));
+    }
+    let start = offset as usize;
+    let end = start
+        .checked_add(AUDIO_HEADER_SIZE)
+        .ok_or_else(|| NativeError::IndexOutOfBounds("destination offset overflow".into()))?;
+    if end > dst.len() {
+        return Err(NativeError::IndexOutOfBounds(format!(
+            "destination slice {start}..{end} exceeds length {}",
+            dst.len()
+        )));
+    }
+    let header = build_audio_header_frame(flags, channels, pts_us, payload_len)?;
+    dst[start..end].copy_from_slice(&header);
+    Ok(())
+}
+
+/// Decodes a 20-byte big-endian audio header into `[flags, channels, ptsUs, payloadLen]`.
+pub fn decode_audio_packet_header(header20: &[u8]) -> Result<[i64; 4], NativeError> {
+    if header20.len() != AUDIO_HEADER_SIZE {
+        return Err(NativeError::Io(format!(
+            "audio header must be {} bytes, got {}",
+            AUDIO_HEADER_SIZE,
+            header20.len()
+        )));
+    }
+    let magic = u32::from_be_bytes([header20[0], header20[1], header20[2], header20[3]]);
+    if magic != AUDIO_MAGIC {
+        return Err(NativeError::Io(format!(
+            "bad magic in audio header (0x{magic:08X})"
+        )));
+    }
+    let flags = header20[4] as i64;
+    let channels = header20[5] as i64;
+    let pts_us = u64::from_be_bytes(header20[8..16].try_into().unwrap());
+    let pts_i64 = i64::try_from(pts_us)
+        .map_err(|_| NativeError::Io(format!("audio pts_us overflows i64: {pts_us}")))?;
+    let payload_len =
+        u32::from_be_bytes([header20[16], header20[17], header20[18], header20[19]]) as usize;
+    if payload_len > MAX_AUDIO_PAYLOAD {
+        return Err(NativeError::Io(format!(
+            "audio payload length out of range: {payload_len}"
+        )));
+    }
+    Ok([flags, channels, pts_i64, payload_len as i64])
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NormalizedQrPayload {
@@ -285,6 +386,7 @@ struct NormalizedQrPayload {
     token: String,
     name: Option<String>,
     server_id: Option<String>,
+    tls_cert_sha256: Option<String>,
 }
 
 fn optional_non_blank_string(
@@ -298,6 +400,23 @@ fn optional_non_blank_string(
                 Some(None)
             } else {
                 Some(Some(s.clone()))
+            }
+        }
+        Some(_) => None,
+    }
+}
+
+fn optional_sha256_hex(obj: &serde_json::Map<String, Value>, key: &str) -> Option<Option<String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                Some(Some(trimmed.to_ascii_lowercase()))
+            } else {
+                None
             }
         }
         Some(_) => None,
@@ -321,16 +440,18 @@ pub fn validate_qr_payload(raw: &str) -> Option<String> {
     let token = obj.get("token")?.as_str()?.to_string();
     let name = optional_non_blank_string(obj, "name")?;
     let server_id = optional_non_blank_string(obj, "serverId")?;
+    let tls_cert_sha256 = optional_sha256_hex(obj, "tlsCertSha256")?;
 
-    let proto_qr = QrPayload {
-        protocol: protocol.clone(),
-        version,
-        host: host.clone(),
-        port,
-        token: token.clone(),
-        name: name.clone().unwrap_or_default(),
-        server_id: server_id.clone().unwrap_or_default(),
-    };
+    let proto_qr: QrPayload = serde_json::from_value(serde_json::json!({
+        "protocol": protocol,
+        "version": version,
+        "host": host,
+        "port": port,
+        "token": token,
+        "name": name.clone().unwrap_or_default(),
+        "serverId": server_id.clone().unwrap_or_default(),
+    }))
+    .ok()?;
     if !proto_qr.is_well_formed() {
         return None;
     }
@@ -343,6 +464,7 @@ pub fn validate_qr_payload(raw: &str) -> Option<String> {
         token,
         name,
         server_id,
+        tls_cert_sha256,
     };
     serde_json::to_string(&normalized).ok()
 }
@@ -370,6 +492,10 @@ struct RawDesktopBeacon {
     busy: bool,
     #[serde(default)]
     version: Option<String>,
+    #[serde(default)]
+    tls_cert_sha256: Option<Value>,
+    #[serde(default)]
+    capabilities: Vec<Value>,
 }
 
 /// Validates a PhoneCam UDP desktop discovery beacon and returns normalized `DesktopBeacon` JSON.
@@ -387,6 +513,20 @@ pub fn parse_discovery_beacon(json_bytes: &[u8]) -> Option<String> {
     if port == 0 {
         return None;
     }
+    let tls_cert_sha256 = match raw.tls_cert_sha256 {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                Some(trimmed.to_ascii_lowercase())
+            } else {
+                return None;
+            }
+        }
+        Some(_) => return None,
+    };
     let name = raw
         .name
         .filter(|s| !s.trim().is_empty())
@@ -399,22 +539,39 @@ pub fn parse_discovery_beacon(json_bytes: &[u8]) -> Option<String> {
             _ => None,
         })
         .collect();
+    let capabilities: Vec<String> = raw
+        .capabilities
+        .into_iter()
+        .filter_map(|v| match v {
+            Value::String(s) if !s.trim().is_empty() => Some(s),
+            _ => None,
+        })
+        .collect();
 
-    let beacon = DesktopBeacon {
-        t: raw.t,
-        v: raw.v,
-        role: raw.role,
-        server_id: raw.server_id,
+    let beacon = DesktopBeacon::new(
+        raw.server_id,
         name,
-        host: raw.host.unwrap_or_default(),
+        raw.host.unwrap_or_default(),
         port,
-        pairing_open: raw.pairing_open,
-        pairing_id: raw.pairing_id.filter(|s| !s.trim().is_empty()),
+        raw.pairing_open,
+        raw.pairing_id.filter(|s| !s.trim().is_empty()),
         paired_device_ids,
-        busy: raw.busy,
-        version: raw.version.unwrap_or_default(),
-    };
-    serde_json::to_string(&beacon).ok()
+        raw.busy,
+        raw.version.unwrap_or_default(),
+    );
+    let mut val = serde_json::to_value(&beacon).ok()?;
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(fp) = tls_cert_sha256 {
+            obj.insert("tlsCertSha256".to_string(), Value::String(fp));
+        }
+        if !capabilities.is_empty() {
+            obj.insert(
+                "capabilities".to_string(),
+                Value::Array(capabilities.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+    serde_json::to_string(&val).ok()
 }
 
 /* ------------------------------------------------------------------ */
@@ -478,16 +635,30 @@ fn read_exact_jbyte_array<const N: usize>(
     Ok(buf.map(|b| b as u8))
 }
 
+fn clear_pending_exception(env: &mut JNIEnv<'_>) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 fn to_jstring(env: &mut JNIEnv<'_>, value: &str) -> jstring {
-    env.new_string(value)
-        .map(|s| s.into_raw())
-        .unwrap_or(ptr::null_mut())
+    match env.new_string(value) {
+        Ok(s) => s.into_raw(),
+        Err(_) => {
+            clear_pending_exception(env);
+            ptr::null_mut()
+        }
+    }
 }
 
 fn to_jbyte_array(env: &mut JNIEnv<'_>, bytes: &[u8]) -> jbyteArray {
-    env.byte_array_from_slice(bytes)
-        .map(|a| a.into_raw())
-        .unwrap_or(ptr::null_mut())
+    match env.byte_array_from_slice(bytes) {
+        Ok(a) => a.into_raw(),
+        Err(_) => {
+            clear_pending_exception(env);
+            ptr::null_mut()
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -805,12 +976,96 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_decodeVide
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_encodeAudioPacketHeaderInto<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    dst: JByteArray<'local>,
+    offset: jint,
+    flags: jint,
+    channels: jint,
+    pts_us: jlong,
+    payload_len: jint,
+) {
+    let res = (|| {
+        if dst.is_null() {
+            return Err(NativeError::IllegalArgument("dst must not be null".into()));
+        }
+        if offset < 0 {
+            return Err(NativeError::IndexOutOfBounds(format!(
+                "negative destination offset: {offset}"
+            )));
+        }
+        let dst_len = env
+            .get_array_length(&dst)
+            .map_err(|e| NativeError::Io(format!("failed to read dst length: {e}")))?;
+        let start = offset as usize;
+        let end = start
+            .checked_add(AUDIO_HEADER_SIZE)
+            .ok_or_else(|| NativeError::IndexOutOfBounds("destination offset overflow".into()))?;
+        if dst_len < 0 || end > dst_len as usize {
+            return Err(NativeError::IndexOutOfBounds(format!(
+                "destination slice {start}..{end} exceeds length {dst_len}"
+            )));
+        }
+        let bytes = build_audio_header_frame(flags, channels, pts_us, payload_len)?;
+        let jbytes: [i8; AUDIO_HEADER_SIZE] = bytes.map(|b| b as i8);
+        env.set_byte_array_region(&dst, offset, &jbytes)
+            .map_err(|e| NativeError::Io(format!("failed to write audio header into dst: {e}")))?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        err.throw(&mut env);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_decodeAudioPacketHeader<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    header20: JByteArray<'local>,
+) -> jlongArray {
+    let res = (|| {
+        let raw = read_exact_jbyte_array::<AUDIO_HEADER_SIZE>(
+            &mut env,
+            &header20,
+            || NativeError::Io("audio header is null".into()),
+            |len| {
+                NativeError::Io(format!(
+                    "audio header must be {AUDIO_HEADER_SIZE} bytes, got {len}"
+                ))
+            },
+        )?;
+        decode_audio_packet_header(&raw)
+    })();
+    match res {
+        Ok(vals) => {
+            let Ok(arr) = env.new_long_array(4) else {
+                return ptr::null_mut();
+            };
+            if env.set_long_array_region(&arr, 0, &vals).is_err() {
+                return ptr::null_mut();
+            }
+            arr.into_raw()
+        }
+        Err(err) => {
+            err.throw(&mut env);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_validateQrPayload<'local>(
     mut env: JNIEnv<'local>,
     _cls: JClass<'local>,
     raw: JString<'local>,
 ) -> jstring {
     let Ok(Some(text)) = read_optional_jstring(&mut env, &raw, "raw") else {
+        clear_pending_exception(&mut env);
         return ptr::null_mut();
     };
     match validate_qr_payload(&text) {
@@ -831,6 +1086,7 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_parseDisco
         return ptr::null_mut();
     }
     let Ok(raw) = read_jbyte_array(&mut env, &json_bytes, "jsonBytes") else {
+        clear_pending_exception(&mut env);
         return ptr::null_mut();
     };
     match parse_discovery_beacon(&raw) {
@@ -1050,6 +1306,14 @@ mod tests {
             Err(NativeError::Io(_))
         ));
         assert!(matches!(
+            encode_video_packet_header(-1, 0, 0, 1, 8),
+            Err(NativeError::IllegalArgument(_))
+        ));
+        assert!(matches!(
+            encode_video_packet_header(i64::from(u32::MAX) + 1, 0, 0, 1, 8),
+            Err(NativeError::IllegalArgument(_))
+        ));
+        assert!(matches!(
             encode_video_packet(0, 0, 0, 1, &payload, 5, 10),
             Err(NativeError::IndexOutOfBounds(_))
         ));
@@ -1092,6 +1356,62 @@ mod tests {
             r#"{"protocol":"phonecam","version":1,"host":"192.168.1.24","port":8765,"token":"nope"}"#
         )
         .is_none());
+
+        let cert_fp = "Ab".repeat(32);
+        let with_tls = format!(
+            r#"{{"protocol":"phonecam","version":1,"host":"192.168.1.24","port":48721,"token":"{token}","tlsCertSha256":"{cert_fp}"}}"#
+        );
+        let v_tls: Value = serde_json::from_str(&validate_qr_payload(&with_tls).unwrap()).unwrap();
+        assert_eq!(v_tls["tlsCertSha256"], "ab".repeat(32));
+
+        let bad_tls = format!(
+            r#"{{"protocol":"phonecam","version":1,"host":"192.168.1.24","port":48721,"token":"{token}","tlsCertSha256":"short"}}"#
+        );
+        assert!(validate_qr_payload(&bad_tls).is_none());
+    }
+
+    #[test]
+    fn audio_packet_header_round_trip_and_bounds() {
+        let mut buf = [0xCCu8; 28];
+        encode_audio_packet_header_into(&mut buf, 4, 2, 1, 987_654_321, 2048).unwrap();
+        assert_eq!(&buf[..4], &[0xCC; 4]);
+        assert_eq!(&buf[4..8], b"PCMA");
+        assert_eq!(buf[8], 2);
+        assert_eq!(buf[9], 1);
+        assert_eq!(&buf[10..12], &[0, 0]);
+        assert_eq!(
+            u64::from_be_bytes(buf[12..20].try_into().unwrap()),
+            987_654_321
+        );
+        assert_eq!(u32::from_be_bytes(buf[20..24].try_into().unwrap()), 2048);
+        assert_eq!(&buf[24..], &[0xCC; 4]);
+
+        let decoded = decode_audio_packet_header(&buf[4..24]).unwrap();
+        assert_eq!(decoded, [2, 1, 987_654_321, 2048]);
+
+        assert!(matches!(
+            encode_audio_packet_header_into(&mut buf, 0, 0, 1, 0, (MAX_AUDIO_PAYLOAD + 1) as i32),
+            Err(NativeError::Io(_))
+        ));
+        assert!(matches!(
+            encode_audio_packet_header_into(&mut buf, 0, 0, 0, 0, 2048),
+            Err(NativeError::IllegalArgument(_))
+        ));
+        assert!(matches!(
+            encode_audio_packet_header_into(&mut buf, 0, 0, 1, -1, 2048),
+            Err(NativeError::IllegalArgument(_))
+        ));
+        assert!(matches!(
+            encode_audio_packet_header_into(&mut buf, 9, 0, 1, 0, 2048),
+            Err(NativeError::IndexOutOfBounds(_))
+        ));
+
+        let mut bad_magic = buf[4..24].to_vec();
+        bad_magic[0] = b'X';
+        assert!(matches!(
+            decode_audio_packet_header(&bad_magic),
+            Err(NativeError::Io(_))
+        ));
     }
 
     #[test]

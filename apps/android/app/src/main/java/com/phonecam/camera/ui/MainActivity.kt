@@ -293,10 +293,11 @@ private fun PhoneCamScreen(viewModel: PhoneCamViewModel) {
         val host = data?.getStringExtra(QrScanActivity.EXTRA_HOST)
         val port = data?.getIntExtra(QrScanActivity.EXTRA_PORT, 0) ?: 0
         val token = data?.getStringExtra(QrScanActivity.EXTRA_TOKEN)
+        val tlsCertSha256 = data?.getStringExtra(QrScanActivity.EXTRA_TLS_CERT_SHA256)
         if (host.isNullOrBlank() || token.isNullOrBlank() || port !in 1..65535) {
             viewModel.reportInvalidQr()
         } else {
-            viewModel.connectWithToken(host, port, token)
+            viewModel.connectWithToken(host, port, token, tlsCertSha256)
             viewModel.reportQrDispatched()
         }
     }
@@ -307,6 +308,9 @@ private fun PhoneCamScreen(viewModel: PhoneCamViewModel) {
             if (event == Lifecycle.Event.ON_RESUME) {
                 cameraGranted = context.hasCameraPermission()
                 notificationGranted = context.hasNotificationPermission()
+                if (isRunning) {
+                    com.phonecam.camera.service.CameraStreamService.refreshForegroundType()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

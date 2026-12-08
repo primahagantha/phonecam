@@ -1,6 +1,8 @@
 package com.phonecam.camera.service
 
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
 import com.phonecam.camera.session.SessionIntents
 import com.phonecam.camera.session.snapOrientationDegrees
 import com.phonecam.camera.ui.ScreenMode
@@ -91,5 +93,69 @@ class AndroidAuditFixesTest {
         assertEquals(30, com.phonecam.camera.ui.components.maxFpsForSelectedResolution(cam, "3840x2160"))
         assertEquals(60, com.phonecam.camera.ui.components.maxFpsForSelectedResolution(cam, "1920x1080"))
         assertEquals(60, com.phonecam.camera.ui.components.maxFpsForSelectedResolution(cam, "auto"))
+    }
+
+    @Test
+    fun `foreground service type updates when RECORD_AUDIO is granted mid-stream`() {
+        val camOnly = CameraStreamService.computeForegroundServiceType(
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            cameraGranted = true,
+            audioGranted = false,
+        )
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA, camOnly)
+
+        val camAndMic = CameraStreamService.computeForegroundServiceType(
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            cameraGranted = true,
+            audioGranted = true,
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            camAndMic,
+        )
+
+        assertFalse(
+            CameraStreamService.shouldUpdateForeground(
+                foregroundStarted = true,
+                activeType = camOnly,
+                desiredType = camOnly,
+            ),
+        )
+        assertTrue(
+            CameraStreamService.shouldUpdateForeground(
+                foregroundStarted = true,
+                activeType = camOnly,
+                desiredType = camAndMic,
+            ),
+        )
+    }
+
+    @Test
+    fun `setPreviewSurface(null) triggers session rebuild even during constrained high-speed session`() {
+        assertFalse(
+            com.phonecam.camera.camera.CameraController.shouldSkipPreviewSurfaceRebuild(
+                surface = null,
+                isHighSpeedSession = true,
+            ),
+        )
+        assertFalse(
+            com.phonecam.camera.camera.CameraController.shouldSkipPreviewSurfaceRebuild(
+                surface = null,
+                isHighSpeedSession = false,
+            ),
+        )
+        val dummySurface = android.view.Surface(android.graphics.SurfaceTexture(0))
+        assertTrue(
+            com.phonecam.camera.camera.CameraController.shouldSkipPreviewSurfaceRebuild(
+                surface = dummySurface,
+                isHighSpeedSession = true,
+            ),
+        )
+        assertFalse(
+            com.phonecam.camera.camera.CameraController.shouldSkipPreviewSurfaceRebuild(
+                surface = dummySurface,
+                isHighSpeedSession = false,
+            ),
+        )
     }
 }

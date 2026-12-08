@@ -34,15 +34,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-/**
- * Why pro controls are locked while a constrained 60 fps high-speed session
- * is live. Kept here (rather than in `strings.xml`) because this change owns
- * the view model but not the resources; the screen renders it verbatim.
- */
-private const val PRO_CONTROLS_LOCKED_REASON =
-    "Exposure, white balance and anti-flicker are unavailable in the 60 fps high-speed " +
-        "session and apply again below 60 fps. Focus still works."
-
 /** The facts about this phone that the diagnostics panel shows (PRD §62). */
 data class IdentitySnapshot(
     val deviceId: String,
@@ -174,7 +165,7 @@ class PhoneCamViewModel(application: Application) : AndroidViewModel(application
     val proControlsLockReason: StateFlow<String?> = state
         .map { session ->
             if (session.actualFpsMode == ResolvedVideoConfig.FPS_MODE_HIGH_SPEED) {
-                PRO_CONTROLS_LOCKED_REASON
+                getApplication<Application>().getString(R.string.pro_controls_locked_high_speed)
             } else {
                 null
             }
@@ -448,6 +439,7 @@ class PhoneCamViewModel(application: Application) : AndroidViewModel(application
                 serverId = server.serverId,
                 host = server.host,
                 port = server.port,
+                tlsCertSha256 = server.tlsCertSha256,
             ),
         )
     }
@@ -456,8 +448,13 @@ class PhoneCamViewModel(application: Application) : AndroidViewModel(application
         dispatch(SessionIntents.connectManual(getApplication(), host, port))
     }
 
-    fun connectWithToken(host: String, port: Int, token: String) {
-        dispatch(SessionIntents.connectWithToken(getApplication(), host, port, token))
+    fun connectWithToken(
+        host: String,
+        port: Int,
+        token: String,
+        tlsCertSha256: String? = null,
+    ) {
+        dispatch(SessionIntents.connectWithToken(getApplication(), host, port, token, tlsCertSha256))
     }
 
     fun refreshCapabilities() {

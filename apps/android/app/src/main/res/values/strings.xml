@@ -218,6 +218,7 @@
     <string name="reason_no_focus">This camera doesn\'t support autofocus.</string>
     <string name="reason_no_exposure">This camera doesn\'t report exposure control.</string>
     <string name="reason_no_white_balance">This camera doesn\'t report white balance control.</string>
+    <string name="pro_controls_locked_high_speed">Exposure, white balance and anti-flicker are unavailable in the 60 fps high-speed session and apply again below 60 fps. Focus still works.</string>
     <string name="capability_resolutions">Resolutions</string>
     <string name="capability_fps">Frame rates</string>
     <string name="capability_zoom">Zoom range</string>

@@ -79,13 +79,45 @@ class IdentityStore(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_PREVIEW_ENABLED, value).apply()
 
     /**
-     * Monotonic client nonce counter. Persisted so a restart cannot replay a
+     * Pinned SHA-256 fingerprint (64 lowercase hex chars) of the currently
+     * paired desktop's TLS 1.3 certificate.
+     */
+    var pairedTlsCertSha256: String?
+        get() = prefs.getString(KEY_SERVER_CERT_SHA256, null)
+        set(value) {
+            val normalized = normalizeSha256Hex(value)
+            prefs.edit().apply {
+                if (normalized == null) remove(KEY_SERVER_CERT_SHA256)
+                else putString(KEY_SERVER_CERT_SHA256, normalized)
+            }.apply()
+        }
+
+    fun getTlsCertSha256(serverId: String): String? {
+        if (serverId.isBlank()) return null
+        return prefs.getString(certKey(serverId), null)
+            ?: if (serverId == pairedServerId) pairedTlsCertSha256 else null
+    }
+
+    fun setTlsCertSha256(serverId: String?, sha256Hex: String?) {
+        val normalized = normalizeSha256Hex(sha256Hex) ?: return
+        prefs.edit().apply {
+            putString(KEY_SERVER_CERT_SHA256, normalized)
+            if (!serverId.isNullOrBlank()) {
+                putString(certKey(serverId), normalized)
+            }
+        }.commit()
+    }
+
+    /**
+     * Monotonic client nonce counter. Persisted synchronously so concurrent
+     * dials cannot race on the same value and a restart cannot replay a
      * previously accepted nonce, which the desktop rejects (docs §4.4).
      */
+    @Synchronized
     fun nextClientNonce(): Long {
         val previous = prefs.getLong(KEY_NONCE, 0L)
         val next = Auth.nextClientNonce(previous)
-        prefs.edit().putLong(KEY_NONCE, next).apply()
+        prefs.edit().putLong(KEY_NONCE, next).commit()
         return next
     }
 
@@ -101,13 +133,19 @@ class IdentityStore(context: Context) {
         serverName: String,
         secretHex: String,
         deviceId: String? = null,
+        tlsCertSha256: String? = null,
     ) {
+        val normalizedCert = normalizeSha256Hex(tlsCertSha256)
         prefs.edit().apply {
             putString(KEY_SERVER_ID, serverId)
             putString(KEY_SERVER_NAME, serverName)
             putString(KEY_DEVICE_SECRET, secretHex)
             if (!deviceId.isNullOrBlank()) putString(KEY_PAIRED_DEVICE_ID, deviceId)
-        }.apply()
+            if (normalizedCert != null) {
+                putString(KEY_SERVER_CERT_SHA256, normalizedCert)
+                putString(certKey(serverId), normalizedCert)
+            }
+        }.commit()
     }
 
     fun rememberEndpoint(host: String, port: Int) {
@@ -115,17 +153,22 @@ class IdentityStore(context: Context) {
     }
 
     fun forgetPairing() {
-        prefs.edit()
-            .remove(KEY_SERVER_ID)
-            .remove(KEY_SERVER_NAME)
-            .remove(KEY_DEVICE_SECRET)
-            .remove(KEY_LAST_HOST)
-            .remove(KEY_LAST_PORT)
+        val previousServerId = pairedServerId
+        prefs.edit().apply {
+            remove(KEY_SERVER_ID)
+            remove(KEY_SERVER_NAME)
+            remove(KEY_DEVICE_SECRET)
+            remove(KEY_LAST_HOST)
+            remove(KEY_LAST_PORT)
+            remove(KEY_SERVER_CERT_SHA256)
+            if (!previousServerId.isNullOrBlank()) {
+                remove(certKey(previousServerId))
+            }
             // The desktop's id for this phone dies with the secret it keyed. A
             // later pairing mints both again, so keeping it would authenticate as
             // a device whose secret is gone.
-            .remove(KEY_PAIRED_DEVICE_ID)
-            .apply()
+            remove(KEY_PAIRED_DEVICE_ID)
+        }.apply()
     }
 
     /**
@@ -181,19 +224,33 @@ class IdentityStore(context: Context) {
     private fun generateDeviceId(): String =
         "android-${Auth.randomHex(4)}"
 
-    private companion object {
-        const val PREFS_NAME = "phonecam_identity"
-        const val KEY_DEVICE_ID = "deviceId"
+    internal companion object {
+        private const val PREFS_NAME = "phonecam_identity"
+        private const val KEY_DEVICE_ID = "deviceId"
 
         /** The id the paired desktop minted for this phone (docs §4.2 step 4). */
-        const val KEY_PAIRED_DEVICE_ID = "pairedDeviceId"
-        const val KEY_DEVICE_NAME = "deviceName"
-        const val KEY_DEVICE_SECRET = "deviceSecret"
-        const val KEY_SERVER_ID = "serverId"
-        const val KEY_SERVER_NAME = "serverName"
-        const val KEY_LAST_HOST = "lastHost"
-        const val KEY_LAST_PORT = "lastPort"
-        const val KEY_NONCE = "clientNonce"
-        const val KEY_PREVIEW_ENABLED = "previewEnabled"
+        private const val KEY_PAIRED_DEVICE_ID = "pairedDeviceId"
+        private const val KEY_DEVICE_NAME = "deviceName"
+        private const val KEY_DEVICE_SECRET = "deviceSecret"
+        private const val KEY_SERVER_ID = "serverId"
+        private const val KEY_SERVER_NAME = "serverName"
+        private const val KEY_LAST_HOST = "lastHost"
+        private const val KEY_LAST_PORT = "lastPort"
+        private const val KEY_NONCE = "clientNonce"
+        private const val KEY_PREVIEW_ENABLED = "previewEnabled"
+        private const val KEY_SERVER_CERT_SHA256 = "serverTlsCertSha256"
+        private const val KEY_TLS_CERT_PREFIX = "tlsCert_"
+
+        private fun certKey(serverId: String): String = "$KEY_TLS_CERT_PREFIX$serverId"
+
+        internal fun normalizeSha256Hex(raw: String?): String? {
+            val trimmed = raw?.trim() ?: return null
+            if (trimmed.length != 64) return null
+            for (ch in trimmed) {
+                val isHex = ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+                if (!isHex) return null
+            }
+            return trimmed.lowercase()
+        }
     }
 }

@@ -28,9 +28,10 @@ class EncodedFrame(
  * only place pixel data lives (PRD §12: never send raw frames).
  *
  * Output is Annex-B. On API 26+ MediaCodec emits Annex-B for the AVC encoder by
- * default, and `KEY_PREPEND_HEADER_TO_SYNC_FRAMES` makes every keyframe carry
- * SPS+PPS, which is what makes mid-stream decoder (re)attachment work without a
- * separate configuration exchange.
+ * default. Because `KEY_PREPEND_HEADER_TO_SYNC_FRAMES` is not universally
+ * supported across OEMs, the drain loop caches `BUFFER_FLAG_CODEC_CONFIG`
+ * (SPS+PPS) and prepends it to any keyframe lacking an inline Annex-B SPS so
+ * mid-stream decoder (re)attachment works without a separate config exchange.
  */
 class H264Encoder(
     private val width: Int,
@@ -353,9 +354,15 @@ class H264Encoder(
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
             list.codecInfos
                 .filter { info ->
+                    val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        runCatching { info.isHardwareAccelerated }.getOrDefault(false)
+                    } else {
+                        !info.name.startsWith("OMX.google.", ignoreCase = true) &&
+                            !info.name.startsWith("c2.android.", ignoreCase = true)
+                    }
                     info.isEncoder &&
                         info.supportedTypes.any { it.equals(MIME, ignoreCase = true) } &&
-                        runCatching { info.isHardwareAccelerated }.getOrDefault(false)
+                        isHw
                 }
                 .map { it.name }
                 .distinct()
