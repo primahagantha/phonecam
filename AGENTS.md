@@ -17,24 +17,27 @@ Every agent/contributor must adhere to these invariants.
 - Planar YUV420P output is transformed simultaneously to: (1) **NV12** interleaved UV → Windows Shared Memory framebus (virtual camera); (2) **premultiplied BGRA** → GPUI `RenderImage` preview. Preview and virtual-camera feed are the same frame and cannot drift.
 
 ### 1.3 Shared Memory Framebus Contract
-- Backing file `C:\ProgramData\PhoneCam\framebuffer-v2.bin` (grow-only; never truncate — Windows rejects truncation while mapped).
-- Header pinned at **68 bytes** packed (`#[repr(C, packed)]`): `magic=0x5043414D` (`PCAM`), `layout_version=2`, `header_size=68`, `width`, `height`, `stride_y`, `stride_uv`, `frame_index` (monotonic `u64`), `timestamp_us`, `state` (0=Uninitialized, 1=Live, 2=Disconnected), `seq` (seqlock: odd=write in progress, even=consistent), `readers` (active reader count).
-- Writer increments `seq` to odd, copies NV12 payload at offset 68, increments to even. `readers` is updated **exclusively** by consumers (virtual camera DLL); the writer must **never** zero/reset it.
+- Backing file `C:\ProgramData\PhoneCam\framebuffer-v2.bin` (grow-only, pre-allocated to 4K NV12 capacity on first open; never truncate — Windows rejects truncation while mapped).
+- Header pinned at **68 bytes** packed (`#[repr(C, packed)]`): `magic=0x5043414D` (`PCAM`), `layout_version=2`, `width`, `height`, `stride_y`, `stride_uv`, `capacity`, `pts_us` (`u64`), `frame_index` (monotonic `u64`), `state` (`FrameState`: `0=Waiting`, `1=Live`, `2=Stale`, `3=Disconnected`), `mirror`, `rotation`, `seq` (seqlock: odd=write in progress, even=consistent), `payload_bytes`, `readers` (active reader count).
+- Writer keeps `seq` odd during metadata/resolution reopens and never resets `seq = 0`, increments `seq` to odd before copying NV12 payload at offset 68, and increments to even after. Readers read `width`/`height`/`capacity` inside the seqlock retry loop with `Acquire` fencing. `readers` is updated **exclusively** by consumers (virtual camera DLL); the writer must **never** zero/reset it.
+- Explicit ACLs on `C:\ProgramData\PhoneCam` and `BUFFER_SDDL` `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)(A;;GRGW;;;LS)` (aligned in Rust and C++): `AU` has read-only (`GR`) access; `LS` (`LocalService`) has `GRGW` to update `readers`.
 
 ### 1.4 Virtual Camera Driver Isolation
-- `PhoneCamVirtualCamera.dll` runs inside `svchost.exe -k Camera` (`NT AUTHORITY\LocalService`); talks to the app only via the framebus file.
-- Fail-safe slate: on link loss the framebus keeps publishing the last frame for 3.0 s, then a solid black NV12 frame with `state=Disconnected`. The device must never unregister/vanish.
+- `PhoneCamVirtualCamera.dll` (Win11 Media Foundation) runs inside `svchost.exe -k Camera` (`NT AUTHORITY\LocalService`); `PhoneCamDirectShowCam.dll` (Win10 DirectShow COM) runs in-process inside user-mode consumers. Both talk to the app only via the framebus file.
+- Fail-safe slate: on link loss the framebus keeps publishing the last frame for 3.0 s, then a solid black NV12 frame with `state=Disconnected` (`3`). Both DirectShow and Media Foundation also enforce a 3.0 s local staleness fallback (`pts_us`/`frame_index` progression) so abrupt app termination switches to the disconnected slate. The device must never unregister/vanish.
 
-### 1.5 Unified Transport Invariant (USB & Wi-Fi)
+### 1.5 Unified Transport Invariant (USB & Wi-Fi over TLS 1.3)
 - USB is not a secondary code path. In both modes the phone connects via TCP `48721`; over USB PhoneCam automates `adb reverse tcp:48721 tcp:48721` (phone dials `127.0.0.1:48721`).
-- Transport, handshake, auth, control, and video parsing are identical. `usb.available` and `usb.adbAvailable` are distinct states; never conflate them.
+- All phone-facing channels (`Control=1`, `Video=2`, `Audio=3`) on TCP `48721` run inside **TLS 1.3** (`TLSv1.3` only; no TLS 1.2 or plaintext fallback). Desktop generates and persists an ECDSA P-256 (`prime256v1`) self-signed X.509 v3 DER cert + PKCS#8 key (`phonecam-core::tls::TlsIdentity`).
+- Transport, handshake, auth, control, audio, and video parsing are identical across USB and Wi-Fi. `usb.available` and `usb.adbAvailable` are distinct states; never conflate them.
 
-### 1.6 Authentication & Monotonic Replay Protection
+### 1.6 Authentication, Certificate Pinning & Monotonic Replay Protection
 - Pairing (first contact): 128-bit CSPRNG QR token, 5-min TTL, single-use, explicit desktop approval. Handshake must **peek** without consuming pairing tokens when returning `busy`.
-- Session auth: 256-bit secret in `%APPDATA%\PhoneCam\devices.json`, `HMAC-SHA256(secret, serverNonce || clientNonce)`. `client_nonce` is a strictly monotonic persisted `u64`; stale/decremented nonces are rejected.
+- Certificate pinning: `tlsCertSha256` (64 lowercase hex chars of `SHA-256(cert_der)`) is carried in `QrPayload`, `DesktopBeacon`, `PairingStatus`, and `ServerHandshakeResponse`. Android pins `SHA-256(cert.encoded)` in `X509TrustManager` and persists it per `serverId` in `IdentityStore` (loopback-only TOFU on `127.0.0.1` ADB first-time pairing).
+- Session auth & secrets: 256-bit secret in `%APPDATA%\PhoneCam\devices.json` protected at rest with Windows DPAPI (`CryptProtectData`/`CryptUnprotectData`), `HMAC-SHA256(secret, serverNonce || clientNonce)`. `client_nonce` is a strictly monotonic persisted `u64` enforced on both session auth and `PairRequest`; Android persists nonces synchronously (`@Synchronized` + `.commit()`).
 
 ### 1.7 Adaptive Bitrate & Quality Ladder
-- `1080p60 -> 1080p30 -> 720p30 -> 480p30`. Down-step: 10 s persistent latency/drops (instant on critical thermal alert). Up-step: 30 s clean stats.
+- **9-rung ladder**: `480p30 -> 480p60 -> 720p30 -> 720p60 -> 1080p30 -> 1080p60 -> 1440p30 -> 1440p60 -> 2160p30` (`4K30`). Down-step: 10 s persistent latency/drops (instant on critical thermal alert). Up-step: 30 s clean stats.
 - `AdaptiveQuality::pending` locks transitions until the phone confirms the requested rung. Never step above the configured ceiling.
 
 ### 1.8 Session State Machine
@@ -45,9 +48,9 @@ Every agent/contributor must adhere to these invariants.
 - Decoding, LUT grading, bokeh, auto-framing, and optional ONNX vision (see 1.12) run 100% locally in-process; ONNX Runtime is initialised with telemetry disabled.
 
 ### 1.10 PhoneCam Pro Processing & Controls Invariant
-- Color LUT presets (Natural, Warm Studio, Cool Corporate, Vibrant Streamer, Monochrome) and Portrait Bokeh run in-place on premultiplied BGRA, zero heap allocations on the 60 FPS hot path.
-- Auto-framing: aspect-preserving crop, temporal exponential smoothing ($\alpha=0.12$), clamped to sensor bounds.
-- Lens switches (`0.5x`, `1.0x`, `3.0x`, `Front`) and sensor updates (Exposure EV, White Balance Kelvin, focus diopter, Anti-Flicker) happen **without** tearing down the streaming session.
+- Color LUT presets (Natural, Warm Studio, Cool Corporate, Vibrant Streamer, Monochrome) + custom `.cube` LUTs and Portrait Bokeh run on premultiplied BGRA with zero heap allocations on the 60 FPS hot path.
+- Auto-framing: `OneEuroFilter` (`min_cutoff=0.6, beta=0.04, d_cutoff=1.0`), aspect-preserving sub-pixel crop (`CropRectF` / `& !1`), clamped to sensor bounds.
+- Sensor updates (Exposure EV, White Balance Kelvin, focus diopter, Anti-Flicker) apply live without tearing down the session; physical camera/lens switches (`0.5x`, `1.0x`, `3.0x`, `Front`) cleanly reinitialize Camera2 + `H264Encoder` while keeping the TCP video channel open (`keepVideoChannel = true`).
 - OLED pure-black `#000000` mode with per-minute anti-burn-in drift and tap-to-peek.
 
 ### 1.11 Privacy, Anonymity & Path Generality Invariant
@@ -57,18 +60,18 @@ Every agent/contributor must adhere to these invariants.
 
 ### 1.12 Computer Vision, Face Tracking & OBSBOT Hand Gestures
 - **Pure-Rust vision (`phonecam-media::face_detect`)**: zero heap allocations on premultiplied BGRA; pre-allocated grids (`MAX_GRID_W=160`, `MAX_GRID_H=120`, `MAX_GRID_CELLS=19200`). Pipeline: YCbCr skin chrominance → connected-component `CandidateRegion`s → AR $0.65\le AR\le1.35$ + min-area filter → Haar-like eye-line/cheek contrast verification.
-- **Optional ONNX enhancement (`phonecam-media::ml_vision`)**: `phonecam-media` depends on the `ort` crate (`load-dynamic`; DirectML EP on Windows). The ONNX Runtime library (`onnxruntime.dll`/`.so`/`.dylib`) and models (YuNet face, MediaPipe selfie segmentation) are **discovered and loaded dynamically at runtime**; when absent it falls back cleanly to `FastCpuFallback` (the pure-Rust detector above). Do not claim "no ONNX dependency" — the crate is always compiled in; only the runtime library/models are optional (also `VisionConfig::disable_onnx`).
-- PTZ smoothing: target $(X_c,Y_c)\in[0.15,0.85]$, 1.5% deadband hysteresis, EMA $\alpha=0.12$ (zoom $1.0\times$–$2.5\times$), aspect-preserving `CropRect`, even-pixel alignment (`& !1`). Tracking lock freezes the crop (UI toggle or ✋ gesture).
-- **OBSBOT gestures (`phonecam-media::gesture`)**: zero-allocation classifier over horizontal projection histograms (`proj_x`), finger-peak prominence, valley depth, palm solidity vs the face anchor; 3-frame debounce + 45-frame refractory cooldown. Six gestures: ✋ Open Palm (tracking lock), ✌ Peace (zoom $1.0\times\leftrightarrow2.0\times$), ☝ Index (1.5×), 🤙 Shaka (reset $1.0\times$ @ 0.5,0.5), 🤏 Pinch (2.2×), 👍 Thumbs Up (confirm/alternate zoom). Confirmed gestures show non-blocking HUD chips (`StageContent`). Runtime is gated by `settings.hand_gestures` (default **false** — experimental, opt-in).
+- **Optional ONNX enhancement (`phonecam-media::ml_vision`)**: `phonecam-media` depends on the `ort` crate (`load-dynamic`; DirectML EP on Windows). The ONNX Runtime library (`onnxruntime.dll`/`.so`/`.dylib`) and models (YuNet face, MediaPipe selfie segmentation) are **discovered and loaded dynamically at runtime** with hardened lookup (`discover_ort_dylib`, avoiding untrusted CWD DLL hijacking); when absent it falls back cleanly to `FastCpuFallback` (the pure-Rust detector above). Do not claim "no ONNX dependency" — the crate is always compiled in; only the runtime library/models are optional (also `VisionConfig::disable_onnx`).
+- PTZ smoothing: `OneEuroFilter` (`min_cutoff=0.6`, `beta=0.04`, `d_cutoff=1.0`, zoom `1.25..=2.35` auto-zoom / `1.0..=2.5` manual/preset range), target $(X_c,Y_c)\in[0.15,0.85]$, `AUTO_ZOOM_DEADBAND=0.06`, aspect-preserving sub-pixel crop, even-pixel alignment (`& !1`). Tracking lock freezes the crop (UI toggle or ✋ gesture).
+- **OBSBOT gestures (`phonecam-media::gesture`)**: zero-allocation classifier using 3-4 Chamfer distance transform forearm severing, PCA alignment, convex hull/radial features, and a calibrated L2 multinomial logistic classifier with `500 ms` hold debounce + `1500 ms` cooldown. Default `CoreThree` mode supports 3 unambiguous gestures: ✋ Open Palm (tracking lock, requires Auto-Framing), ✌ Peace (zoom $1.0\times\leftrightarrow2.0\times$), 🤙 Shaka (reset $1.0\times$ @ 0.5,0.5) while rejecting ☝ Index / 🤏 Pinch / 👍 Thumbs Up; `AllSix` mode adds ☝ Index (1.5×), 🤏 Pinch (2.2×), 👍 Thumbs Up (zoom toggle). Confirmed gestures show non-blocking HUD chips (`StageContent`). Runtime is gated by `settings.hand_gestures` (default **false** — experimental, opt-in).
 
 ### 1.13 Multiplexed Low-Latency Audio Streaming & VU Metering
-- Audio shares the unified TCP socket (port `48721`), tagged `ChannelRole::Audio=3` (Control=1, Video=2).
-- Uncompressed 16-bit PCM, 48 kHz primary / 16 kHz fallback via Android `AudioRecord`; pinned 2,048-byte chunks (~21.3 ms); `timestamp_us` aligned with video (no lip-sync drift).
+- Audio shares the unified TLS 1.3 TCP socket (port `48721`), tagged `ChannelRole::Audio=3` (Control=1, Video=2).
+- Each packet starts with a fixed **20-byte big-endian `AudioPacketHeader`** (`magic="PCMA"` `0x50434D41`, `flags`, `channels=1`, `reserved=0`, `pts_us: u64` BE, `payload_len: u32` BE `0..=65536`), followed by uncompressed 16-bit signed LE mono PCM (48 kHz primary / 16 kHz fallback via Android `AudioRecord`; typically 2,048-byte chunks). Desktop `audio_out.rs` uses `pts_us` for A/V skew estimation and adaptive jitter/drift compensation.
 - 16-segment LED VU meter (RMS/dBFS): 10 green ($-60$ to $-12$ dBFS), 4 amber ($-12$ to $-3$), 2 red ($>-3$).
 
 ### 1.14 Double-Buffered Frame Ring & Bounded Memory Management
 - Decode loop uses ping-pong buffers (`scratch.bgra`/`scratch.spare`) so the GPUI mailbox never reads a buffer being written.
-- `AppView` retains `preview_image` **and** `previous_preview_image` across frames (no flicker/GPU-atlas-eviction races); reclaim backing memory at original capacity via `reclaim_render_image_buffer` (`std::mem::forget` + `Vec::from_raw_parts`) when Arc ownership is exclusive.
+- `AppView::set_preview_in` retains `preview_image` **and** `previous_preview_image` across frames to prevent flicker/GPU-atlas-eviction races, calling `w.drop_image(...)` and dropping older frames via `Arc::try_unwrap`.
 - Memory stays bounded/flat during prolonged 60 FPS sessions; never leak across frames or resolution shifts.
 
 ### 1.15 Dynamic Capabilities Negotiation & Unlocked 60 FPS AE Range
@@ -95,7 +98,7 @@ apps/android/           # Kotlin Camera2 + MediaCodec H.264 app
 dist/ scripts/ .agent/{rules,skills}/
 ```
 
-Key modules: protocol=`framing.rs,messages.rs,lib.rs`; framebus=`writer.rs,reader.rs,nv12.rs,lib.rs`; media=`decoder.rs,h264.rs,convert.rs,pacer.rs,face_detect.rs,gesture.rs,ml_vision.rs,effects.rs`; core=`session.rs,transport.rs,discovery.rs,quality.rs`; ui=`theme.rs,stage.rs,rail.rs,status_bar.rs`; app=`main.rs,runtime.rs,tray.rs,adb.rs,vcam.rs`; android-core=`jni.rs,lib.rs`.
+Key modules: protocol=`framing.rs,messages.rs,lib.rs`; framebus=`writer.rs,reader.rs,nv12.rs,lib.rs`; media=`lib.rs,sps.rs,face_detect.rs,gesture.rs,ml_vision.rs,effects.rs`; core=`session.rs,pairing.rs,transport.rs,adaptive_quality.rs,tls.rs,lib.rs`; ui=`lib.rs,theme/{mod.rs,rules.rs},views/{mod.rs,actions.rs,effects.rs,panels.rs,panels_leaf.rs,preview.rs,state.rs,widgets.rs}`; app=`main.rs,lib.rs,runtime.rs,tray.rs,adb.rs,audio_out.rs,console.rs,diag.rs,logging.rs,settings.rs,updater.rs,vcam.rs`; android-core=`lib.rs`.
 
 ---
 
@@ -111,8 +114,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p phonecam-app         # dev run; alternate port: $env:PHONECAM_PORT = 48791
 cargo build --release -p phonecam-app
 
+.\scripts\build-vcam.ps1        # Win11 MF + Win10 DShow + registrar + CTest suite
+ctest --test-dir target\vcam-build -C Release --output-on-failure
+
 .\scripts\build-android-core.ps1  # JNI .so for arm64-v8a, armeabi-v7a, x86_64
-cd apps\android; .\gradlew.bat test; .\gradlew.bat assembleRelease; cd ..\..
+cd apps\android; .\gradlew.bat test lint; .\gradlew.bat assembleRelease; cd ..\..
 
 Copy-Item target\release\phonecam.exe dist\unpacked\phonecam.exe -Force
 makensis scripts\installer.nsi    # -> dist\installer\PhoneCam-Setup-<version>.exe
@@ -131,7 +137,7 @@ Optional benchmark example: `cargo run -p phonecam-media --example publish_bench
 
 ### 4.2 Safe & Documented `unsafe` Code
 - Every `unsafe` block needs a `// SAFETY:` comment: caller invariants, why alignment/data-race safety holds.
-- Permitted only in: `phonecam-framebus` (shared-memory pointer arithmetic), `phonecam-app` (Win32: `Shell_NotifyIcon`, `ShowWindow`), `phonecam-ui` (buffer reclamation in `reclaim_render_image_buffer`), `phonecam-android-core` (JNI).
+- Permitted only in: `phonecam-framebus` (shared-memory pointer arithmetic), `phonecam-media` (AVX2/SSE2 SIMD & D3D11VA probe), `phonecam-app` (Win32 tray/console/DPAPI), `phonecam-android-core` (JNI if needed).
 
 ### 4.3 Concurrency & Error Handling
 - Use `parking_lot` (`Mutex`/`RwLock`) and `crossbeam_channel`. **Never hold a lock across `.await`, a channel send, or socket I/O.**

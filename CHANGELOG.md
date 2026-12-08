@@ -11,6 +11,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.6.0] - 2026-12-08 — "Big Score"
+
+### Security
+- **TLS 1.3 Transport Encryption & Certificate Fingerprint Pinning**:
+  - Wrapped all phone-facing TCP `48721` channels (`Control = 1`, `Video = 2`, `Audio = 3`) in **TLS 1.3** (`TLSv1.3` only; no TLS 1.2 or plaintext fallback) using a persisted ECDSA P-256 (`prime256v1`) self-signed X.509 v3 DER certificate and PKCS#8 private key (`phonecam-core::tls::TlsIdentity`).
+  - Added `tlsCertSha256` (64 lowercase hex chars of `SHA-256(cert_der)`) and capability negotiation (`"tls1.3"`, `"audio-pts-v1"`) across `QrPayload`, `DesktopBeacon`, `PairingStatus`, and `ServerHandshakeResponse`.
+  - Android `PeerConnection` enforces `TLSv1.3` with a custom `X509TrustManager` pinning `tlsCertSha256` per `serverId` in `IdentityStore` (with loopback-only TOFU on `127.0.0.1` ADB first-time pairing).
+- **Windows DPAPI Secret Protection & Replay Hardening**:
+  - Desktop `%APPDATA%\PhoneCam\devices.json` now encrypts `deviceSecret` at rest using Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`), with backward-compatible migration for existing records.
+  - Enforced strictly monotonic `client_nonce` validation on `PairRequest` (`AuthMode 3`) in `phonecam-core::session`, and made Android `IdentityStore.nextClientNonce()` `@Synchronized` with synchronous `.commit()` persistence.
+- **ML Runtime, Firewall & Security Documentation**:
+  - Hardened `discover_ort_dylib` (`phonecam-media::ml_vision`) against untrusted current-working-directory `onnxruntime.dll` hijacking with path/ACL safety and optional SHA-256 verification.
+  - Scoped NSIS Windows Defender Firewall rules (`PhoneCam TCP` / `PhoneCam UDP`) to `profile=private`.
+  - Added [`SECURITY.md`](SECURITY.md) (vulnerability reporting policy + full threat model) and [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) (`openh264` BSD-2-Clause, Google ADB SDK Terms, `OFL-1.1` fonts, `MPL-2.0` transitive crates).
+
+### Virtual Camera, Shared Memory & Performance
+- **68-Byte Seqlock & C++ Virtual Camera Hardening**:
+  - Fixed `phonecam-framebus::FrameReader` to read `width`, `height`, and `capacity` inside the seqlock retry loop with explicit `Acquire` fences before loading `after`, and updated `FrameWriter::Inner::open` to keep `seq` odd during live metadata/resolution reopens without resetting `seq = 0`.
+  - Applied restrictive directory ACLs on `C:\ProgramData\PhoneCam`, aligned C++ `native/shared/src/frame_shm.cpp` SDDL so `AU` receives read-only (`GR`) instead of `GRGW`, added `// SAFETY:` / `# Safety` documentation across `framebus` and `phonecam-media`, and added concurrent writer-resize + reader stress tests.
+  - Added a 3,000 ms local staleness fallback (`pts_us` / `frame_index` progression) in Windows 11 `PhoneCamVirtualCamera.dll` so abrupt desktop termination cleanly transitions to `GenerateDisconnectedNV12`.
+  - Updated `phonecam-vcam-register.exe --unregister` to remove HKLM CLSID registry keys, updated `scripts/installer.nsi` to clean `C:\ProgramData\PhoneCam` (`framebuffer-v2.bin`) on uninstall, and added automated C++ `CTest` unit tests (`native/tests/`).
+- **Audio PTS Framing & Adaptive A/V Sync**:
+  - Added fixed 20-byte big-endian `PCMA` `AudioPacketHeader` (`pts_us` + `payload_len`) in `phonecam-protocol` (`AUDIO_MAGIC = 0x50434D41`, `AUDIO_HEADER_SIZE = 20`) and wired Android `AudioStreamer` + Desktop `runtime.rs` / `audio_out.rs` to perform jitter/drift A/V sync compensation (`<= ±25 ms` target).
+- **Media & Transport Throughput**:
+  - Accelerated `apply_lut_with_strength` (`phonecam-media::effects`) with fixed-point/SIMD optimization, scaled `LOW_LATENCY_VIDEO_RCVBUF_BYTES` and desktop video ingest buffers to 1 MiB for 4K30/1080p60 keyframes, and expanded protocol parser robustness tests and benchmarks (`docs/benchmarks.md`).
+
+### Android & Desktop Lifecycle / UI/UX
+- **Android Stability & Lint**:
+  - Fixed `AudioStreamer.stop()` to `join()` `workerThread` with a session generation token preventing stale `finally` cleanup races.
+  - Fixed `CameraController.setPreviewSurface(null)` during active `CameraConstrainedHighSpeedCaptureSession` to reconfigure without the destroyed surface, and enabled `CameraStreamService.startForegroundNow` to re-invoke `startForeground` when `RECORD_AUDIO` is granted mid-stream (Android 14+ FGS mic type).
+  - Localized `PRO_CONTROLS_LOCKED_REASON` (`strings.xml` + `values-in/strings.xml`), corrected `H264Encoder` header docstring, bumped `versionCode = 10600` / `versionName = "1.6.0"`, and enabled fail-closed `./gradlew lint`.
+- **Desktop Lifecycle & UI/UX Overhaul**:
+  - Purged all leaked Indonesian strings across `phonecam-ui`, `diag.rs`, and `website/` to consistent English, and reconciled `CoreThree` gesture copy across `panels.rs`, `preview.rs`, and `website/`.
+  - Surfaced 3D `.cube` LUT preset selection and Audio stream/VU controls out of collapsed `Experimental (Labs)`, and added a post-pair **"Verify in Zoom/OBS"** checklist card in Setup.
+  - Added `DestroyWindow(self.hwnd)` in `Tray::Drop`, wrote `FrameState::Disconnected` slate on close when `minimize_to_tray == false`, and isolated `end_to_end.rs` settings path with `TempDir`.
+
+### CI/CD, Packaging, Website & Documentation
+- **CI & Release Hardening**:
+  - Pinned `scripts/fetch-adb.ps1` to Android Platform-Tools `r36.0.1` (`platform-tools_r36.0.1-win.zip`) with SHA-256 verification.
+  - Added `cargo fmt --all -- --check`, C++ `ctest --output-on-failure`, `./gradlew lint`, and push `HEAD` commitlint checks to `.github/workflows/ci.yml`.
+  - Updated `.github/workflows/release.yml` to fail fast if `fetch-ml-models.ps1` fails and synchronized `1.6.0` across `release-gate.json` (`release_enabled: false`), `scripts/installer.nsi`, `packaging/winget/*.yaml`, and `packaging/scoop/phonecam.json` (removing unmeasured `10.5 MB / 50 MB RAM` claims).
+- **Website & Docs Synchronization**:
+  - Updated `website/` to `v1.6.0` ("Big Score") in 100% English with `og:url`/`canonical` metadata, `website/robots.txt`, and `website/sitemap.xml`.
+  - Synchronized `AGENTS.md`, `CONTRIBUTING.md`, `docs/architecture.md`, `docs/pro-features.md`, `docs/platform-support.md`, `docs/DISTRIBUTION.md`, and `docs/ENGINEERING-WRITEUP.md` with the verified v1.6.0 implementation and added `docs/benchmarks.md`.
+
+---
+
 ## [1.5.4] - 2026-12-06
 
 ### Added

@@ -19,18 +19,18 @@ flowchart TD
         Mic --> JNI
     end
 
-    subgraph Link["Transport Channels"]
-        WiFi["Wi-Fi LAN (UDP 48720 Beacon + TCP 48721)"]
-        USB["USB Cable (ADB Reverse tcp:48721)"]
+    subgraph Link["Transport Channels (TLS 1.3)"]
+        WiFi["Wi-Fi LAN (UDP 48720 Beacon + TLS 1.3 TCP 48721)"]
+        USB["USB Cable (ADB Reverse tcp:48721, TLS 1.3)"]
     end
 
     JNI --> WiFi
     JNI --> USB
 
     subgraph Desktop["PhoneCam Desktop (Single Native Process)"]
-        Auth["Transport & Auth (HMAC-SHA256, Replay Guard)"]
+        Auth["TLS 1.3 + Auth (HMAC-SHA256, Replay Guard, DPAPI)"]
         Dec["In-Process Single Decode (openh264)"]
-        Audio["Audio Monitor (dBFS VU Meter) + WinMM waveOut Routing"]
+        Audio["Audio PTS Sync Buffer + dBFS VU Meter + WinMM waveOut"]
         Shm["Windows Shared Memory (68-byte Header, Seqlock)"]
         Labs["Labs BGRA Pipeline (Auto-Frame / Gestures / Bokeh / LUT)"]
         UI["GPUI GPU Preview (DirectX 11 Surface)"]
@@ -80,10 +80,10 @@ Windows instantiates software camera sources **itself** inside the Camera Frame 
 
 Because the DLL runs out-of-process, the shared-memory framebus is a **second, independent wire contract**, pinned byte-for-byte in `phonecam-framebus`:
 
-- 68-byte packed header (`#[repr(C, packed)]`), enforced with a `const` size assertion and field-offset tests;
-- `magic = 0x5043414D`, `layout_version = 2`, NV12 payload starting at offset 68;
-- **grow-only** backing file (`C:\ProgramData\PhoneCam\framebuffer-v2.bin`), because Windows refuses to truncate a file another process has mapped;
-- `capacity`, not file size, bounds every read;
+- 68-byte packed header (`#[repr(C, packed)]`, fields: `magic`, `layout_version`, `width`, `height`, `stride_y`, `stride_uv`, `capacity`, `pts_us`, `frame_index`, `state`, `mirror`, `rotation`, `seq`, `payload_bytes`, `readers`), enforced with a `const` size assertion and field-offset tests;
+- `magic = 0x5043414D`, `layout_version = 2`, `FrameState` (`0=Waiting`, `1=Live`, `2=Stale`, `3=Disconnected`), NV12 payload starting at offset 68;
+- **grow-only** backing file (`C:\ProgramData\PhoneCam\framebuffer-v2.bin`) pre-allocated to 4K NV12 capacity with restrictive directory ACLs and matching Rust/C++ SDDL (`AU` read-only `GR`, `LS` `GRGW` for `readers`);
+- `capacity`, not file size, bounds every read, and live resolution reopens keep `seq` odd without resetting `seq = 0`;
 - `readers` is written **only** by consumer readers and never reset by the writer.
 
 ---
@@ -92,8 +92,8 @@ Because the DLL runs out-of-process, the shared-memory framebus is a **second, i
 
 | Channel | Port / Path | Between | Framing |
 | --- | --- | --- | --- |
-| Discovery | UDP `48720` | phone <-> desktop | one JSON datagram per packet |
-| Service | TCP `48721` | phone <-> desktop | `u32`-length JSON control (`Role 1`), `u32 totalLen` + 24B header video (`Role 2`), PCM audio (`Role 3`) |
+| Discovery | UDP `48720` | phone <-> desktop | one JSON datagram per packet (`tlsCertSha256`, `capabilities`) |
+| Service | TCP `48721` (**TLS 1.3**) | phone <-> desktop | `u32`-length JSON control (`Role 1`), `u32 totalLen` + 24B header video (`Role 2`), 20B BE `PCMA` PTS header + PCM audio (`Role 3`) |
 | Frame bus | `C:\ProgramData\PhoneCam\framebuffer-v2.bin` | `phonecam-app` -> `PhoneCamVirtualCamera.dll` | 68-byte header + seqlock + NV12 |
 
 The legacy loopback IPC channel (`TCP 48723`) is retired because the UI and core live in the same process.
@@ -104,9 +104,10 @@ The legacy loopback IPC channel (`TCP 48723`) is retired because the UI and core
 
 `IP + fixed password` is never accepted:
 
-1. **First contact** uses a 128-bit CSPRNG one-time token from the QR code (5-minute TTL, single-use) plus explicit user approval on the PC.
-2. **Subsequent sessions** authenticate via `HMAC-SHA256(secret, serverNonce || clientNonce)` using a 256-bit per-device secret stored in `%APPDATA%\PhoneCam\devices.json`.
-3. **Replay protection** enforces a strictly monotonic `u64` `client_nonce` persisted across phone reboots.
+1. **TLS 1.3 & Certificate Pinning**: All TCP `48721` channels run over TLS 1.3 (`TLSv1.3` only) using a persisted ECDSA P-256 self-signed X.509 certificate (`phonecam-core::tls::TlsIdentity`). Its fingerprint (`tlsCertSha256`, 64 lowercase hex chars) is included in `QrPayload`, `DesktopBeacon`, `PairingStatus`, and `ServerHandshakeResponse`, and pinned by Android's `X509TrustManager` (with loopback-only TOFU on `127.0.0.1` ADB first-time pairing).
+2. **First contact** uses a 128-bit CSPRNG one-time token from the QR code (5-minute TTL, single-use) plus explicit user approval on the PC.
+3. **Subsequent sessions** authenticate via `HMAC-SHA256(secret, serverNonce || clientNonce)` using a 256-bit per-device secret stored in `%APPDATA%\PhoneCam\devices.json` protected at rest via Windows DPAPI (`CryptProtectData`/`CryptUnprotectData`).
+4. **Replay protection** enforces a strictly monotonic `u64` `client_nonce` persisted across phone reboots on both session auth and `PairRequest`.
 
 Two invariants are load-bearing:
 - **`busy` must not spend the token**: the handshake peeks at the token without consuming it before returning `busy`, so transient retries still succeed.
@@ -165,7 +166,7 @@ Opening a video socket or receiving a phone-side `streaming: true` flag is neces
 
 ## 6. Adaptive Quality Ladder
 
-The ladder lives in `phonecam-core` (`1080p60 -> 1080p30 -> 720p30 -> 480p30`) because the phone owns encoder/thermal telemetry while the desktop owns round-trip time and decode state:
+The 9-rung ladder lives in `phonecam-core` (`480p30 -> 480p60 -> 720p30 -> 720p60 -> 1080p30 -> 1080p60 -> 1440p30 -> 1440p60 -> 4K30`) because the phone owns encoder/thermal telemetry while the desktop owns round-trip time and decode state:
 
 - **Hysteresis**: 10 seconds of sustained drops/latency to step down (instant on critical thermal alerts), 30 continuous seconds of clean measured stats (`rtt_us > 0`) to climb back up.
 - **Confirmation lock**: `AdaptiveQuality::pending` blocks additional transitions until the phone confirms the requested rung.
@@ -190,7 +191,7 @@ Because GPUI 0.2.2 only ships a status bar item on macOS, `phonecam-app` owns a 
 
 The virtual camera device must never disappear when a cable is unplugged or Wi-Fi drops:
 1. Link loss keeps the last valid frame visible for a 3.0-second grace period.
-2. After 3.0 seconds with no frames, the core publishes a black NV12 slate with `state = Disconnected` so consumers see a clean disconnected state instead of a frozen frame.
+2. After 3.0 seconds with no frames, the core publishes a black NV12 slate with `state = Disconnected` (`3`) so consumers see a clean disconnected state instead of a frozen frame; both DirectShow and Media Foundation DLLs also enforce a 3.0-second local staleness check if the desktop process terminates unexpectedly.
 3. The phone re-dials with backoff; as soon as a new frame decodes, streaming resumes seamlessly.
 
 ---

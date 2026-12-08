@@ -8,10 +8,10 @@ This document reflects the **verified current status** of each platform and outp
 
 | Platform | Minimum Version | Architecture | Video Output Pipeline | Transport | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Windows 11** | Build 22621 (22H2)+ | `x86_64` | Open-source C++17 Media Foundation Virtual Camera (`PhoneCamVirtualCamera.dll`, `MFCreateVirtualCamera`) | USB (ADB) & Wi-Fi | **Supported** |
-| **Windows 10** | Build 17763 (1809)+ | `x86_64` | Open-source C++17 DirectShow User-Mode Virtual Camera (`PhoneCamDirectShowCam.dll`, YUY2/NV12/RGB24) | USB (ADB) & Wi-Fi | **Supported** |
-| **Android** | Android 8.0 (API 26)+ | `arm64-v8a`, `armeabi-v7a`, `x86_64` | Camera2 API + Hardware `MediaCodec` H.264 | USB (ADB) & Wi-Fi | **Supported** |
-| **Linux** | Ubuntu 20.04+ / Debian 11+ / Fedora 38+ / Arch | `x86_64` | `v4l2loopback` NV12 `FrameWriter` (`VIDIOC_S_FMT` + software mirror/rotation + `write` to `/dev/video10`) | USB (ADB) & Wi-Fi | **Experimental** (CI-compiled; live Linux hardware verification & audio/tray parity pending) |
+| **Windows 11** | Build 22621 (22H2)+ | `x86_64` | Open-source C++17 Media Foundation Virtual Camera (`PhoneCamVirtualCamera.dll`, `MFCreateVirtualCamera`, 3.0s local staleness fail-safe) | USB (ADB) & Wi-Fi (TLS 1.3) | **Supported** |
+| **Windows 10** | Build 17763 (1809)+ | `x86_64` | Open-source C++17 DirectShow User-Mode Virtual Camera (`PhoneCamDirectShowCam.dll`, YUY2/NV12/RGB24, 3.0s fail-safe) | USB (ADB) & Wi-Fi (TLS 1.3) | **Supported** |
+| **Android** | Android 8.0 (API 26)+ | `arm64-v8a`, `armeabi-v7a`, `x86_64` | Camera2 API + Hardware `MediaCodec` H.264 | USB (ADB) & Wi-Fi (TLS 1.3) | **Supported** |
+| **Linux** | Ubuntu 20.04+ / Debian 11+ / Fedora 38+ / Arch | `x86_64` | `v4l2loopback` NV12 `FrameWriter` (`VIDIOC_S_FMT` + software mirror/rotation + `write` to `/dev/video10`) | USB (ADB) & Wi-Fi (TLS 1.3) | **Experimental** (CI-compiled; live Linux hardware verification & audio/tray parity pending) |
 | **macOS** | macOS 12.3 (Monterey)+ | `arm64`, `x86_64` | CoreMediaIO camera extension (core crates compile; no vcam/app release) | USB (ADB) & Wi-Fi | **Roadmap** |
 | **iOS** | — | `arm64` | Native iOS capture client | — | **Roadmap** |
 
@@ -26,15 +26,18 @@ This document reflects the **verified current status** of each platform and outp
   - **Windows 11 Build `22621` (22H2)+ (`x86_64`)**: Uses `PhoneCamVirtualCamera.dll` (`MFCreateVirtualCamera`, user-mode, up to `4K@30` and `1080p@60` exposed on `KSCAMERAPROFILE_Legacy`).
   - **Windows 10 Build `17763` (1809)+ (`x86_64`)**: Uses `PhoneCamDirectShowCam.dll` (user-mode DirectShow COM filter supporting YUY2, NV12, and RGB24 — zero kernel driver).
 - **GPU**: DirectX 11 / Direct3D 11 compatible GPU for GPUI hardware-accelerated preview rendering.
-- **USB Mode**: Official Google `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbApi.dll` (staged via `scripts/fetch-adb.ps1` for releases and portable zips). USB Debugging must be enabled on the Android device.
-- **Firewall**: Inbound TCP `48721` and UDP `48720` are needed for Wi-Fi pairing/streaming (configured automatically by the NSIS installer).
+- **USB Mode**: Official Google `adb.exe`, `AdbWinApi.dll`, and `AdbWinUsbApi.dll` (staged via `scripts/fetch-adb.ps1`, pinned to `platform-tools_r36.0.1-win.zip` with SHA-256 verification). USB Debugging must be enabled on the Android device.
+- **Firewall**: Inbound TCP `48721` (TLS 1.3) and UDP `48720` are needed for Wi-Fi pairing/streaming (configured automatically on `profile=private` by the NSIS installer).
 
 ### Building Native Virtual Cameras & Staging ADB
 ```powershell
 # Compile PhoneCamVirtualCamera.dll, PhoneCamDirectShowCam.dll & phonecam-vcam-register.exe from native/ via CMake
 .\scripts\build-vcam.ps1
 
-# Stage adb.exe, AdbWinApi.dll, AdbWinUsbApi.dll from local Android SDK or Google platform-tools
+# Run C++ unit & staleness fallback tests
+ctest --test-dir target\vcam-build -C Release --output-on-failure
+
+# Stage adb.exe, AdbWinApi.dll, AdbWinUsbApi.dll from local Android SDK or pinned Google platform-tools (SHA-256 verified)
 .\scripts\fetch-adb.ps1
 ```
 
@@ -65,9 +68,9 @@ The Android client (`apps/android`) uses Camera2 + hardware `MediaCodec` H.264 e
 # Compile Rust JNI libraries (requires ANDROID_NDK_HOME and cargo-ndk)
 .\scripts\build-android-core.ps1
 
-# Run JVM unit tests and build release APKs
+# Run JVM unit tests, Android Lint, and build release APKs
 cd apps\android
-.\gradlew.bat test
+.\gradlew.bat test lint
 .\gradlew.bat assembleRelease
 ```
 

@@ -309,7 +309,6 @@
       const labels = {
         palm: { pending: "Hold Open Palm...", done: "Tracking Lock Toggled", sub: "500ms hold confirmed" },
         peace: { pending: "Hold Peace / V-Sign...", done: "Zoom Toggled", sub: "2.0x <-> 1.0x PTZ step" },
-        thumbs: { pending: "Hold Thumbs Up...", done: "Studio Preset Confirmed", sub: "CoreThree trigger ready" },
         shaka: { pending: "Hold Shaka...", done: "Framing Reset (1.0x)", sub: "Centered (0.50, 0.50)" }
       };
       const meta = labels[gestureKey];
@@ -339,13 +338,6 @@
           state.autoFrame = state.zoom > 1.0;
           gestureChipTitle.textContent = state.zoom > 1.0 ? "2.0x Zoom Active" : "1.0x Wide Active";
           gestureChipSub.textContent = "Peace / V-Sign · One-Euro PTZ";
-        } else if (gestureKey === "thumbs") {
-          if (state.lutStrength === 0 && lutSlider) {
-            state.lutStrength = 75;
-            lutSlider.value = "75";
-          }
-          gestureChipTitle.textContent = meta.done;
-          gestureChipSub.textContent = `LUT ${lutPresets[state.lut].label} at ${state.lutStrength}%`;
         } else if (gestureKey === "shaka") {
           state.zoom = 1.0;
           state.autoFrame = false;
@@ -377,35 +369,35 @@
       {
         kicker: "STAGE 01 · ANDROID CAPTURE",
         title: "Android Camera2 + Hardware MediaCodec",
-        desc: "Captures YUV_420_888 sensor frames via Camera2 with dynamic StreamConfigurationMap probing and constrained 60 FPS AE ranges, hardware-encodes H.264 Annex-B bitstreams, and streams 16-bit PCM audio from AudioRecord through phonecam-android-core Rust JNI.",
+        desc: "Captures YUV_420_888 sensor frames via Camera2 with dynamic StreamConfigurationMap probing and constrained 60 FPS AE ranges, hardware-encodes H.264 Annex-B bitstreams, and streams timestamped 16-bit PCM audio from AudioRecord through phonecam-android-core Rust JNI.",
         module: "apps/android + crates/phonecam-android-core",
-        contract: "Role 2 Video (H.264) + Role 3 Audio (48 kHz PCM)"
+        contract: "Role 2 Video (H.264) + Role 3 Audio (20B PCMA PTS + PCM)"
       },
       {
-        kicker: "STAGE 02 · UNIFIED TRANSPORT",
-        title: "TCP 48721 & Automated USB ADB Reverse",
-        desc: "Wi-Fi LAN (UDP 48720 beacon + 128-bit QR pairing) and USB (adb reverse tcp:48721 tcp:48721) share the identical TCP protocol with TCP_NODELAY, 256 KiB SO_RCVBUF, persistent 256-bit HMAC-SHA256 auth, and monotonic u64 replay nonces.",
+        kicker: "STAGE 02 · UNIFIED TLS 1.3 TRANSPORT",
+        title: "TLS 1.3 TCP 48721 & Automated USB ADB Reverse",
+        desc: "Wi-Fi LAN (UDP 48720 beacon + 128-bit QR pairing with tlsCertSha256 fingerprint pinning) and USB (adb reverse tcp:48721 tcp:48721) share the identical TLS 1.3 protocol with TCP_NODELAY, 1 MiB SO_RCVBUF, DPAPI-protected 256-bit HMAC-SHA256 secrets, and monotonic u64 replay nonces.",
         module: "crates/phonecam-protocol + crates/phonecam-core",
-        contract: "24-byte video frame header + 3-packet bounded ingest"
+        contract: "TLSv1.3 + 24B video header + 20B PCMA audio PTS header"
       },
       {
         kicker: "STAGE 03 · SINGLE IN-PROCESS DECODE",
-        title: "Single openh264 Decode + AVX2/SSE2 SIMD",
-        desc: "phonecam.exe decodes each H.264 frame exactly once via openh264. When Labs effects are off, planar YUV writes directly to NV12 shared memory and premultiplied BGRA feeds GPUI. When LUTs, Auto-Framing, or Bokeh are enabled, bgra_to_nv12 maintains preview/output parity.",
+        title: "Single openh264 Decode + SIMD Effects & A/V Sync",
+        desc: "phonecam.exe decodes each H.264 frame exactly once via openh264 and aligns audio PTS frames. When Labs effects are off, planar YUV writes directly to NV12 shared memory and premultiplied BGRA feeds GPUI. When LUTs, Auto-Framing, or Bokeh are enabled, bgra_to_nv12 keeps preview and virtual camera output identical.",
         module: "crates/phonecam-media + crates/phonecam-app",
         contract: "Zero per-frame allocations on hot path"
       },
       {
         kicker: "STAGE 04 · SHARED MEMORY BUS",
         title: "68-Byte Packed Seqlock Framebus",
-        desc: "Writes NV12 frames into the grow-only backing file at C:\\ProgramData\\PhoneCam\\framebuffer-v2.bin with magic 0x5043414D, odd/even seqlock fencing, and a 3.0-second fail-safe disconnect slate so consuming apps never lose the camera device mid-call.",
+        desc: "Writes NV12 frames into the grow-only backing file at C:\\ProgramData\\PhoneCam\\framebuffer-v2.bin with magic 0x5043414D, odd/even seqlock fencing, explicit read-only AU / LocalService ACLs, and a 3.0-second fail-safe disconnect slate.",
         module: "crates/phonecam-framebus",
         contract: "#[repr(C, packed)] 68-byte header + NV12 at offset 68"
       },
       {
         kicker: "STAGE 05 · USER-MODE VIRTUAL CAMERA",
         title: "Win10 DirectShow, Win11 Media Foundation & Linux v4l2",
-        desc: "phonecam-vcam-register.exe auto-selects PhoneCamVirtualCamera.dll (Win11 MFCreateVirtualCamera inside svchost.exe) or PhoneCamDirectShowCam.dll (Win10 user-mode DirectShow COM filter). Linux experimental builds write NV12 to /dev/video10 via v4l2loopback.",
+        desc: "phonecam-vcam-register.exe auto-selects PhoneCamVirtualCamera.dll (Win11 MFCreateVirtualCamera inside svchost.exe with 3.0s local staleness fail-safe) or PhoneCamDirectShowCam.dll (Win10 user-mode DirectShow COM filter). Linux experimental builds write NV12 to /dev/video10 via v4l2loopback.",
         module: "native/virtual-camera + native/directshow-camera",
         contract: "Exposes PhoneCam Camera to OBS, Zoom, Discord, Teams"
       }
@@ -561,7 +553,7 @@
         }
 
         const data = await res.json();
-        const tag = typeof data.tag_name === "string" && data.tag_name ? data.tag_name : "v1.5.2";
+        const tag = typeof data.tag_name === "string" && data.tag_name ? data.tag_name : "v1.6.0";
         const assets = Array.isArray(data.assets) ? data.assets : [];
 
         const exeAsset = assets.find((a) => typeof a.name === "string" && /setup.*\.exe$/i.test(a.name))
@@ -614,7 +606,7 @@
         }
       } catch {
         if (heroMeta) {
-          heroMeta.textContent = "Showing v1.5.2 release links (GitHub API rate-limited or offline).";
+          heroMeta.textContent = "Showing v1.6.0 release links (GitHub API rate-limited or offline).";
         }
         if (notesDate) {
           notesDate.textContent = "Offline / cached release links";

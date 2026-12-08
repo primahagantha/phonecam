@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
     Locates adb.exe, AdbWinApi.dll, and AdbWinUsbApi.dll from local Android SDK
-    platform-tools or downloads the official Google Windows platform-tools zip,
-    then stages those 3 files into dist/unpacked/.
+    platform-tools or downloads a pinned official Google Windows platform-tools zip
+    with SHA-256 verification, then stages those 3 files into dist/unpacked/.
 #>
 [CmdletBinding()]
 param(
@@ -13,7 +13,24 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $RequiredFiles = @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")
-$PlatformToolsUrl = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
+$PlatformToolsVersion = "r36.0.1"
+$PlatformToolsZipName = "platform-tools_$PlatformToolsVersion-win.zip"
+$PlatformToolsUrl = "https://dl.google.com/android/repository/$PlatformToolsZipName"
+$PlatformToolsSha256 = "CC9A43FEDA8D5758D94041BFD4623E5D1681BE414DF08988880731BAFC46ABEB"
+
+function Assert-FileSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$ExpectedSha256,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    $actual = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToUpperInvariant()
+    $expected = $ExpectedSha256.ToUpperInvariant()
+    if ($actual -ne $expected) {
+        Remove-Item -Path $Path -Force -ErrorAction SilentlyContinue
+        throw "SHA-256 mismatch for $Label! Expected $expected, got $actual."
+    }
+}
 
 function Test-PlatformToolsDir {
     param([string]$Dir)
@@ -51,11 +68,36 @@ try {
 
     if (-not $sourceDir) {
         $downloadRoot = Join-Path $RepoRoot "target\platform-tools"
-        $zipPath = Join-Path $downloadRoot "platform-tools-latest-windows.zip"
+        $zipPath = Join-Path $downloadRoot $PlatformToolsZipName
         New-Item -ItemType Directory -Force -Path $downloadRoot | Out-Null
 
-        Write-Host "==> Downloading official Android platform-tools from $PlatformToolsUrl..."
-        Invoke-WebRequest -Uri $PlatformToolsUrl -OutFile $zipPath -UseBasicParsing
+        $needDownload = $ForceDownload -or (-not (Test-Path $zipPath -PathType Leaf))
+        if (-not $needDownload) {
+            $cachedHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($cachedHash -ne $PlatformToolsSha256.ToUpperInvariant()) {
+                Write-Host "==> Cached $PlatformToolsZipName failed SHA-256 verification; re-downloading..."
+                Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+                $needDownload = $true
+            } else {
+                Write-Host "==> Verified cached $PlatformToolsZipName (SHA-256 match)"
+            }
+        }
+
+        if ($needDownload) {
+            $tmpZipPath = "$zipPath.download"
+            Remove-Item -Path $tmpZipPath -Force -ErrorAction SilentlyContinue
+            Write-Host "==> Downloading pinned Android platform-tools ($PlatformToolsVersion) from $PlatformToolsUrl..."
+            try {
+                Invoke-WebRequest -Uri $PlatformToolsUrl -OutFile $tmpZipPath -UseBasicParsing
+                Assert-FileSha256 -Path $tmpZipPath -ExpectedSha256 $PlatformToolsSha256 -Label $PlatformToolsZipName
+                Move-Item -Path $tmpZipPath -Destination $zipPath -Force
+                Write-Host "==> Verified $PlatformToolsZipName (SHA-256: $PlatformToolsSha256)"
+            }
+            catch {
+                Remove-Item -Path $tmpZipPath -Force -ErrorAction SilentlyContinue
+                throw
+            }
+        }
 
         Write-Host "==> Extracting platform-tools into $downloadRoot..."
         Expand-Archive -Path $zipPath -DestinationPath $downloadRoot -Force

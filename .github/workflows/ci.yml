@@ -19,7 +19,10 @@ jobs:
   commitlint:
     name: Lint Commit Messages
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    # Pull requests validate the full PR commit range via wagoid/commitlint-github-action.
+    # Direct pushes to master/main validate the tip commit (HEAD) so historical commits
+    # prior to v1.6.0 are not retroactively re-linted.
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,9 +30,16 @@ jobs:
           fetch-depth: 0
 
       - name: Validate PR commits against Conventional Commits
+        if: github.event_name == 'pull_request'
         uses: wagoid/commitlint-github-action@v6
         with:
           configFile: .commitlintrc.json
+
+      - name: Validate HEAD commit on push against Conventional Commits
+        if: github.event_name == 'push'
+        run: |
+          npm install --no-save @commitlint/cli @commitlint/config-conventional
+          git log -1 --pretty=%B | npx --no-install commitlint --config .commitlintrc.json
 
   rust-matrix:
     name: Rust CI (${{ matrix.name }})
@@ -72,14 +82,18 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies and build outputs
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: "rust-ci-${{ matrix.target }}"
 
-      # Windows-latest (x64): cargo test --workspace, clippy, check
+      # Windows-latest (x64): cargo fmt, check, clippy, test --workspace
+      - name: Cargo fmt check (Windows)
+        if: matrix.target == 'windows'
+        run: cargo fmt --all -- --check
+
       - name: Cargo check workspace (Windows)
         if: matrix.target == 'windows'
         run: cargo check --workspace
@@ -101,6 +115,10 @@ jobs:
           Write-Host "==> Building C++ virtual camera targets (Release)..."
           cmake --build target/vcam-build --config Release --parallel
           if ($LASTEXITCODE -ne 0) { throw "CMake build failed ($LASTEXITCODE)" }
+
+          Write-Host "==> Running C++ virtual camera CTest suite (Release)..."
+          ctest --test-dir target/vcam-build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "CTest failed ($LASTEXITCODE)" }
 
           $expected = @(
             "PhoneCamVirtualCamera.dll",
@@ -243,6 +261,10 @@ jobs:
       - name: Run Android unit tests
         working-directory: apps/android
         run: ./gradlew test --stacktrace
+
+      - name: Run Android lint
+        working-directory: apps/android
+        run: ./gradlew lint --stacktrace
 
       - name: Assemble Android Release APK
         working-directory: apps/android

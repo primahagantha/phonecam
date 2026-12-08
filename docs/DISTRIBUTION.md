@@ -14,7 +14,7 @@ Shipping unsigned Windows installers (`.exe`) and virtual camera `.dll` files tr
 1. Verify repository readiness before applying:
    - Public repository with OSI-approved license (`MIT OR Apache-2.0`, present in `LICENSE`).
    - Transparent CI build from source (`.github/workflows/release.yml`) with zero closed-source `.dll`/`.exe` blobs committed to Git.
-   - Public privacy policy / zero-telemetry statement (`README.md`, `AGENTS.md §1.9`).
+   - Public privacy policy / zero-telemetry statement (`README.md`, `SECURITY.md`, `AGENTS.md §1.9`) and third-party license notices (`THIRD-PARTY-NOTICES.md`).
 2. Submit an Open Source application at [signpath.org](https://signpath.org/) pointing to `https://github.com/primahagantha/phonecam`.
 3. Once approved, create a SignPath project (`phonecam`), a release signing policy (`release-signing`), and two artifact configurations:
    - `windows-binaries-zip`: signs `phonecam.exe`, `PhoneCamVirtualCamera.dll`, `PhoneCamDirectShowCam.dll`, and `phonecam-vcam-register.exe`.
@@ -133,14 +133,14 @@ Run through this checklist before public announcement posts to maximize trust an
 - [ ] Persistent Android release keystore configured (`setup-android-signing.ps1 -ApplyGitHubSecrets`) and verified on a live release tag.
 - [ ] SignPath.io (or Authenticode) Windows signing active, or clear SHA-256 verification instructions in release notes.
 - [ ] `assets/hero-showcase.png` captured in **100% English** on both Desktop and Android.
-- [ ] Short 15-second demo clip showing live 1080p60 USB streaming + Task Manager (`~50 MB` RAM) + OBS Studio receiving `PhoneCam Camera`.
-- [ ] Populate real measured stopwatch glass-to-glass latency & CPU % numbers in the `README.md` Benchmarks table.
+- [ ] Short 15-second demo clip showing live 1080p60 USB streaming + Task Manager CPU/RSS sampled per [`docs/benchmarks.md`](benchmarks.md) + OBS Studio receiving `PhoneCam Camera`.
+- [ ] Populate real measured stopwatch glass-to-glass latency, CPU %, and RSS numbers following [`docs/benchmarks.md`](benchmarks.md).
 - [ ] Tag 3–5 approachable issues as `good first issue` / `help wanted` (e.g. Linux `v4l2loopback` live testing, native OBS source plugin, macOS CoreMediaIO, DXVA2/D3D11VA hardware decode).
 
 ### Launch Channels (Ordered by Signal-to-Noise)
 1. **Show HN (`news.ycombinator.com`)**
    - *Suggested title:* `Show HN: PhoneCam – Open-source Android webcam in Rust + GPUI + C++ Win10/11 VCam`
-   - *Comment angle:* Lead with the engineering story — single-process Rust + Zed's GPUI (`~10.5 MB` binary, `~50 MB` RAM), 68-byte seqlock shared memory framebus, and why we wrote 100% open-source user-mode virtual cameras for both Windows 11 (`MFCreateVirtualCamera`) and Windows 10 (DirectShow COM) instead of unsigned kernel drivers.
+   - *Comment angle:* Lead with the engineering story — single-process Rust + Zed's GPUI (zero Electron/Chromium bloat), TLS 1.3 + certificate pinning, 68-byte seqlock shared memory framebus, and why we wrote 100% open-source user-mode virtual cameras for both Windows 11 (`MFCreateVirtualCamera`) and Windows 10 (DirectShow COM) instead of unsigned kernel drivers.
 2. **`r/rust` & *This Week in Rust***
    - Highlight production Windows GPUI usage, zero-allocation AVX2/SSE2 color conversion, tetrahedral 3D `.cube` LUTs, and Rust JNI (`phonecam-android-core`).
 3. **`r/obs` & OBS Studio Forums (Resources)**

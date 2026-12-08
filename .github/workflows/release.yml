@@ -12,7 +12,7 @@ on:
       tag_name:
         description: 'Tag or release version (e.g. v1.6.0)'
         required: false
-        default: 'v1.5.1'
+        default: 'v1.6.0'
       force_release:
         description: 'Bypass release-gate.json and force release'
         required: false
@@ -52,7 +52,7 @@ jobs:
 
           if [ "$FORCE" = "true" ]; then
             echo "Force release requested via workflow_dispatch."
-            TAG="${{ github.event.inputs.tag_name || 'v1.5.1' }}"
+            TAG="${{ github.event.inputs.tag_name || 'v1.6.0' }}"
             if [[ ! "$TAG" =~ ^v ]]; then
               TAG="v$TAG"
             fi
@@ -76,14 +76,14 @@ jobs:
           if [ ! -f "release-gate.json" ]; then
             echo "::warning::release-gate.json not found! Release publishing is disabled by default."
             echo "release_enabled=false" >> "$GITHUB_OUTPUT"
-            echo "tag_name=v1.5.1" >> "$GITHUB_OUTPUT"
+            echo "tag_name=v1.6.0" >> "$GITHUB_OUTPUT"
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
             echo "require_android_signing=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           ENABLED=$(jq -r '.release_enabled // false' release-gate.json)
-          VERSION=$(jq -r '.version // "1.5.1"' release-gate.json)
+          VERSION=$(jq -r '.version // "1.6.0"' release-gate.json)
           IS_PRERELEASE=$(jq -r '.allow_prerelease // false' release-gate.json)
 
           if [ -n "${{ github.ref_name }}" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
@@ -350,18 +350,15 @@ jobs:
 
       - name: Fetch official Android platform-tools (adb.exe)
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File scripts/fetch-adb.ps1
+        run: powershell -ExecutionPolicy Bypass -File scripts/fetch-adb.ps1 -ForceDownload
 
       - name: Stage local AI vision models & ONNX Runtime DirectML
         shell: pwsh
         run: |
-          try {
-            powershell -ExecutionPolicy Bypass -File scripts/fetch-ml-models.ps1 -OutputDir dist/unpacked/models
-            if ($LASTEXITCODE -ne 0) {
-              throw "fetch-ml-models.ps1 exited with code $LASTEXITCODE"
-            }
-          } catch {
-            Write-Host "::warning::Failed to stage local AI vision models ($($_.Exception.Message)). Continuing with Fast CPU fallback."
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File scripts/fetch-ml-models.ps1 -OutputDir dist/unpacked/models
+          if ($LASTEXITCODE -ne 0) {
+            throw "fetch-ml-models.ps1 exited with code $LASTEXITCODE"
           }
 
       - name: Prepare unpacked distribution folder

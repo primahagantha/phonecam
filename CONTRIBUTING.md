@@ -146,7 +146,7 @@ Every Pull Request must pass all test suites before being merged.
 
 ### Rust Workspace Tests
 
-Run the complete suite of over 230 tests across all crates:
+Run the complete Rust workspace suite (590+ unit and integration tests across all crates):
 
 ```powershell
 cargo test --workspace
@@ -158,13 +158,23 @@ To run end-to-end integration tests that spin up the full runtime:
 cargo test -p phonecam-app --test end_to_end
 ```
 
-### Android Unit Tests
+### Android Unit Tests & Lint
 
-Run Android and JVM JNI unit tests:
+Run Android JVM unit tests and Android Lint:
 
 ```powershell
 cd apps\android
-.\gradlew.bat test
+.\gradlew.bat test lint
+```
+
+### C++ Virtual Camera Tests
+
+Build and run the C++ shared-memory and virtual camera CTest suite:
+
+```powershell
+cmake -S native -B target/vcam-build -A x64
+cmake --build target/vcam-build --config Release --parallel
+ctest --test-dir target/vcam-build -C Release --output-on-failure
 ```
 
 ---
@@ -186,7 +196,7 @@ cd apps\android
 4. **Commit with Conventional Messages**:
    - Create clean, atomic commits adhering to conventional commit guidelines.
 5. **Open a Pull Request**:
-   - Push your branch to GitHub and open a Pull Request against `main`.
+   - Push your branch to GitHub and open a Pull Request against `master`.
    - Fill out the PR template thoroughly, referencing any related issue tickets.
 6. **Code Review & CI**:
    - Ensure all automated GitHub Actions checks turn green.
@@ -199,4 +209,5 @@ cd apps\android
 If you have questions about architecture or need guidance:
 - Open a discussion or issue on GitHub.
 - Consult the architectural blueprints in [`docs/architecture.md`](docs/architecture.md).
+- Review the security model in [`SECURITY.md`](SECURITY.md) and license notices in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
 - Reference the agent skill guide in [`.agent/skills/phonecam-dev/SKILL.md`](.agent/skills/phonecam-dev/SKILL.md).

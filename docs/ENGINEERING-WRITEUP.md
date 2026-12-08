@@ -34,20 +34,23 @@ there is only one decoder and one decoded frame per picture.
   framebus → user-mode virtual camera; BGRA → GPUI preview, from
   the same frame.
 - Pairing with a 128-bit single-use QR token (5-minute TTL,
-  explicit desktop approval), session auth with
-  `HMAC-SHA256(secret, serverNonce || clientNonce)`, a persisted
-  256-bit per-device secret, and a strictly monotonic persisted
-  `client_nonce` (last-nonce persistence is now wired through to
-  `devices.json`).
-- Adaptive quality ladder `1080p60 -> 1080p30 -> 720p30 ->
-  480p30` with hysteresis and a phone-confirmation lock.
+  explicit desktop approval), TLS 1.3 (`TLSv1.3` only) with ECDSA P-256
+  `tlsCertSha256` certificate pinning, session auth with
+  `HMAC-SHA256(secret, serverNonce || clientNonce)`, DPAPI-protected
+  256-bit per-device secrets in `%APPDATA%\PhoneCam\devices.json`, and
+  strictly monotonic persisted `client_nonce` across both session auth
+  and `PairRequest`.
+- Adaptive quality ladder across 9 rungs
+  (`480p30 -> 480p60 -> 720p30 -> 720p60 -> 1080p30 -> 1080p60 -> 1440p30 -> 1440p60 -> 4K30`)
+  with hysteresis and a phone-confirmation lock.
 - Persistent ADB `track-devices` connection on the desktop: in
   steady state the USB device watcher spawns **0** `adb`
   subprocesses per minute, versus **30 per minute** before
   (2-second polling). Source: board post #85 (tokio-p1).
-- Phone audio (uncompressed 16-bit PCM) monitored with a
-  16-segment dBFS VU meter and routed through WinMM `waveOut` to
-  an existing playback device.
+- Phone audio (uncompressed 16-bit PCM framed with a 20-byte BE `PCMA`
+  `AudioPacketHeader` carrying `pts_us` and `payload_len`) monitored with
+  a 16-segment dBFS VU meter, desktop A/V jitter/drift sync, and WinMM
+  `waveOut` routing to an existing playback device.
 
 **Not there yet — stated plainly so the rest can be trusted:**
 
@@ -154,7 +157,7 @@ modes could disagree with the first (`docs/architecture.md` §2).
 | Channel | Port / path | Framing |
 | --- | --- | --- |
 | Discovery | UDP `48720` | one JSON datagram per packet |
-| Service | TCP `48721` | `u32`-length JSON control (`Role 1`), `u32 totalLen` + 24-byte header video (`Role 2`), PCM audio (`Role 3`) |
+| Service | TCP `48721` (**TLS 1.3**) | `u32`-length JSON control (`Role 1`), `u32 totalLen` + 24-byte header video (`Role 2`), 20-byte BE `PCMA` PTS header + PCM audio (`Role 3`) |
 | Frame bus | `C:\ProgramData\PhoneCam\framebuffer-v2.bin` | 68-byte seqlock header + NV12 payload |
 
 The old loopback IPC channel (TCP `48723`) is retired because the
@@ -224,10 +227,11 @@ cameras (`AGENTS.md` §2):
 
 The framebus header is pinned at 68 bytes, `#[repr(C, packed)]`:
 `magic = 0x5043414D` (`PCAM`), `layout_version = 2`,
-`header_size = 68`, dimensions and strides, a monotonic `u64`
-`frame_index`, `timestamp_us`, `state` (0 = Uninitialized,
-1 = Live, 2 = Disconnected), the seqlock word `seq`, and an
-active-reader count `readers` (`AGENTS.md` §1.3;
+dimensions (`width`, `height`) and strides (`stride_y`, `stride_uv`),
+`capacity`, `pts_us` (`u64`), a monotonic `u64` `frame_index`,
+`state` (`FrameState`: 0 = Waiting, 1 = Live, 2 = Stale,
+3 = Disconnected), `mirror`, `rotation`, the seqlock word `seq`,
+`payload_bytes`, and an active-reader count `readers` (`AGENTS.md` §1.3;
 `docs/architecture.md` §§2–3).
 
 **Write protocol.** The writer increments `seq` to odd ("write
@@ -345,8 +349,7 @@ unchanged (board post #87).
 
 ### 2.5 Adaptive ladder: hysteresis plus a confirmation lock
 
-The ladder is `1080p60 -> 1080p30 -> 720p30 -> 480p30`. It
-lives in `phonecam-core` because the signals are split: the
+The 9-rung ladder is `480p30 -> 480p60 -> 720p30 -> 720p60 -> 1080p30 -> 1080p60 -> 1440p30 -> 1440p60 -> 4K30`. It lives in `phonecam-core` because the signals are split: the
 phone owns encoder and thermal telemetry, the desktop owns
 round-trip time and decode state (`docs/architecture.md` §6).
 Rules (`AGENTS.md` §1.7):
@@ -457,18 +460,16 @@ construction (logged once, no re-probe on reset) and
 (board post #102). See Limitations.
 
 **2.7.3 Gestures: experimental means off by default.**
-OBSBOT-style hand gestures (open palm = tracking lock, peace =
-zoom toggle, index, pinch, shaka = reset, thumbs-up) are
-implemented as a zero-allocation classifier over projection
-histograms (`AGENTS.md` §1.12) but gated by
-`settings.hand_gestures`, which defaults to **false**
-(board post #81; `README.md` Key Features). Two honesty
-fixes landed with it: the three-gesture "CoreThree" mode now
-*rejects* thumbs-up instead of silently remapping it to the
-shaka gesture (commit `09caf89`), and the open-palm HUD chip
-only claims a tracking lock when auto-framing is actually on
-(commit `48a2d67`; board post #89). A placebo confirmation is
-worse than no gesture at all.
+OBSBOT-style hand gestures (default `CoreThree`: open palm = tracking lock,
+peace = zoom toggle, shaka = reset; `AllSix` adds index, pinch, thumbs-up
+zoom toggle) are implemented as a zero-allocation Chamfer + PCA + L2 logistic
+classifier (`AGENTS.md` §1.12) gated by `settings.hand_gestures`, which
+defaults to **false** (board post #81; `README.md` Key Features). Two honesty
+fixes landed with it: the three-gesture "CoreThree" mode now *rejects*
+thumbs-up instead of silently remapping it to the shaka gesture (commit
+`09caf89`), and the open-palm HUD chip only claims a tracking lock when
+auto-framing is actually on (commit `48a2d67`; board post #89). A placebo
+confirmation is worse than no gesture at all.
 
 ---
 
@@ -568,7 +569,8 @@ a fixed, repeatable manual session on the release build:
 5. Release-profile `publish_bench` recorded beside the
    existing dev-profile row, same machine, same command.
 
-Until that session has actually been run and written down,
+Until that session has actually been run and written down (see the
+reproducible protocol in [`docs/benchmarks.md`](benchmarks.md)),
 every cell in §3.3 stays exactly as labelled.
 
 ---
@@ -616,7 +618,7 @@ them with impressions.
 | Item | Today | What would change the claim |
 | --- | --- | --- |
 | Hardware video decode | Probe-only; `openh264` CPU decode is the pipeline (board posts #102, #104) | A real D3D11VA/MF frame through the existing converters, past the staging/async/fixture blockers in §2.7.2 |
-| WinGet / Scoop packages | Manifests staged in `packaging/` with real v1.5.3 hashes; **not yet live in the registries** — install from GitHub Releases (`README.md` Quick Start; board posts #41–#42, #57–#58) | Accepted registry listings; until then no install commands are published |
+| WinGet / Scoop packages | Manifests staged in `packaging/` for `1.6.0` (with release SHA-256 placeholders pending tag publish); **not yet live in the registries** — install from GitHub Releases (`README.md` Quick Start; board posts #41–#42, #57–#58) | Accepted registry listings; until then no install commands are published |
 | Code signing (SignPath) | Workflow wired but **no SignPath credentials configured**; release sends unsigned with a warning (board posts #41–#42) | SignPath organisation secrets set; binaries + installer signed |
 | Linux | **Experimental**: CI-compiled, `v4l2loopback` NV12 output, live hardware verification and audio/tray parity pending (`docs/platform-support.md` §4) | End-to-end validation on a physical Linux desktop |
 | macOS / iOS | **Roadmap**: core crates compile in CI; no CoreMediaIO camera extension and no iOS client (`docs/platform-support.md` §§4–5; `README.md` Platform Support) | A packaged app/extension per platform |

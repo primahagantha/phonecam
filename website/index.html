@@ -4,12 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PhoneCam: Open-Source 1080p60 Android Webcam for Windows 10/11 &amp; Linux</title>
-  <meta name="description" content="Turn your Android phone into a native 1080p60 and 4K30 PC webcam over USB or Wi-Fi. Built as a single ~10.5 MB Rust + GPUI binary with open-source C++17 user-mode virtual cameras for Windows 10 and 11, 3D .cube LUTs, and zero telemetry." />
+  <meta name="description" content="Turn your Android phone into a native 1080p60 and 4K30 PC webcam over USB or Wi-Fi. Built as a single native Rust + GPUI binary with TLS 1.3 security, open-source C++17 user-mode virtual cameras for Windows 10 and 11, 3D .cube LUTs, and zero telemetry." />
+  <link rel="canonical" href="https://primahagantha.github.io/phonecam/" />
   <meta property="og:title" content="PhoneCam: Open-Source 1080p60 Android Webcam" />
-  <meta property="og:description" content="Native Rust + GPUI desktop app paired with open-source C++17 Windows 10 DirectShow and Windows 11 Media Foundation virtual cameras. Zero watermarks, zero telemetry." />
+  <meta property="og:description" content="Native Rust + GPUI desktop app paired with TLS 1.3 transport encryption and open-source C++17 Windows 10 DirectShow and Windows 11 Media Foundation virtual cameras. Zero watermarks, zero telemetry." />
   <meta property="og:type" content="website" />
-  <meta property="og:image" content="assets/hero-showcase.png" />
+  <meta property="og:url" content="https://primahagantha.github.io/phonecam/" />
+  <meta property="og:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
   <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
   <meta name="theme-color" content="#080B10" />
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="assets/logo.png" />
@@ -33,15 +36,15 @@
         <a href="#features">Features</a>
         <a href="#lab">Interactive Lab</a>
         <a href="#architecture">Architecture</a>
-        <a href="#penggunaan">Penggunaan</a>
-        <a href="#pengembangan">Pengembangan</a>
+        <a href="#usage">Usage</a>
+        <a href="#development">Development</a>
         <a href="#download">Download</a>
       </nav>
 
       <div class="header-actions">
         <a href="#download" class="version-badge" id="nav-version-badge" title="View latest release details">
           <span class="tally-dot" aria-hidden="true"></span>
-          <span class="mono" id="nav-version-text">v1.5.2</span>
+          <span class="mono" id="nav-version-text">v1.6.0</span>
         </a>
         <a class="btn btn-secondary btn-sm" href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">
           <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
@@ -64,8 +67,8 @@
         <a href="#features">Features</a>
         <a href="#lab">Interactive Lab</a>
         <a href="#architecture">Architecture</a>
-        <a href="#penggunaan">Penggunaan</a>
-        <a href="#pengembangan">Pengembangan</a>
+        <a href="#usage">Usage</a>
+        <a href="#development">Development</a>
         <a href="#download">Download</a>
         <a href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
       </nav>
@@ -79,7 +82,7 @@
         <div class="hero-copy">
           <h1 class="hero-title reveal-item">Use Your Android Phone as a Native 1080p60 PC Webcam.</h1>
           <p class="hero-lead reveal-item" style="--stagger: 60ms;">
-            A single native Rust + GPUI binary (~10.5 MB, ~50 MB RAM) paired with open-source C++17 user-mode virtual cameras for Windows 10 and Windows 11. Connect via USB ADB or LAN Wi-Fi without watermarks, resolution paywalls, or telemetry.
+            A single native Rust + GPUI binary paired with open-source C++17 user-mode virtual cameras for Windows 10 and Windows 11. Connect via USB ADB or LAN Wi-Fi over TLS 1.3 without watermarks, resolution paywalls, or telemetry.
           </p>
 
           <ul class="fact-chips reveal-item" style="--stagger: 120ms;" aria-label="Verified platform support and guarantees">
@@ -115,7 +118,7 @@
             <div class="install-cmd-row">
               <a class="btn btn-primary btn-sm" href="https://github.com/primahagantha/phonecam/releases/latest">Download from GitHub Releases</a>
             </div>
-            <p class="install-note">WinGet &amp; Scoop: segera hadir setelah paketnya live.</p>
+            <p class="install-note">WinGet &amp; Scoop: coming soon once registry manifests are live.</p>
           </div>
         </div>
 
@@ -160,12 +163,12 @@
           <div class="feature-lead-text">
             <h2 class="section-title">One Native Process. Zero Kernel Drivers.</h2>
             <p class="section-sub">
-              Legacy phone webcam tools bundle heavy Electron shells, decode video twice, or install closed kernel drivers. PhoneCam compiles to a single ~10.5 MB Rust executable powered by DirectX 11 GPUI and open-source C++17 user-mode drivers.
+              Legacy phone webcam tools bundle heavy Electron shells, decode video twice, or install closed kernel drivers. PhoneCam compiles to a single native Rust executable powered by DirectX 11 GPUI and open-source C++17 user-mode drivers.
             </p>
             <dl class="spec-list">
               <div class="spec-row">
-                <dt>Desktop footprint</dt>
-                <dd class="mono">~10.5 MB exe / ~50 MB RAM</dd>
+                <dt>Desktop architecture</dt>
+                <dd class="mono">Single native Rust + GPUI binary</dd>
               </div>
               <div class="spec-row">
                 <dt>Video decoder</dt>
@@ -229,7 +232,7 @@
               <h3>Local Cryptographic Auth &amp; PCM Audio</h3>
             </div>
             <p>
-              Works on air-gapped LANs or USB with zero cloud endpoints. First pairing uses a 128-bit single-use QR token (5-minute TTL) and persistent 256-bit <code>HMAC-SHA256</code> keys with monotonic <code>u64</code> replay nonces, alongside 48 kHz PCM audio metering and WinMM <code>waveOut</code> routing.
+              Works on air-gapped LANs or USB with zero cloud endpoints. First pairing uses a 128-bit single-use QR token (5-minute TTL) with certificate fingerprint pinning over TLS 1.3, DPAPI-protected local device secrets, and monotonic <code>u64</code> replay nonces, alongside timestamped 48 kHz PCM audio and A/V skew compensation.
             </p>
           </article>
         </div>
@@ -387,10 +390,10 @@
               </div>
             </div>
 
-            <!-- 4 Hand Gestures Guide -->
+            <!-- CoreThree Hand Gestures Guide -->
             <div class="control-block">
               <div class="control-header">
-                <span class="control-label">Hand Gestures (Click for 0.5s Hold)</span>
+                <span class="control-label">CoreThree Hand Gestures (Experimental, Opt-In)</span>
                 <span class="mono control-val">500ms hold</span>
               </div>
               <div class="gesture-grid">
@@ -410,20 +413,12 @@
                   <span class="gesture-action">Toggle 2.0x Zoom</span>
                 </button>
 
-                <button type="button" class="gesture-card" data-gesture="thumbs">
-                  <svg class="gesture-svg" viewBox="0 0 32 32" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M7 15h4v11H7zM11 15l3.5-8.5a2 2 0 013.7.8L17.5 13H23a2 2 0 012 2.3l-1.2 8A2.5 2.5 0 0121.3 25H11"/>
-                  </svg>
-                  <span class="gesture-title">Thumbs Up</span>
-                  <span class="gesture-action">Confirm / Preset</span>
-                </button>
-
                 <button type="button" class="gesture-card" data-gesture="shaka">
                   <svg class="gesture-svg" viewBox="0 0 32 32" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M8 14l-3-3a1.5 1.5 0 012.2-2l4.8 4.5h7l4-4.5a1.5 1.5 0 012.2 2l-3.2 4.2V21a6 6 0 01-6 6h-3a5 5 0 01-5-5v-8z"/>
                   </svg>
                   <span class="gesture-title">Shaka</span>
-                  <span class="gesture-action">Reset Framing</span>
+                  <span class="gesture-action">Reset Framing (1.0x)</span>
                 </button>
               </div>
             </div>
@@ -460,7 +455,7 @@
             <button type="button" class="pipeline-node" role="tab" aria-selected="false" data-stage="1">
               <span class="node-index mono">02</span>
               <span class="node-title">TCP / USB Reverse 48721</span>
-              <span class="node-sub mono">HMAC-SHA256</span>
+              <span class="node-sub mono">TLS 1.3 + HMAC-SHA256</span>
             </button>
           </li>
           <li class="pipeline-step">
@@ -552,8 +547,8 @@
                 <td>720p free; 1080p/4K paid</td>
               </tr>
               <tr>
-                <th scope="row">Desktop Footprint</th>
-                <td class="col-phonecam"><strong>~10.5 MB exe · ~50 MB RAM</strong></td>
+                <th scope="row">Desktop Architecture</th>
+                <td class="col-phonecam"><strong>Single native Rust + GPUI binary</strong></td>
                 <td>Native / OBS plugin</td>
                 <td>Light native</td>
                 <td>Heavy desktop studio</td>
@@ -618,81 +613,81 @@
       </div>
     </section>
 
-    <!-- PENGGUNAAN -->
-    <section class="section section-alt" id="penggunaan">
+    <!-- USAGE -->
+    <section class="section section-alt" id="usage">
       <div class="container">
         <div class="section-head reveal-item">
-          <h2 class="section-title">Penggunaan</h2>
+          <h2 class="section-title">Usage</h2>
           <p class="section-sub">
-            Dari instalasi sampai <code>PhoneCam Camera</code> muncul di aplikasi panggilanmu — lewat USB atau Wi-Fi, dengan port TCP <code>48721</code> yang sama.
+            From installation until <code>PhoneCam Camera</code> appears in your video call app — over USB or Wi-Fi, on the exact same TLS 1.3 TCP port <code>48721</code>.
           </p>
         </div>
 
         <div class="feature-asymmetric-grid">
           <article class="pillar-card reveal-item">
             <div class="pillar-header">
-              <h3>1. Instal di Windows</h3>
+              <h3>1. Install on Windows</h3>
             </div>
             <p>
-              Unduh Windows installer dari GitHub Releases (bagian Download di bawah). Installer memasang <code>phonecam.exe</code>, virtual camera Win10/11, <code>adb.exe</code>, dan <code>PhoneCam.apk</code>, lalu mendaftarkan virtual camera yang sesuai dengan versi Windows-mu. Versi portabel: ekstrak ZIP, jalankan <code>phonecam-vcam-register.exe --register</code> sebagai Administrator, lalu buka <code>phonecam.exe</code>.
+              Download the Windows installer from GitHub Releases (Download section below). The installer deploys <code>phonecam.exe</code>, the Windows 10/11 virtual cameras, <code>adb.exe</code>, and <code>PhoneCam.apk</code>, and auto-registers the matching virtual camera backend. Portable users: extract the ZIP, run <code>phonecam-vcam-register.exe --register</code> as Administrator, then launch <code>phonecam.exe</code>.
             </p>
           </article>
 
           <article class="pillar-card reveal-item" style="--stagger: 70ms;">
             <div class="pillar-header">
-              <h3>2. Pasangkan HP via QR pairing</h3>
+              <h3>2. Pair Phone via QR Pairing</h3>
             </div>
             <p>
-              Pasang <code>PhoneCam.apk</code> di Android 8.0+ (API 26+) — dari GitHub Releases, atau lewat tombol <strong>Install app on phone</strong> di tab Setup desktop saat HP terhubung via USB. Di aplikasi Android, pindai QR pairing yang ditampilkan desktop, lalu setujui di desktop. Token QR sekali pakai dengan TTL 5 menit; sesi berikutnya memakai secret perangkat yang tersimpan di desktop.
+              Install <code>PhoneCam.apk</code> on Android 8.0+ (API 26+) from GitHub Releases, Obtainium, or via the <strong>Install app on phone</strong> button in the desktop Setup tab while connected over USB. Scan the desktop QR code in the Android app and approve on the PC. QR tokens are single-use (5-minute TTL) and bind the TLS 1.3 certificate fingerprint alongside a DPAPI-protected 256-bit device secret.
             </p>
           </article>
 
           <article class="pillar-card reveal-item">
             <div class="pillar-header">
-              <h3>3. USB atau Wi-Fi, port yang sama</h3>
+              <h3>3. USB or Wi-Fi, Same Port</h3>
             </div>
             <p>
-              <strong>USB:</strong> aktifkan USB debugging, hubungkan kabel data. PhoneCam otomatis menjalankan <code>adb reverse tcp:48721 tcp:48721</code>, sehingga HP menghubungi <code>127.0.0.1:48721</code>. <strong>Wi-Fi:</strong> sambungkan PC dan HP ke LAN yang sama, lalu pindai QR dari aplikasi Android. Kedua jalur memakai TCP <code>48721</code> dengan handshake yang sama.
+              <strong>USB:</strong> enable USB debugging and connect a data cable. PhoneCam automatically runs <code>adb reverse tcp:48721 tcp:48721</code> so your phone dials <code>127.0.0.1:48721</code>. <strong>Wi-Fi:</strong> connect your PC and phone to the same LAN and scan the QR code. Both transports use the identical TLS 1.3 + HMAC-SHA256 TCP <code>48721</code> protocol.
             </p>
           </article>
 
           <article class="pillar-card reveal-item" style="--stagger: 70ms;">
             <div class="pillar-header">
-              <h3>4. Aktifkan di OBS, Zoom, Discord</h3>
+              <h3>4. Enable in OBS, Zoom, Discord</h3>
             </div>
             <p>
-              Pilih <code>PhoneCam Camera</code> sebagai sumber kamera di OBS Studio, Zoom, atau Discord. Jika belum muncul, jalankan <code>phonecam-vcam-register.exe --status</code> atau <code>--register</code> dari terminal Administrator untuk memeriksa atau mendaftarkan virtual camera.
+              Select <code>PhoneCam Camera</code> as your camera source in OBS Studio, Zoom, Discord, Microsoft Teams, or Google Meet. If it does not appear, run <code>phonecam-vcam-register.exe --status</code> or <code>--register</code> from an Administrator terminal to inspect or re-register the virtual camera.
             </p>
           </article>
 
           <article class="pillar-card pillar-wide reveal-item">
             <div class="pillar-header">
-              <h3>5. Pengaturan dasar</h3>
+              <h3>5. Basic Settings</h3>
             </div>
             <p>
-              Di tab Camera, pilih Resolution dan Frame Rate secara terpisah — misalnya 1080p60 atau 4K30 sesuai kemampuan sensor HP. Ganti lensa (<code>0.5x</code>, <code>1.0x</code>, <code>3.0x</code>, <code>Front</code>) dan sesuaikan Exposure EV, White Balance Kelvin, fokus manual, serta anti-flicker <code>50Hz</code>/<code>60Hz</code> langsung saat streaming, tanpa memutus sesi.
+              In the Camera tab, pick Resolution and Frame Rate independently — such as 1080p60 or 4K30 depending on your phone's sensor capabilities. Switch lenses (<code>0.5x</code>, <code>1.0x</code>, <code>3.0x</code>, <code>Front</code>) and adjust Exposure EV, Kelvin White Balance, manual focus, <code>50Hz</code>/<code>60Hz</code> anti-flicker, and 3D <code>.cube</code> LUT presets live without dropping the session.
             </p>
           </article>
         </div>
       </div>
     </section>
 
-    <!-- PENGEMBANGAN -->
-    <section class="section" id="pengembangan">
+    <!-- DEVELOPMENT -->
+    <section class="section" id="development">
       <div class="container">
         <div class="section-head reveal-item">
-          <h2 class="section-title">Pengembangan</h2>
+          <h2 class="section-title">Development</h2>
           <p class="section-sub">
-            Bangun dan uji PhoneCam dari source. Prasyarat ringkas: Rust 1.85+ (stable, MSVC di Windows); untuk Android perlu JDK 17 dan Android SDK/NDK.
+            Build and test PhoneCam from source. Prerequisites: Rust 1.85+ (stable, MSVC on Windows); Android builds require JDK 17 and Android SDK/NDK.
           </p>
         </div>
 
         <div class="feature-asymmetric-grid">
           <article class="pillar-card reveal-item">
             <div class="pillar-header">
-              <h3>Build desktop</h3>
+              <h3>Build Desktop</h3>
             </div>
-            <p>Jalankan aplikasi dari source, atau bangun binary rilis:</p>
+            <p>Run the desktop app from source or compile a release binary:</p>
             <ul class="guide-commands">
               <li><code>cargo run -p phonecam-app</code></li>
               <li><code>cargo build --release -p phonecam-app</code></li>
@@ -703,11 +698,11 @@
             <div class="pillar-header">
               <h3>Test</h3>
             </div>
-            <p>Suite Rust workspace, lalu JVM unit test Android:</p>
+            <p>Run the Rust workspace suite, C++ CTest suite, and Android JVM unit tests:</p>
             <ul class="guide-commands">
               <li><code>cargo test --workspace</code></li>
-              <li><code>cd apps\android</code></li>
-              <li><code>.\gradlew.bat test</code></li>
+              <li><code>ctest --test-dir target/vcam-build -C Release --output-on-failure</code></li>
+              <li><code>cd apps\android &amp;&amp; .\gradlew.bat test lint</code></li>
             </ul>
           </article>
 
@@ -715,7 +710,7 @@
             <div class="pillar-header">
               <h3>Build Android</h3>
             </div>
-            <p>Bangun ulang Rust JNI core, lalu assemble APK:</p>
+            <p>Rebuild the Rust JNI core and assemble the Android release APK:</p>
             <ul class="guide-commands">
               <li><code>.\scripts\build-android-core.ps1</code></li>
               <li><code>cd apps\android</code></li>
@@ -725,27 +720,27 @@
 
           <article class="pillar-card reveal-item" style="--stagger: 70ms;">
             <div class="pillar-header">
-              <h3>Variabel lingkungan penting</h3>
+              <h3>Key Environment Variables</h3>
             </div>
             <dl class="spec-list compact">
               <div class="spec-row">
                 <dt><code>PHONECAM_PORT</code></dt>
-                <dd>Override port TCP layanan (default <code>48721</code>)</dd>
+                <dd>Override the TCP service port (default <code>48721</code>)</dd>
               </div>
               <div class="spec-row">
                 <dt><code>ANDROID_SERIAL</code></dt>
-                <dd>Serial device Android target untuk adb; bila tidak diisi, dideteksi dari adb</dd>
+                <dd>Target Android device serial for ADB; auto-detected when unset</dd>
               </div>
               <div class="spec-row">
                 <dt><code>PHONECAM_ADB_PATH</code></dt>
-                <dd>Path <code>adb.exe</code> alternatif; fallback ke dist/unpacked/adb.exe, PATH, atau lokasi SDK standar</dd>
+                <dd>Alternate <code>adb.exe</code> path; falls back to <code>dist/unpacked/adb.exe</code>, <code>PATH</code>, or standard SDK locations</dd>
               </div>
             </dl>
           </article>
         </div>
 
         <p class="guide-note reveal-item">
-          Dokumentasi di repo: <code>docs/architecture.md</code> · <code>CONTRIBUTING.md</code>
+          Repository docs: <code>docs/architecture.md</code> · <code>docs/benchmarks.md</code> · <code>SECURITY.md</code> · <code>CONTRIBUTING.md</code>
         </p>
       </div>
     </section>
@@ -762,7 +757,7 @@
               </p>
             </div>
             <div class="release-status-wrap">
-              <span class="mono release-tag-pill" id="dl-release-tag">v1.5.2</span>
+              <span class="mono release-tag-pill" id="dl-release-tag">v1.6.0</span>
               <button type="button" class="btn-outline-sm" id="dl-refresh-btn">Refresh Release</button>
             </div>
           </div>
@@ -801,13 +796,13 @@
 
             <div class="release-notes-box" id="release-notes-box">
               <div class="release-notes-head">
-                <strong id="release-notes-title">Release v1.5.2 Highlights</strong>
+                <strong id="release-notes-title">Release v1.6.0 ("Big Score") Highlights</strong>
                 <span class="mono" id="release-notes-date">Latest GitHub Release</span>
               </div>
               <ul class="release-notes-list" id="release-notes-list">
-                <li>Windows 10 user-mode DirectShow virtual camera (<code>PhoneCamDirectShowCam.dll</code>) alongside Windows 11 Media Foundation.</li>
-                <li>Decoupled Resolution and Frame Rate controls (up to 4K@30 and 1080p@60) across Desktop GPUI and Android Compose.</li>
-                <li>17x17x17 tetrahedral 3D <code>.cube</code> LUTs, One-Euro Auto-Framing, and scoped <code>CoreThree</code> hand gestures.</li>
+                <li>TLS 1.3 transport encryption on TCP <code>48721</code> with QR certificate fingerprint pinning and DPAPI-protected desktop device secrets.</li>
+                <li>Audio PTS framing and adaptive A/V sync buffer alongside Media Foundation 3.0s local staleness fail-safe and hardened 68-byte seqlock resizing.</li>
+                <li>Streamlined Studio UI surfacing 3D <code>.cube</code> LUT presets, audio controls, and post-pair OBS/Zoom verification.</li>
               </ul>
             </div>
           </div>

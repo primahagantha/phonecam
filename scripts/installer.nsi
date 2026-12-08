@@ -4,7 +4,7 @@
 !include "FileFunc.nsh"
 
 Name "PhoneCam"
-OutFile "..\dist\installer\PhoneCam-Setup-1.5.4.exe"
+OutFile "..\dist\installer\PhoneCam-Setup-1.6.0.exe"
 InstallDir "$PROGRAMFILES64\PhoneCam"
 InstallDirRegKey HKLM "Software\PhoneCam" "Install_Dir"
 RequestExecutionLevel admin
@@ -60,15 +60,15 @@ Section "PhoneCam Core (required)" SecCore
   DetailPrint "Configuring Windows Defender Firewall rules..."
   nsExec::Exec 'netsh advfirewall firewall delete rule name="PhoneCam TCP"'
   nsExec::Exec 'netsh advfirewall firewall delete rule name="PhoneCam UDP"'
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="PhoneCam TCP" dir=in action=allow program="$INSTDIR\phonecam.exe" protocol=TCP localport=48721'
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="PhoneCam UDP" dir=in action=allow program="$INSTDIR\phonecam.exe" protocol=UDP localport=48720'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="PhoneCam TCP" dir=in action=allow program="$INSTDIR\phonecam.exe" protocol=TCP localport=48721 profile=private'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="PhoneCam UDP" dir=in action=allow program="$INSTDIR\phonecam.exe" protocol=UDP localport=48720 profile=private'
 
   ; Write installation path into registry
   WriteRegStr HKLM "Software\PhoneCam" "Install_Dir" "$INSTDIR"
 
   ; Write uninstaller and Add/Remove Programs entry
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayName" "PhoneCam"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayVersion" "1.5.4"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayVersion" "1.6.0"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "Publisher" "PhoneCam"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "UninstallString" '"$INSTDIR\uninstall.exe"'
@@ -107,6 +107,11 @@ Section "Uninstall"
   Delete "$INSTDIR\models\*.onnx"
   Delete "$INSTDIR\models\onnxruntime*.dll"
   RMDir "$INSTDIR\models"
+
+  ; Remove shared-memory framebus backing file & ProgramData directory
+  DetailPrint "Cleaning C:\ProgramData\PhoneCam framebus..."
+  Delete "C:\ProgramData\PhoneCam\framebuffer-v2.bin"
+  RMDir /r "C:\ProgramData\PhoneCam"
 
   ; Remove installed files
   Delete "$INSTDIR\phonecam.exe"
