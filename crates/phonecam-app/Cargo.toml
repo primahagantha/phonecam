@@ -31,6 +31,7 @@ tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 dirs = { workspace = true }
 parking_lot = { workspace = true }
+rustls = { workspace = true }
 # Scoped to the ADB track-devices connection only (adb.rs): a current-thread
 # runtime on its own thread. Minimal features — no macros/full.
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync"] }
@@ -56,6 +57,7 @@ windows = { version = "0.61", features = [
 
 
 [dev-dependencies]
+rustls-pki-types = { workspace = true }
 serde_json = { workspace = true }
 
 

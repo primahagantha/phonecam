@@ -3937,6 +3937,8 @@ dependencies = [
  "phonecam-protocol",
  "phonecam-ui",
  "raw-window-handle",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",

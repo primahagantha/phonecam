@@ -334,7 +334,12 @@ mod tests {
         assert_eq!(result.state_raw, Some(FrameState::Live as u32));
         assert_eq!(result.frame_index, Some(1));
         assert_eq!(result.capacity, Some(nv12_size(w, h)));
-        assert_eq!(result.readers, Some(writer.reader_count()));
+        assert!(
+            matches!(result.readers, Some(0 | 1)),
+            "diagnostic reader opens read-only (0) or writable (1 while held), got {:?}",
+            result.readers
+        );
+        assert_eq!(writer.reader_count(), 0);
         assert!(
             result.summary.contains("Live"),
             "summary: {}",

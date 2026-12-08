@@ -32,10 +32,11 @@ use phonecam_core::transport::{Connection, DiscoverySocket, Listener, ReadResult
 use phonecam_framebus::{FrameState, FrameWriter};
 use phonecam_media::{DecodeError, H264Decoder, YuvPlanes};
 use phonecam_protocol::{
-    AntiFlickerMode, CapabilitiesPayload, CoreError, CoreState, DesktopBeacon, DesktopToPhone,
-    FpsValue, LogLevel, NearbyPhone, PhoneToDesktop, QrPayload, QualityMode, ScreenMode,
-    StreamPhase, TransportKind, VcamState, VcamStatus, VideoFlags, BEACON_INTERVAL_MS,
-    DISCOVERY_PORT, MAX_VIDEO_PAYLOAD, SERVICE_PORT, VIDEO_HEADER_SIZE,
+    AntiFlickerMode, AudioPacketHeader, CapabilitiesPayload, CoreError, CoreState, DesktopBeacon,
+    DesktopToPhone, FpsValue, LogLevel, NearbyPhone, PhoneToDesktop, QualityMode, ScreenMode,
+    StreamPhase, TransportKind, VcamState, VcamStatus, VideoFlags, AUDIO_HEADER_SIZE,
+    AUDIO_MAGIC_BYTES, BEACON_INTERVAL_MS, DISCOVERY_PORT, MAX_AUDIO_PAYLOAD, MAX_VIDEO_PAYLOAD,
+    SERVICE_PORT, VIDEO_HEADER_SIZE,
 };
 use phonecam_ui::views::state::{AppState, CoreStatus, FailureCode, LogSource};
 
@@ -79,43 +80,8 @@ fn u8_to_lut(v: u8) -> phonecam_media::LutPreset {
 /// Pre-allocated video ingest buffer size (1 MiB, handles 4K30/1080p60 IDR frames without realloc).
 const VIDEO_INGEST_BUF_CAPACITY: usize = 1_048_576;
 
-/// 20-byte big-endian `PCMA` audio packet header (v1.6.0 wire spec).
-const AUDIO_MAGIC_BYTES: [u8; 4] = *b"PCMA";
-const AUDIO_HEADER_SIZE: usize = 20;
-const MAX_AUDIO_PAYLOAD: usize = 65_536;
-const AUDIO_FLAG_DISCONTINUITY: u8 = 0x02;
 /// Minimum interval (ms) between emergency thermal step-downs in manual quality mode.
 const MANUAL_THERMAL_COOLDOWN_MS: i64 = 10_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ParsedAudioHeader {
-    flags: u8,
-    channels: u8,
-    pts_us: u64,
-    payload_len: usize,
-}
-
-fn parse_audio_packet_header(header: &[u8; AUDIO_HEADER_SIZE]) -> Option<ParsedAudioHeader> {
-    if header[0..4] != AUDIO_MAGIC_BYTES {
-        return None;
-    }
-    let flags = header[4];
-    let channels = header[5];
-    let pts_us = u64::from_be_bytes([
-        header[8], header[9], header[10], header[11], header[12], header[13], header[14],
-        header[15],
-    ]);
-    let payload_len = u32::from_be_bytes([header[16], header[17], header[18], header[19]]) as usize;
-    if payload_len > MAX_AUDIO_PAYLOAD {
-        return None;
-    }
-    Some(ParsedAudioHeader {
-        flags,
-        channels,
-        pts_us,
-        payload_len,
-    })
-}
 
 /// Reads the remainder of a 20B `PCMA` audio packet whose first 4 magic bytes are
 /// already known to match `b"PCMA"`, storing the PCM payload into `payload_buf`
@@ -124,15 +90,15 @@ fn read_framed_audio_packet_after_magic(
     conn: &Connection,
     first_4: [u8; 4],
     payload_buf: &mut Vec<u8>,
-) -> Option<ParsedAudioHeader> {
+) -> Option<AudioPacketHeader> {
     let mut header = [0u8; AUDIO_HEADER_SIZE];
     header[0..4].copy_from_slice(&first_4);
     match conn.read_exact(&mut header[4..]) {
         ReadResult::Ok(_) => {}
         _ => return None,
     }
-    let parsed = parse_audio_packet_header(&header)?;
-    payload_buf.resize(parsed.payload_len, 0);
+    let parsed = AudioPacketHeader::parse_header(&header).ok()?;
+    payload_buf.resize(parsed.payload_len as usize, 0);
     if parsed.payload_len > 0 {
         match conn.read_exact(payload_buf) {
             ReadResult::Ok(_) => {}
@@ -305,6 +271,10 @@ pub struct Runtime {
     pub running: Arc<AtomicBool>,
     pub server_id: String,
     pub server_name: String,
+    /// Persisted ECDSA P-256 TLS 1.3 identity for phone connections on TCP 48721.
+    pub tls_identity: phonecam_core::TlsIdentity,
+    /// Shared TLS 1.3-only `rustls::ServerConfig` built from `tls_identity`.
+    pub tls_server_config: Arc<rustls::ServerConfig>,
     /// The port the phone dials. Published so the QR and the beacon agree with
     /// the listener instead of assuming the protocol default.
     pub port: Arc<AtomicI64>,
@@ -530,6 +500,10 @@ impl Runtime {
         }
         let has_custom_lut = loaded_custom_lut.is_some();
         let lut_strength = settings.lut_strength.clamp(0.0, 1.0);
+        let tls_identity = crate::settings::load_or_create_tls_identity();
+        let tls_server_config = tls_identity
+            .server_config()
+            .expect("valid ECDSA P-256 TLS 1.3 server config");
 
         Arc::new_cyclic(|weak| Self {
             session: Arc::new(SessionState::default()),
@@ -544,6 +518,8 @@ impl Runtime {
             running: Arc::new(AtomicBool::new(true)),
             server_id: crate::settings::load_or_create_server_id(),
             server_name: hostname(),
+            tls_identity,
+            tls_server_config,
             port: Arc::new(AtomicI64::new(SERVICE_PORT as i64)),
             last_frame_at_ms: Arc::new(AtomicI64::new(0)),
             writer: Arc::new(Mutex::new(None)),
@@ -623,6 +599,11 @@ impl Runtime {
             track_fallback_logged: AtomicBool::new(false),
             forwarding_cache: Mutex::new(None),
         })
+    }
+
+    /// 64 lowercase hex chars of `SHA-256(cert_der)` for TLS 1.3 certificate pinning.
+    pub fn tls_cert_sha256(&self) -> &str {
+        self.tls_identity.cert_sha256()
     }
 
     /// Publishes `FrameState::Disconnected` placeholder slate to the shared-memory
@@ -1238,7 +1219,7 @@ impl Runtime {
         let runtime = self.clone();
         std::thread::spawn(move || {
             while runtime.running.load(Ordering::Relaxed) {
-                let Some(conn) = listener.accept() else {
+                let Some(conn) = listener.accept_tls(&runtime.tls_server_config) else {
                     if !runtime.running.load(Ordering::Relaxed) {
                         break;
                     }
@@ -1264,7 +1245,7 @@ impl Runtime {
                 server_name: &self.server_name,
                 now_ms: now_ms(),
             };
-            auth.authenticate(&conn, false)
+            auth.authenticate_with_tls(&conn, false, Some(self.tls_cert_sha256()))
         };
 
         if !outcome.ok {
@@ -1922,11 +1903,11 @@ impl Runtime {
                                 continue;
                             };
                             self.bytes_in.fetch_add(
-                                (AUDIO_HEADER_SIZE - 4 + hdr.payload_len) as u64,
+                                (AUDIO_HEADER_SIZE - 4 + hdr.payload_len as usize) as u64,
                                 Ordering::Relaxed,
                             );
                             packet_pts_us = Some(hdr.pts_us);
-                            packet_discontinuity = (hdr.flags & AUDIO_FLAG_DISCONTINUITY) != 0;
+                            packet_discontinuity = hdr.flags.is_discontinuity();
                             let _ = hdr.channels;
                             true
                         }
@@ -1953,11 +1934,11 @@ impl Runtime {
                                     continue;
                                 };
                                 self.bytes_in.fetch_add(
-                                    (AUDIO_HEADER_SIZE - 4 + hdr.payload_len) as u64,
+                                    (AUDIO_HEADER_SIZE - 4 + hdr.payload_len as usize) as u64,
                                     Ordering::Relaxed,
                                 );
                                 packet_pts_us = Some(hdr.pts_us);
-                                packet_discontinuity = (hdr.flags & AUDIO_FLAG_DISCONTINUITY) != 0;
+                                packet_discontinuity = hdr.flags.is_discontinuity();
                                 true
                             } else {
                                 framed_mode = Some(false);
@@ -3789,7 +3770,9 @@ impl Runtime {
                 paired.clone(),
                 !self.session.device_id.lock().is_empty(),
                 env!("CARGO_PKG_VERSION"),
-            );
+            )
+            .with_tls_cert_sha256(Some(self.tls_cert_sha256().to_string()))
+            .with_capabilities(phonecam_protocol::protocol_capabilities());
             if let Ok(json) = serde_json::to_vec(&beacon) {
                 let directed: Vec<std::net::Ipv4Addr> = host
                     .parse::<std::net::Ipv4Addr>()
@@ -3859,7 +3842,9 @@ impl Runtime {
                         paired,
                         !runtime.session.device_id.lock().is_empty(),
                         env!("CARGO_PKG_VERSION"),
-                    );
+                    )
+                    .with_tls_cert_sha256(Some(runtime.tls_cert_sha256().to_string()))
+                    .with_capabilities(phonecam_protocol::protocol_capabilities());
                     if let Ok(json) = serde_json::to_vec(&beacon) {
                         socket.send_to(&json, addr);
                     }
@@ -3926,18 +3911,18 @@ impl Runtime {
         };
 
         let hosts = local_ipv4_addresses();
+        let tls_sha256 = self.tls_cert_sha256().to_string();
         let payloads: Vec<String> = hosts
             .iter()
             .filter_map(|host| {
-                serde_json::to_string(&QrPayload {
-                    protocol: "phonecam".into(),
-                    version: phonecam_protocol::PROTOCOL_VERSION,
-                    host: host.clone(),
-                    port: self.port.load(Ordering::Relaxed) as u16,
-                    token: token.clone(),
-                    name: self.server_name.clone(),
-                    server_id: self.server_id.clone(),
-                })
+                serde_json::to_string(&phonecam_core::pairing::build_qr_payload(
+                    host,
+                    self.port.load(Ordering::Relaxed) as u16,
+                    &token,
+                    &self.server_name,
+                    &self.server_id,
+                    Some(&tls_sha256),
+                ))
                 .ok()
             })
             .collect();
@@ -3949,6 +3934,7 @@ impl Runtime {
             core.pairing.expires_at = Some(self.pairing.lock().expires_at_ms());
             core.pairing.hosts = hosts;
             core.pairing.qr_payloads = payloads.clone();
+            core.pairing.tls_cert_sha256 = Some(tls_sha256);
         }
         drop(state);
         self.bump_state_version();
@@ -4323,7 +4309,10 @@ impl Runtime {
                 height: state.settings.output_height,
             }),
             usb: usb_status,
-            pairing: phonecam_protocol::PairingStatus::default(),
+            pairing: phonecam_protocol::PairingStatus {
+                tls_cert_sha256: Some(self.tls_cert_sha256().to_string()),
+                ..Default::default()
+            },
             error,
             log_level: state.settings.log_level,
             quality_mode: state.settings.quality_mode,
@@ -6798,24 +6787,29 @@ LUT_3D_SIZE 2
     fn parse_audio_packet_header_validates_pcma_and_bounds() {
         let mut hdr = [0u8; AUDIO_HEADER_SIZE];
         hdr[0..4].copy_from_slice(&AUDIO_MAGIC_BYTES);
-        hdr[4] = AUDIO_FLAG_DISCONTINUITY;
+        hdr[4] = phonecam_protocol::AudioFlags::DISCONTINUITY.0;
         hdr[5] = 1;
         hdr[8..16].copy_from_slice(&987_654_321_u64.to_be_bytes());
         hdr[16..20].copy_from_slice(&2048_u32.to_be_bytes());
 
-        let parsed = parse_audio_packet_header(&hdr).expect("valid PCMA header");
-        assert_eq!(parsed.flags, AUDIO_FLAG_DISCONTINUITY);
+        let parsed = AudioPacketHeader::parse_header(&hdr).expect("valid PCMA header");
+        assert_eq!(parsed.flags, phonecam_protocol::AudioFlags::DISCONTINUITY);
+        assert!(parsed.flags.is_discontinuity());
         assert_eq!(parsed.channels, 1);
         assert_eq!(parsed.pts_us, 987_654_321);
         assert_eq!(parsed.payload_len, 2048);
 
         let mut bad_magic = hdr;
         bad_magic[0] = b'X';
-        assert!(parse_audio_packet_header(&bad_magic).is_none());
+        assert!(AudioPacketHeader::parse_header(&bad_magic).is_err());
+
+        let mut zero_channels = hdr;
+        zero_channels[5] = 0;
+        assert!(AudioPacketHeader::parse_header(&zero_channels).is_err());
 
         let mut too_big = hdr;
         too_big[16..20].copy_from_slice(&((MAX_AUDIO_PAYLOAD as u32) + 1).to_be_bytes());
-        assert!(parse_audio_packet_header(&too_big).is_none());
+        assert!(AudioPacketHeader::parse_header(&too_big).is_err());
     }
 
     #[test]

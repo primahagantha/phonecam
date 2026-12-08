@@ -915,6 +915,66 @@ pub fn devices_path() -> PathBuf {
     settings_path().with_file_name("devices.json")
 }
 
+/// Where the persisted TLS 1.3 ECDSA P-256 server identity lives.
+pub fn tls_identity_path() -> PathBuf {
+    data_dir().join("tls-identity.json")
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TlsIdentityFile {
+    cert_der_hex: String,
+    key_pkcs8_der_hex: String,
+}
+
+static TLS_IDENTITY_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static DEVICES_FILE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Loads the persisted TLS 1.3 server identity from `data_dir()/tls-identity.json`,
+/// or generates a fresh ECDSA P-256 identity and persists it (with the private key
+/// DPAPI-protected on Windows) so phones recognize the pinned `tlsCertSha256` across restarts.
+pub fn load_or_create_tls_identity() -> phonecam_core::TlsIdentity {
+    load_or_create_tls_identity_at(&tls_identity_path())
+}
+
+fn load_or_create_tls_identity_at(path: &std::path::Path) -> phonecam_core::TlsIdentity {
+    let _guard = TLS_IDENTITY_LOCK.lock();
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Ok(file) = serde_json::from_str::<TlsIdentityFile>(&text) {
+            if let (Some(cert_der), Some(key_hex)) = (
+                decode_hex(&file.cert_der_hex),
+                unprotect_secret_from_disk(&file.key_pkcs8_der_hex),
+            ) {
+                if let Some(key_pkcs8_der) = decode_hex(&key_hex) {
+                    match phonecam_core::TlsIdentity::from_der(cert_der, key_pkcs8_der) {
+                        Ok(id) => return id,
+                        Err(err) => {
+                            tracing::warn!("persisted TLS identity invalid, regenerating: {err}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let generated = phonecam_core::TlsIdentity::generate()
+        .expect("ECDSA P-256 TLS 1.3 server identity generation must succeed");
+    let file = TlsIdentityFile {
+        cert_der_hex: encode_hex(generated.cert_der()),
+        key_pkcs8_der_hex: protect_secret_for_disk(&encode_hex(generated.key_pkcs8_der())),
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&file) {
+        let temp = path.with_extension("json.tmp");
+        if std::fs::write(&temp, text).is_ok() {
+            let _ = std::fs::rename(&temp, path);
+        }
+    }
+    generated
+}
+
 /// Loads the paired devices.
 ///
 /// A missing file is a first run, not an error. A file this build cannot parse is
@@ -964,6 +1024,7 @@ pub fn save_devices(devices: &[StoredDevice]) -> std::io::Result<()> {
 }
 
 fn save_devices_at(path: &std::path::Path, devices: &[StoredDevice]) -> std::io::Result<()> {
+    let _guard = DEVICES_FILE_LOCK.lock();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1044,6 +1105,36 @@ mod dpapi_and_isolation_tests {
         .unwrap();
         std::fs::write(&path, legacy_json).unwrap();
         assert_eq!(load_devices_at(&path), vec![dev]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_identity_persists_with_dpapi_protected_key() {
+        let dir = std::env::temp_dir().join(format!("phonecam-tls-id-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tls-identity.json");
+
+        let first = load_or_create_tls_identity_at(&path);
+        assert_eq!(first.cert_sha256().len(), 64);
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(
+                on_disk.contains("\"dpapi:"),
+                "expected dpapi-protected TLS private key on disk"
+            );
+            assert!(
+                !on_disk.contains(&encode_hex(first.key_pkcs8_der())),
+                "plaintext PKCS#8 key must never appear on disk"
+            );
+        }
+
+        let second = load_or_create_tls_identity_at(&path);
+        assert_eq!(first.cert_sha256(), second.cert_sha256());
+        assert_eq!(first.cert_der(), second.cert_der());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

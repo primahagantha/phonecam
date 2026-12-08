@@ -5,36 +5,44 @@
 //! test that proves the pieces are actually connected to each other, rather than
 //! each being correct in isolation.
 
-use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
 use phonecam_app::runtime::Runtime;
+use phonecam_core::{pinned_client_config, Connection, ReadResult};
 use phonecam_protocol::{
-    write_control_frame, write_video_packet, AuthMode, ChannelRole, ClientHandshake,
-    DesktopToPhone, ServerGreeting, ServerHandshakeResponse, VideoCodec, VideoFlags,
-    VideoPacketHeader, PROTOCOL_VERSION,
+    write_audio_packet, write_control_frame, write_video_packet, AudioFlags, AudioPacketHeader,
+    AuthMode, ChannelRole, ClientHandshake, DesktopToPhone, HandshakeStatus, ServerGreeting,
+    ServerHandshakeResponse, VideoCodec, VideoFlags, VideoPacketHeader, PROTOCOL_VERSION,
 };
 use phonecam_ui::views::state::Settings;
+use rustls_pki_types::ServerName;
 
-/// A client that speaks the phone's side of the wire.
+/// A client that speaks the phone's side of the wire over TLS 1.3.
 struct Phone {
-    stream: TcpStream,
+    conn: Connection,
 }
 
 impl Phone {
-    fn dial(port: u16) -> Self {
+    fn dial(port: u16, expected_sha256: &str) -> Self {
         let stream = TcpStream::connect(("127.0.0.1", port)).expect("dial the app");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+        let cfg = pinned_client_config(expected_sha256).expect("valid sha256 pin");
+        let server_name = ServerName::try_from("phonecam.local").unwrap();
+        let conn = Connection::new_tls_client(stream, cfg, server_name)
+            .expect("complete TLS 1.3 handshake");
+        conn.set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        Self { stream }
+        Self { conn }
+    }
+
+    fn read_exact_bytes(&self, buf: &mut [u8]) -> bool {
+        matches!(self.conn.read_exact(buf), ReadResult::Ok(_))
     }
 
     fn read_greeting(&mut self) -> ServerGreeting {
         let mut buf = [0u8; 40];
-        self.stream.read_exact(&mut buf).expect("greeting");
+        assert!(self.read_exact_bytes(&mut buf), "greeting");
         ServerGreeting::parse(&buf).expect("a valid greeting")
     }
 
@@ -48,18 +56,17 @@ impl Phone {
         }
         .to_bytes()
         .expect("frame the handshake");
-        self.stream.write_all(&bytes).unwrap();
-        self.stream.flush().unwrap();
+        assert!(self.conn.write_all(&bytes));
     }
 
     fn read_response(&mut self) -> ServerHandshakeResponse {
         let mut fixed = [0u8; 24];
-        self.stream.read_exact(&mut fixed).expect("response header");
+        assert!(self.read_exact_bytes(&mut fixed), "response header");
         let json_len = u32::from_be_bytes([fixed[16], fixed[17], fixed[18], fixed[19]]) as usize;
         let mut full = fixed.to_vec();
         if json_len > 0 {
             let mut body = vec![0u8; json_len];
-            self.stream.read_exact(&mut body).expect("response body");
+            assert!(self.read_exact_bytes(&mut body), "response body");
             full.extend_from_slice(&body);
         }
         ServerHandshakeResponse::parse(&full).expect("a valid response")
@@ -68,17 +75,28 @@ impl Phone {
     /// Reads one control frame, skipping anything that is not JSON.
     fn read_control(&mut self) -> Option<serde_json::Value> {
         let mut len = [0u8; 4];
-        self.stream.read_exact(&mut len).ok()?;
+        if !self.read_exact_bytes(&mut len) {
+            return None;
+        }
         let size = u32::from_be_bytes(len) as usize;
         let mut body = vec![0u8; size];
-        self.stream.read_exact(&mut body).ok()?;
+        if !self.read_exact_bytes(&mut body) {
+            return None;
+        }
         serde_json::from_slice(&body).ok()
     }
 
     fn send(&mut self, message: &DesktopToPhone) {
         let bytes = write_control_frame(message).expect("frame");
-        self.stream.write_all(&bytes).unwrap();
-        self.stream.flush().unwrap();
+        assert!(self.conn.write_all(&bytes));
+    }
+
+    fn send_raw(&mut self, bytes: &[u8]) {
+        assert!(self.conn.write_all(bytes));
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) {
+        self.conn.set_read_timeout(timeout).unwrap();
     }
 }
 
@@ -121,11 +139,16 @@ fn the_app_accepts_a_qr_pairing_and_stores_the_device() {
     let payloads = runtime.arm_pairing();
     assert!(!payloads.is_empty());
 
-    // Read the token out of the payload, exactly as a QR scan would.
+    // Read the token + TLS pin out of the payload, exactly as a QR scan would.
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        payload["tlsCertSha256"].as_str(),
+        Some(runtime.tls_cert_sha256()),
+        "QR payload must advertise the desktop TLS 1.3 SHA-256 pin"
+    );
 
-    let mut phone = Phone::dial(port);
+    let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     let greeting = phone.read_greeting();
     assert_eq!(greeting.proto_version, PROTOCOL_VERSION);
 
@@ -136,13 +159,38 @@ fn the_app_accepts_a_qr_pairing_and_stores_the_device() {
         "pairing must succeed; the app said {:?}",
         response.status
     );
+    assert_eq!(
+        response.json["tlsCertSha256"].as_str(),
+        Some(runtime.tls_cert_sha256()),
+        "ServerHandshakeResponse must echo tlsCertSha256"
+    );
+    let caps = response.json["capabilities"]
+        .as_array()
+        .expect("v1.6.0 capabilities array");
+    assert!(caps.iter().any(|c| c == "tls1.3"));
+    assert!(caps.iter().any(|c| c == "audio-pts-v1"));
 
     let device_id = response.json["deviceId"].as_str().expect("a device id");
-    assert_eq!(
-        response.json["deviceSecret"].as_str().unwrap().len(),
-        64,
-        "a 32-byte secret, hex encoded"
-    );
+    let secret = response.json["deviceSecret"].as_str().unwrap();
+    assert_eq!(secret.len(), 64, "a 32-byte secret, hex encoded");
+
+    // Wait for `welcome` so `handle_connection` has finished `persist_registry`.
+    let welcome = phone.read_control().expect("welcome");
+    assert_eq!(welcome["t"], "welcome");
+
+    #[cfg(windows)]
+    {
+        let on_disk = std::fs::read_to_string(phonecam_app::settings::devices_path())
+            .expect("devices.json persisted");
+        assert!(
+            on_disk.contains("\"dpapi:"),
+            "paired device secret must be DPAPI-encrypted on disk"
+        );
+        assert!(
+            !on_disk.contains(secret),
+            "plaintext deviceSecret must never be written to devices.json"
+        );
+    }
 
     // The app must have recorded it.
     let stored = runtime
@@ -166,7 +214,7 @@ fn a_paired_phone_reconnects_without_a_new_code() {
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
 
-    let mut first = Phone::dial(port);
+    let mut first = Phone::dial(port, runtime.tls_cert_sha256());
     first.read_greeting();
     first.handshake(ChannelRole::Control, AuthMode::PairingToken, 100, &token);
     let paired = first.read_response();
@@ -177,7 +225,7 @@ fn a_paired_phone_reconnects_without_a_new_code() {
     // Give the control loop a moment to release the session.
     std::thread::sleep(Duration::from_millis(300));
 
-    let mut second = Phone::dial(port);
+    let mut second = Phone::dial(port, runtime.tls_cert_sha256());
     let greeting = second.read_greeting();
     let auth =
         phonecam_protocol::device_secret_auth(&device_id, &secret, &greeting.server_nonce, 200)
@@ -197,7 +245,7 @@ fn the_control_channel_greets_the_phone() {
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
 
-    let mut phone = Phone::dial(port);
+    let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
     phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
@@ -229,8 +277,7 @@ fn the_control_channel_greets_the_phone() {
         .to_be_bytes()
         .to_vec();
     bytes.extend_from_slice(&serde_json::to_vec(&caps).unwrap());
-    phone.stream.write_all(&bytes).unwrap();
-    phone.stream.flush().unwrap();
+    phone.send_raw(&bytes);
 
     std::thread::sleep(Duration::from_millis(300));
     let state = runtime.state.lock().clone();
@@ -246,7 +293,7 @@ fn the_phone_state_moves_the_phase_but_a_socket_alone_does_not() {
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
 
-    let mut phone = Phone::dial(port);
+    let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
     phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
@@ -263,8 +310,7 @@ fn the_phone_state_moves_the_phase_but_a_socket_alone_does_not() {
     let bytes = serde_json::to_vec(&state_message).unwrap();
     let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
     framed.extend_from_slice(&bytes);
-    phone.stream.write_all(&framed).unwrap();
-    phone.stream.flush().unwrap();
+    phone.send_raw(&framed);
 
     std::thread::sleep(Duration::from_millis(300));
     let phase = runtime.session.phase();
@@ -284,7 +330,7 @@ fn a_video_channel_with_garbage_does_not_crash_the_app() {
     let token = payload["token"].as_str().unwrap().to_string();
 
     // Open a video channel and feed it nonsense.
-    let mut video = Phone::dial(port);
+    let mut video = Phone::dial(port, runtime.tls_cert_sha256());
     video.read_greeting();
     video.handshake(ChannelRole::Video, AuthMode::PairingToken, 2, &token);
     let response = video.read_response();
@@ -303,12 +349,11 @@ fn a_video_channel_with_garbage_does_not_crash_the_app() {
         &junk,
     )
     .unwrap();
-    let _ = video.stream.write_all(&packet);
-    let _ = video.stream.flush();
+    let _ = video.conn.write_all(&packet);
 
     // The app must still be alive and still accepting.
     std::thread::sleep(Duration::from_millis(400));
-    let mut probe = Phone::dial(port);
+    let mut probe = Phone::dial(port, runtime.tls_cert_sha256());
     let greeting = probe.read_greeting();
     assert_eq!(
         greeting.status as u8, 0,
@@ -376,7 +421,7 @@ fn a_second_phone_is_refused_while_one_holds_the_session() {
     let token = payload["token"].as_str().unwrap().to_string();
 
     // First phone pairs and holds the control channel.
-    let mut first = Phone::dial(port);
+    let mut first = Phone::dial(port, runtime.tls_cert_sha256());
     first.read_greeting();
     first.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
     let paired = first.read_response();
@@ -390,7 +435,7 @@ fn a_second_phone_is_refused_while_one_holds_the_session() {
     let other = phonecam_core::pairing::DeviceRecord::new("android-other", "bb".repeat(32), 0);
     runtime.registry.lock().push(other);
 
-    let mut second = Phone::dial(port);
+    let mut second = Phone::dial(port, runtime.tls_cert_sha256());
     let greeting = second.read_greeting();
     let auth = phonecam_protocol::device_secret_auth(
         "android-other",
@@ -427,7 +472,7 @@ fn a_quiet_control_channel_stays_open() {
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
 
-    let mut phone = Phone::dial(port);
+    let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
     phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
@@ -446,8 +491,7 @@ fn a_quiet_control_channel_stays_open() {
     let bytes = serde_json::to_vec(&state_message).unwrap();
     let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
     framed.extend_from_slice(&bytes);
-    phone.stream.write_all(&framed).unwrap();
-    phone.stream.flush().unwrap();
+    phone.send_raw(&framed);
 
     std::thread::sleep(Duration::from_millis(400));
     assert!(
@@ -471,7 +515,7 @@ fn a_queued_command_reaches_the_phone() {
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
 
-    let mut phone = Phone::dial(port);
+    let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
     phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
@@ -484,10 +528,7 @@ fn a_queued_command_reaches_the_phone() {
     runtime.queue_command(DesktopToPhone::StopStream);
 
     // The control loop must deliver it.
-    phone
-        .stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    phone.set_read_timeout(Some(Duration::from_secs(5)));
     let delivered = phone
         .read_control()
         .expect("the queued command must arrive");
@@ -509,7 +550,7 @@ fn pressing_start_asks_the_phone_to_stream() {
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
 
-    let mut phone = Phone::dial(port);
+    let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
     phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
@@ -522,10 +563,7 @@ fn pressing_start_asks_the_phone_to_stream() {
     runtime.start_stream();
 
     // The phone must be told to start, after being configured.
-    phone
-        .stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    phone.set_read_timeout(Some(Duration::from_secs(5)));
     let mut seen = Vec::new();
     for _ in 0..16 {
         match phone.read_control() {
@@ -560,7 +598,7 @@ fn stream_auto_resumes_when_phone_reconnects() {
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
 
-    let mut first = Phone::dial(port);
+    let mut first = Phone::dial(port, runtime.tls_cert_sha256());
     first.read_greeting();
     first.handshake(ChannelRole::Control, AuthMode::PairingToken, 100, &token);
     let paired = first.read_response();
@@ -595,7 +633,7 @@ fn stream_auto_resumes_when_phone_reconnects() {
     std::thread::sleep(Duration::from_millis(300));
 
     // Phone reconnects on its own using device secret
-    let mut second = Phone::dial(port);
+    let mut second = Phone::dial(port, runtime.tls_cert_sha256());
     let greeting = second.read_greeting();
     let auth =
         phonecam_protocol::device_secret_auth(&device_id, &secret, &greeting.server_nonce, 200)
@@ -632,7 +670,7 @@ fn stream_auto_resumes_when_phone_reconnects() {
     std::thread::sleep(Duration::from_millis(300));
 
     // Third connection after stream was stopped must not auto-resume
-    let mut third = Phone::dial(port);
+    let mut third = Phone::dial(port, runtime.tls_cert_sha256());
     let greeting3 = third.read_greeting();
     let auth3 =
         phonecam_protocol::device_secret_auth(&device_id, &secret, &greeting3.server_nonce, 300)
@@ -644,10 +682,7 @@ fn stream_auto_resumes_when_phone_reconnects() {
     assert_eq!(welcome3["t"], "welcome");
 
     // Set a short timeout: no stream commands should arrive
-    third
-        .stream
-        .set_read_timeout(Some(Duration::from_millis(400)))
-        .unwrap();
+    third.set_read_timeout(Some(Duration::from_millis(400)));
     let mut unexpected = Vec::new();
     for _ in 0..3 {
         if let Some(msg) = third.read_control() {
@@ -723,7 +758,7 @@ fn stepped_camera_retries_on_initial_camera_start_failure() {
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
 
-    let mut phone = Phone::dial(port);
+    let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
     phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
@@ -751,8 +786,7 @@ fn stepped_camera_retries_on_initial_camera_start_failure() {
     let err_bytes = serde_json::to_vec(&error_msg).unwrap();
     let mut packet = (err_bytes.len() as u32).to_be_bytes().to_vec();
     packet.extend_from_slice(&err_bytes);
-    phone.stream.write_all(&packet).unwrap();
-    phone.stream.flush().unwrap();
+    phone.send_raw(&packet);
 
     // Give runtime thread a moment to process error and schedule stepped retry
     std::thread::sleep(Duration::from_millis(200));
@@ -762,10 +796,7 @@ fn stepped_camera_retries_on_initial_camera_start_failure() {
     std::thread::sleep(Duration::from_millis(500));
 
     // A fresh start_stream command must have been sent to the phone on retry!
-    phone
-        .stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+    phone.set_read_timeout(Some(Duration::from_secs(2)));
     let mut retry_seen = false;
     for _ in 0..16 {
         if let Some(msg) = phone.read_control() {
@@ -788,7 +819,7 @@ fn rapid_stress_test_coalesces_commands_and_recovers() {
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
 
-    let mut phone = Phone::dial(port);
+    let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
     phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
@@ -818,10 +849,7 @@ fn rapid_stress_test_coalesces_commands_and_recovers() {
         "rapid stress test must coalesce commands in outbox, but saw {outbox_len}"
     );
 
-    phone
-        .stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
+    phone.set_read_timeout(Some(Duration::from_secs(3)));
 
     let mut delivered_types = Vec::new();
     while let Some(msg) = phone.read_control() {
@@ -861,7 +889,7 @@ fn auto_start_stream_and_auto_rotate_wire_end_to_end() {
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
 
-    let mut phone = Phone::dial(port);
+    let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
     phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
@@ -895,8 +923,7 @@ fn auto_start_stream_and_auto_rotate_wire_end_to_end() {
     let bytes = serde_json::to_vec(&state_message).unwrap();
     let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
     framed.extend_from_slice(&bytes);
-    phone.stream.write_all(&framed).unwrap();
-    phone.stream.flush().unwrap();
+    phone.send_raw(&framed);
 
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
@@ -922,7 +949,7 @@ fn pcma_audio_pts_stream_updates_vu_meter_and_av_sync_offset() {
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
 
-    let mut control = Phone::dial(port);
+    let mut control = Phone::dial(port, runtime.tls_cert_sha256());
     control.read_greeting();
     control.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
     let paired = control.read_response();
@@ -932,16 +959,15 @@ fn pcma_audio_pts_stream_updates_vu_meter_and_av_sync_offset() {
     let _welcome = control.read_control();
 
     // Simulate a decoded video frame having set the phone video PTS clock.
-    let mut video = Phone::dial(port);
+    let mut video = Phone::dial(port, runtime.tls_cert_sha256());
     let v_greeting = video.read_greeting();
     let v_auth =
         phonecam_protocol::device_secret_auth(&device_id, &secret, &v_greeting.server_nonce, 10)
             .unwrap();
     video.handshake(ChannelRole::Video, AuthMode::DeviceSecret, 10, &v_auth);
     assert_eq!(video.read_response().status as u8, 0);
-    // Feed a synthetic valid H.264 IDR? Even simpler: verify PCMA framing over Audio channel
-    // produces VU meter output and clean disconnects without panicking.
-    let mut audio = Phone::dial(port);
+    // Feed PCMA framing over Audio channel and verify VU meter output and clean disconnects without panicking.
+    let mut audio = Phone::dial(port, runtime.tls_cert_sha256());
     let a_greeting = audio.read_greeting();
     let a_auth =
         phonecam_protocol::device_secret_auth(&device_id, &secret, &a_greeting.server_nonce, 11)
@@ -956,17 +982,18 @@ fn pcma_audio_pts_stream_updates_vu_meter_and_av_sync_offset() {
         pcm.extend_from_slice(&sample.to_le_bytes());
     }
     for idx in 0..3_u64 {
-        let mut pkt = Vec::with_capacity(20 + pcm.len());
-        pkt.extend_from_slice(b"PCMA");
-        pkt.push(0x00); // flags
-        pkt.push(1); // mono
-        pkt.extend_from_slice(&0_u16.to_be_bytes());
-        pkt.extend_from_slice(&(1_000_000_u64 + idx * 21_333).to_be_bytes());
-        pkt.extend_from_slice(&(pcm.len() as u32).to_be_bytes());
-        pkt.extend_from_slice(&pcm);
-        audio.stream.write_all(&pkt).unwrap();
+        let pkt = write_audio_packet(
+            &AudioPacketHeader {
+                pts_us: 1_000_000 + idx * 21_333,
+                flags: AudioFlags::NONE,
+                channels: 1,
+                payload_len: pcm.len() as u32,
+            },
+            &pcm,
+        )
+        .unwrap();
+        assert!(audio.conn.write_all(&pkt));
     }
-    audio.stream.flush().unwrap();
 
     std::thread::sleep(Duration::from_millis(200));
     let level = runtime.state.lock().audio_level;
@@ -979,4 +1006,113 @@ fn pcma_audio_pts_stream_updates_vu_meter_and_av_sync_offset() {
     drop(video);
     drop(control);
     drop(runtime);
+}
+
+#[test]
+fn tls13_pinning_rejects_wrong_fingerprint_and_plaintext_dial() {
+    let (runtime, port) = runtime();
+
+    // 1. Mismatched SHA-256 fingerprint must reject the TLS 1.3 handshake.
+    let wrong_pin = "0".repeat(64);
+    let bad_cfg = pinned_client_config(&wrong_pin).unwrap();
+    let bad_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let server_name = ServerName::try_from("phonecam.local").unwrap();
+    assert!(
+        Connection::new_tls_client(bad_stream, bad_cfg, server_name).is_err(),
+        "wrong SHA-256 pin must abort TLS 1.3 handshake"
+    );
+
+    // 2. Plaintext TCP client (without TLS 1.3 ClientHello) must be rejected without crashing the listener.
+    {
+        use std::io::{Read, Write};
+        let mut plain = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        plain
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let _ = plain.write_all(b"PCAM\x01\x00\x00\x00");
+        let _ = plain.flush();
+        let mut buf = [0u8; 40];
+        let res = plain.read(&mut buf);
+        match res {
+            Ok(0) | Err(_) => {}
+            Ok(n) => {
+                assert_ne!(
+                    &buf[..n.min(4)],
+                    b"PCAM",
+                    "plaintext connection must never receive a plaintext ServerGreeting"
+                );
+                assert_eq!(
+                    buf[0],
+                    0x15,
+                    "expected TLS fatal alert record (0x15) on plaintext dial, got {:?}",
+                    &buf[..n]
+                );
+            }
+        }
+    }
+
+    // 3. Subsequent valid pinned TLS 1.3 connection must succeed normally, and TlsIdentity persists across Runtime::new.
+    let runtime2 = Runtime::new(&Settings::default());
+    assert_eq!(runtime.tls_cert_sha256(), runtime2.tls_cert_sha256());
+
+    let mut valid = Phone::dial(port, runtime.tls_cert_sha256());
+    let greeting = valid.read_greeting();
+    assert_eq!(greeting.proto_version, PROTOCOL_VERSION);
+}
+
+#[test]
+fn pair_request_rejects_replayed_client_nonce() {
+    let (runtime, port) = runtime();
+    let device_id = "android-replay-e2e";
+
+    // First PairRequest with client_nonce = 50 -> ApprovalPending.
+    let mut first = Phone::dial(port, runtime.tls_cert_sha256());
+    let g1 = first.read_greeting();
+    let auth1 =
+        phonecam_protocol::pair_request_auth(device_id, None, &g1.server_nonce, 50).unwrap();
+    first.handshake(ChannelRole::Control, AuthMode::PairRequest, 50, &auth1);
+    let r1 = first.read_response();
+    assert_eq!(r1.status, HandshakeStatus::ApprovalPending);
+    assert_eq!(
+        r1.json["tlsCertSha256"].as_str(),
+        Some(runtime.tls_cert_sha256())
+    );
+    drop(first);
+
+    // Replaying exact same nonce = 50 -> Denied.
+    let mut replay = Phone::dial(port, runtime.tls_cert_sha256());
+    let g2 = replay.read_greeting();
+    let auth2 =
+        phonecam_protocol::pair_request_auth(device_id, None, &g2.server_nonce, 50).unwrap();
+    replay.handshake(ChannelRole::Control, AuthMode::PairRequest, 50, &auth2);
+    let r2 = replay.read_response();
+    assert_eq!(
+        r2.status,
+        HandshakeStatus::Denied,
+        "replayed PairRequest client_nonce must be rejected"
+    );
+    drop(replay);
+
+    // Lower nonce = 49 -> Denied.
+    let mut stale = Phone::dial(port, runtime.tls_cert_sha256());
+    let g3 = stale.read_greeting();
+    let auth3 =
+        phonecam_protocol::pair_request_auth(device_id, None, &g3.server_nonce, 49).unwrap();
+    stale.handshake(ChannelRole::Control, AuthMode::PairRequest, 49, &auth3);
+    let r3 = stale.read_response();
+    assert_eq!(
+        r3.status,
+        HandshakeStatus::Denied,
+        "stale PairRequest client_nonce must be rejected"
+    );
+    drop(stale);
+
+    // Strictly higher nonce = 51 -> ApprovalPending.
+    let mut fresh = Phone::dial(port, runtime.tls_cert_sha256());
+    let g4 = fresh.read_greeting();
+    let auth4 =
+        phonecam_protocol::pair_request_auth(device_id, None, &g4.server_nonce, 51).unwrap();
+    fresh.handshake(ChannelRole::Control, AuthMode::PairRequest, 51, &auth4);
+    let r4 = fresh.read_response();
+    assert_eq!(r4.status, HandshakeStatus::ApprovalPending);
 }
