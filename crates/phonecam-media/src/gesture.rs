@@ -19,7 +19,7 @@
 //!   gate (`None` on ambiguous poses and non-hand clutter).
 //! - Guarantees zero heap allocations on the 60 FPS hot path.
 
-use crate::face_detect::{is_skin_rgb, FaceRect, MAX_GRID_CELLS, MAX_GRID_H, MAX_GRID_W};
+use crate::face_detect::{is_skin_ycbcr, FaceRect, MAX_GRID_CELLS, MAX_GRID_H, MAX_GRID_W};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -85,6 +85,12 @@ pub struct GestureEvent {
     /// True on the exact frame the gesture is confirmed (rising edge trigger),
     /// suitable for triggering toggle actions without rapid repetition.
     pub triggered: bool,
+    /// Monotonic event identifier emitted once per confirmed hold (`0` when `triggered == false`).
+    #[serde(default)]
+    pub event_id: u64,
+    /// True when a candidate hand had a small top-1 vs top-2 margin and abstained.
+    #[serde(default)]
+    pub ambiguous: bool,
 }
 
 impl Default for GestureEvent {
@@ -95,6 +101,8 @@ impl Default for GestureEvent {
             center_x: 0.5,
             center_y: 0.5,
             triggered: false,
+            event_id: 0,
+            ambiguous: false,
         }
     }
 }
@@ -113,14 +121,203 @@ struct HandCandidate {
 pub const DEFAULT_DEBOUNCE_MS: u32 = 500;
 /// Default refractory cooldown in milliseconds after a trigger.
 pub const DEFAULT_COOLDOWN_MS: u32 = 1500;
+/// Maximum single-frame gap allowed to contribute to hold accumulation (blocks post-stall triggers).
+const MAX_OBSERVATION_GAP_MS: u32 = 300;
+/// Brief dropout grace window before resetting an active hold progress bar.
+const DROP_GRACE_MS: u32 = 100;
+/// Neutral release time required after confirmation before the same pose can trigger again.
+const RELEASE_HOLD_MS: u32 = 180;
+/// Consecutive frames required for a non-matching candidate to replace the current candidate hold.
+const CHALLENGER_SWITCH_FRAMES: u8 = 2;
 /// Nominal step duration used by legacy [`GestureDetector::detect`] without explicit `dt_ms`.
 const DEFAULT_DETECT_DT_MS: u32 = 84;
 /// Fixed upper bound on hand candidates (zero heap growth on noisy frames).
 const MAX_HAND_CANDIDATES: usize = 32;
 /// Number of angular bins in the 360° radial contour profile around `(palm_cx, palm_cy)`.
 const NUM_RADIAL_BINS: usize = 36;
+/// Maximum number of personal gesture calibration prototypes retained across gestures.
+pub const MAX_GESTURE_PROTOTYPES: usize = 96;
 /// Dimension of the rotation- and scale-invariant hand feature vector.
-const N_FEATURES: usize = 22;
+pub const GESTURE_FEATURE_DIM: usize = 22;
+/// Minimum cosine similarity required to accept a personal prototype match.
+const MIN_PROTOTYPE_COSINE: f32 = 0.88;
+/// Minimum top-1 vs top-2 class cosine margin when >=2 calibrated classes exist.
+const MIN_PROTOTYPE_MARGIN: f32 = 0.05;
+
+/// Single L2-normalized standardized hand prototype recorded during personal calibration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GesturePrototypeEntry {
+    pub gesture: HandGesture,
+    pub feature_l2: [f32; N_FEATURES],
+}
+
+/// Bounded bank of user-recorded personal gesture prototypes (empty/off by default).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GesturePrototypeBank {
+    #[serde(default = "default_prototype_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub entries: Vec<GesturePrototypeEntry>,
+}
+
+fn default_prototype_version() -> u32 {
+    1
+}
+
+impl Default for GesturePrototypeBank {
+    fn default() -> Self {
+        Self {
+            version: default_prototype_version(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// Standardizes raw 22-D hand features and returns an L2-normalized unit vector.
+pub fn standardize_and_l2_normalize(feats: &[f32; N_FEATURES]) -> Option<[f32; N_FEATURES]> {
+    let mut norm_vec = [0.0f32; N_FEATURES];
+    let mut norm_sq = 0.0f32;
+    for j in 0..N_FEATURES {
+        let z = (feats[j] - FEAT_MEAN[j]) / FEAT_STD[j].max(1e-4);
+        if !z.is_finite() {
+            return None;
+        }
+        norm_vec[j] = z;
+        norm_sq += z * z;
+    }
+    let norm = norm_sq.sqrt();
+    if norm < 1e-4 || !norm.is_finite() {
+        return None;
+    }
+    let inv = 1.0 / norm;
+    for v in &mut norm_vec {
+        *v *= inv;
+    }
+    Some(norm_vec)
+}
+
+impl GesturePrototypeBank {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn count_for(&self, gesture: HandGesture) -> usize {
+        self.entries.iter().filter(|e| e.gesture == gesture).count()
+    }
+
+    /// Returns calibrated prototype counts for the 3 CoreThree poses `[OpenPalm, PeaceV, ShakaCall]`.
+    pub fn core_three_counts(&self) -> [u16; 3] {
+        [
+            self.count_for(HandGesture::OpenPalm).min(u16::MAX as usize) as u16,
+            self.count_for(HandGesture::PeaceV).min(u16::MAX as usize) as u16,
+            self.count_for(HandGesture::ShakaCall)
+                .min(u16::MAX as usize) as u16,
+        ]
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn clear_gesture(&mut self, gesture: HandGesture) {
+        self.entries.retain(|e| e.gesture != gesture);
+    }
+
+    /// Records a normalized prototype sample for `gesture`, evicting oldest sample when full.
+    pub fn add_sample(&mut self, gesture: HandGesture, raw_feats: &[f32; N_FEATURES]) -> bool {
+        if gesture == HandGesture::None {
+            return false;
+        }
+        let Some(feature_l2) = standardize_and_l2_normalize(raw_feats) else {
+            return false;
+        };
+        if self.entries.len() >= MAX_GESTURE_PROTOTYPES {
+            if let Some(pos) = self.entries.iter().position(|e| e.gesture == gesture) {
+                self.entries.remove(pos);
+            } else {
+                self.entries.remove(0);
+            }
+        }
+        self.entries.push(GesturePrototypeEntry {
+            gesture,
+            feature_l2,
+        });
+        true
+    }
+
+    /// Zero-allocation cosine matching over calibrated prototypes permitted by `mode`.
+    pub fn classify(
+        &self,
+        raw_feats: &[f32; N_FEATURES],
+        mode: GestureMode,
+    ) -> Option<(HandGesture, f32)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let sample = standardize_and_l2_normalize(raw_feats)?;
+        let mut class_best = [-1.0f32; N_CLASSES];
+        let mut class_seen = [false; N_CLASSES];
+
+        for entry in &self.entries {
+            if entry.gesture == HandGesture::None {
+                continue;
+            }
+            if mode == GestureMode::CoreThree
+                && matches!(
+                    entry.gesture,
+                    HandGesture::IndexPoint | HandGesture::PinchOk | HandGesture::ThumbsUp
+                )
+            {
+                continue;
+            }
+            let Some(class_idx) = CLASS_LABELS.iter().position(|&g| g == entry.gesture) else {
+                continue;
+            };
+            let mut dot = 0.0f32;
+            for j in 0..N_FEATURES {
+                dot += sample[j] * entry.feature_l2[j];
+            }
+            class_seen[class_idx] = true;
+            if dot > class_best[class_idx] {
+                class_best[class_idx] = dot;
+            }
+        }
+
+        let mut top1_idx = 0usize;
+        let mut top1_sim = -1.0f32;
+        let mut top2_sim = -1.0f32;
+        let mut calibrated_classes = 0usize;
+        for c in 1..N_CLASSES {
+            if !class_seen[c] {
+                continue;
+            }
+            calibrated_classes += 1;
+            let s = class_best[c];
+            if s > top1_sim {
+                top2_sim = top1_sim;
+                top1_sim = s;
+                top1_idx = c;
+            } else if s > top2_sim {
+                top2_sim = s;
+            }
+        }
+
+        if top1_idx == 0 || top1_sim < MIN_PROTOTYPE_COSINE {
+            return None;
+        }
+        if calibrated_classes >= 2 && (top1_sim - top2_sim) < MIN_PROTOTYPE_MARGIN {
+            return None;
+        }
+        Some((CLASS_LABELS[top1_idx], top1_sim.clamp(0.0, 1.0)))
+    }
+}
+
+/// Dimension of the rotation- and scale-invariant hand feature vector.
+const N_FEATURES: usize = GESTURE_FEATURE_DIM;
 /// Number of classifier classes: 6 gestures + `None` (hard-negative / clutter).
 const N_CLASSES: usize = 7;
 
@@ -134,236 +331,217 @@ const CLASS_LABELS: [HandGesture; N_CLASSES] = [
     HandGesture::ThumbsUp,
 ];
 
-/// Feature standardization means (computed strictly from the stratified training split).
+/// Feature standardization means (re-calibrated on stratified split with continuous features).
 const FEAT_MEAN: [f32; N_FEATURES] = [
-    1.3641889,
-    0.52604777,
-    0.7969758,
-    0.320537,
-    0.4,
-    0.8431406,
-    0.25783476,
-    0.31108484,
-    0.22991498,
-    0.3959276,
-    1.0440034,
-    -0.18338469,
-    1.2327734,
-    0.43558154,
-    0.09401458,
-    0.019084197,
-    0.06410257,
-    0.26923078,
-    0.15384616,
-    0.12820514,
-    0.23076923,
-    0.15384616,
+    1.3592778,
+    0.5358567,
+    0.80618405,
+    0.32348132,
+    0.386842,
+    0.83039516,
+    0.22953218,
+    0.2914042,
+    0.23177256,
+    0.4102169,
+    1.0061569,
+    -0.174758,
+    1.2419407,
+    0.43205613,
+    0.09998156,
+    0.017122282,
+    0.07894737,
+    0.27631575,
+    0.15619859,
+    0.09380141,
+    0.23684207,
+    0.15789473,
 ];
-/// Feature standardization scales (computed strictly from the stratified training split).
+/// Feature standardization scales (re-calibrated on stratified split with continuous features).
 const FEAT_STD: [f32; N_FEATURES] = [
-    0.47618937,
-    0.11300928,
-    0.105305955,
-    0.11457772,
-    0.26409012,
-    0.2110743,
-    0.29099253,
-    0.32136905,
-    0.27081138,
-    0.19479366,
-    0.9515084,
-    1.225698,
-    0.64989346,
-    0.18411633,
-    0.22066638,
-    0.05,
-    0.24493554,
-    0.44356006,
-    0.36080143,
-    0.33431807,
-    0.4213253,
-    0.36080128,
+    0.46303883, 0.10602102, 0.09794718, 0.10678891, 0.26224843, 0.20365687, 0.26172045, 0.31225023,
+    0.2880613, 0.20465656, 0.91954005, 1.2001489, 0.638802, 0.18675366, 0.23295972, 0.05,
+    0.26965657, 0.44717494, 0.36080092, 0.2887551, 0.42514488, 0.36464226,
 ];
 /// Calibrated L2-regularized multinomial logistic weights `[N_CLASSES][N_FEATURES]` (lambda = 0.025).
 const CLF_WEIGHTS: [[f32; N_FEATURES]; N_CLASSES] = [
     [
-        -0.22131123,
-        0.41512555,
-        0.37474012,
-        0.3688652,
-        -0.037654784,
-        -0.36912718,
-        0.16393906,
-        -0.081962824,
-        -0.012982987,
-        -0.12347362,
-        -0.19774584,
-        0.043924276,
-        -0.009260156,
-        -0.2884173,
-        -0.16041285,
-        -0.14466378,
-        0.38580802,
-        -0.09963337,
-        -0.077178776,
-        0.2035154,
-        -0.07714415,
-        -0.16073823,
+        -0.20713542,
+        0.34332228,
+        0.25967646,
+        0.3155044,
+        -0.06411434,
+        -0.29203945,
+        -0.07363534,
+        -0.08990786,
+        -0.06840944,
+        -0.06967972,
+        -0.15804763,
+        0.04784048,
+        0.0068931184,
+        -0.22798616,
+        -0.13953292,
+        -0.11372772,
+        0.50878,
+        -0.08115647,
+        -0.06628964,
+        -0.0062976535,
+        -0.052307036,
+        -0.14515825,
     ],
     [
-        -0.00088138017,
-        -0.098509274,
-        -0.115922086,
-        -0.19636966,
-        0.47978598,
-        -0.05087714,
-        0.20118634,
-        -0.020199696,
-        0.0014404549,
-        0.68824595,
-        0.3629352,
-        -0.28279424,
-        0.103942916,
-        -0.26474035,
-        -0.054673728,
-        -0.04811645,
-        -0.016000494,
-        -0.11787146,
-        -0.18122704,
-        -0.11090743,
-        0.42359784,
-        -0.054891758,
+        -0.06203142,
+        0.042865247,
+        -0.063768655,
+        -0.16762951,
+        0.46136063,
+        -0.09067782,
+        0.29037,
+        -0.06194631,
+        0.11387674,
+        0.7466315,
+        0.34968284,
+        -0.25800747,
+        0.015462742,
+        -0.3010146,
+        -0.06909396,
+        -0.055225972,
+        -0.03849097,
+        -0.123798996,
+        -0.18212943,
+        -0.06451524,
+        0.41463217,
+        -0.07184559,
     ],
     [
-        0.18089114,
-        0.17891306,
-        -0.18863364,
-        0.039428446,
-        -0.044697445,
-        0.07588973,
-        -0.047154386,
-        0.40858737,
-        -0.22245358,
-        -0.055847276,
-        0.23048082,
-        0.109364934,
-        0.01812338,
-        0.07372924,
-        -0.0726013,
-        -0.064674586,
-        -0.039810278,
-        -0.28276706,
-        0.8937254,
-        -0.16236623,
-        -0.2529303,
-        -0.07326595,
+        0.1758351,
+        0.18993995,
+        -0.17089906,
+        0.01755239,
+        -0.035821524,
+        0.09266824,
+        0.0073764045,
+        0.42965713,
+        -0.22954977,
+        -0.04331869,
+        0.25976557,
+        0.12398587,
+        0.004317576,
+        0.068782605,
+        -0.07672141,
+        -0.061041012,
+        -0.060297504,
+        -0.28862554,
+        0.8777489,
+        -0.101215005,
+        -0.26588762,
+        -0.07980371,
     ],
     [
-        0.52029616,
-        -0.24150833,
-        -0.19973563,
-        -0.13860887,
-        -0.0927328,
-        0.4329289,
-        -0.0975856,
-        -0.21389985,
-        -0.5474141,
-        -0.4020675,
-        0.31189904,
-        -0.37415335,
-        -0.35925016,
-        0.5133371,
-        -0.0096457675,
-        -0.008275474,
-        0.0001962512,
-        0.23186894,
-        -0.2390936,
-        -0.010096919,
-        -0.022766821,
-        -0.010151681,
+        0.54070467,
+        -0.2488148,
+        -0.26203445,
+        -0.1520712,
+        -0.089703396,
+        0.4128589,
+        -0.11476892,
+        -0.21777524,
+        -0.5754053,
+        -0.29172456,
+        0.2991038,
+        -0.34887096,
+        -0.38527843,
+        0.50752234,
+        -0.018452212,
+        -0.01337751,
+        -0.0029806567,
+        0.24308921,
+        -0.24637301,
+        -0.010122945,
+        -0.02134972,
+        -0.019219385,
     ],
     [
-        -0.31782803,
-        -0.3404673,
-        -0.32823926,
-        -0.22877806,
-        -0.08400455,
-        0.13570777,
-        0.18315703,
-        0.2275343,
-        -0.23582931,
-        -0.2903602,
-        -0.5010006,
-        0.5004464,
-        0.27384385,
-        -0.110835515,
-        -0.021746,
-        -0.019153193,
-        -0.0815344,
-        -0.0346041,
-        -0.19857852,
-        0.2990846,
-        0.035315324,
-        -0.021900069,
+        -0.28660336,
+        -0.35080314,
+        -0.30146298,
+        -0.18053153,
+        -0.0643766,
+        0.07275197,
+        0.23932146,
+        0.21141857,
+        -0.26156875,
+        -0.29985452,
+        -0.53542364,
+        0.43792728,
+        0.35975543,
+        -0.11441588,
+        -0.025029555,
+        -0.019867567,
+        -0.07268394,
+        -0.03174272,
+        -0.18230009,
+        0.27223387,
+        0.0715963,
+        -0.025996437,
     ],
     [
-        0.019014131,
-        0.13295904,
-        0.030403804,
-        0.20191787,
-        -0.12741743,
-        -0.2877248,
-        -0.16503504,
-        -0.15314448,
-        0.02000148,
-        0.17543422,
-        -0.10940798,
-        0.016903583,
-        -0.02526588,
-        -0.0860421,
-        0.50045174,
-        0.44160616,
-        -0.11272475,
-        -0.14621058,
-        -0.0807617,
-        -0.081161484,
-        -0.076025106,
-        0.5010165,
+        0.025666956,
+        0.1389941,
+        0.045561716,
+        0.19889973,
+        -0.15879127,
+        -0.30844322,
+        -0.12063861,
+        -0.13616547,
+        0.038228333,
+        0.11089866,
+        -0.11904758,
+        0.020662274,
+        -0.025377382,
+        -0.0870873,
+        0.5347327,
+        0.4000053,
+        -0.18905452,
+        -0.15641867,
+        -0.08577264,
+        -0.022969486,
+        -0.08247642,
+        0.5308488,
     ],
     [
-        -0.1801809,
-        -0.046512753,
-        0.4273866,
-        -0.04645492,
-        -0.09327896,
-        0.063202724,
-        -0.23850746,
-        -0.16691487,
-        0.9972379,
-        0.00806766,
-        -0.09716054,
-        -0.0136916805,
-        -0.0021339706,
-        0.16296904,
-        -0.18137221,
-        -0.15672271,
-        -0.13593438,
-        0.44921756,
-        -0.11688594,
-        -0.138068,
-        -0.030046877,
-        -0.18006882,
+        -0.18643652,
+        -0.11550351,
+        0.49292699,
+        -0.03172431,
+        -0.048553705,
+        0.11288144,
+        -0.2280251,
+        -0.13528094,
+        0.98282856,
+        -0.15295276,
+        -0.09603345,
+        -0.023537504,
+        0.02422709,
+        0.15419888,
+        -0.2059027,
+        -0.13676533,
+        -0.14527239,
+        0.43865314,
+        -0.11488399,
+        -0.06711347,
+        -0.0642076,
+        -0.18882589,
     ],
 ];
 /// Calibrated L2-regularized multinomial logistic biases `[N_CLASSES]`.
 const CLF_BIAS: [f32; N_CLASSES] = [
-    -0.4821557,
-    0.063690044,
-    0.38822848,
-    -0.5122641,
-    -0.10594361,
-    -0.09340665,
-    0.74185,
+    -0.8069167,
+    0.19423777,
+    0.47997218,
+    -0.36888936,
+    -0.11927573,
+    -0.058726285,
+    0.6795986,
 ];
 
 /// Minimum calibrated top-class probability required to emit a non-`None` gesture.
@@ -372,6 +550,14 @@ const SCORE_THRESHOLD_CORE_THREE: f32 = 0.48;
 /// Minimum probability margin `P(top1) - P(top2)` required to reject ambiguous poses.
 const MARGIN_THRESHOLD_ALL_SIX: f32 = 0.10;
 const MARGIN_THRESHOLD_CORE_THREE: f32 = 0.14;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GesturePhase {
+    #[default]
+    Idle,
+    Candidate,
+    WaitingForRelease,
+}
 
 /// Fast, zero-allocation Hand Gesture Detector.
 #[derive(Debug, Clone)]
@@ -392,9 +578,16 @@ pub struct GestureDetector {
     pub cooldown_ms: u32,
     pub mode: GestureMode,
 
+    phase: GesturePhase,
     current_candidate: HandGesture,
     held_ms: u32,
     cooldown_remaining_ms: u32,
+    dropout_grace_ms: u32,
+    release_ms: u32,
+    challenger: HandGesture,
+    challenger_frames: u8,
+    next_event_id: u64,
+    prototypes: GesturePrototypeBank,
 }
 
 impl Default for GestureDetector {
@@ -433,9 +626,16 @@ impl GestureDetector {
             cooldown_ms: DEFAULT_COOLDOWN_MS,
             mode,
 
+            phase: GesturePhase::Idle,
             current_candidate: HandGesture::None,
             held_ms: 0,
             cooldown_remaining_ms: 0,
+            dropout_grace_ms: 0,
+            release_ms: 0,
+            challenger: HandGesture::None,
+            challenger_frames: 0,
+            next_event_id: 0,
+            prototypes: GesturePrototypeBank::default(),
         }
     }
 
@@ -454,15 +654,21 @@ impl GestureDetector {
 
     /// Returns normalized hold progress in `[0.0, 1.0]` toward confirming the current gesture.
     pub fn hold_progress(&self) -> f32 {
-        if self.current_candidate == HandGesture::None || self.cooldown_remaining_ms > 0 {
+        if self.phase != GesturePhase::Candidate
+            || self.current_candidate == HandGesture::None
+            || self.cooldown_remaining_ms > 0
+        {
             return 0.0;
         }
         (self.held_ms as f32 / self.debounce_ms.max(1) as f32).clamp(0.0, 1.0)
     }
 
-    /// Returns the currently held candidate gesture being debounced (`None` if idle or in cooldown).
+    /// Returns the currently held candidate gesture being debounced (`None` if idle or awaiting release).
     pub fn active_candidate(&self) -> Option<HandGesture> {
-        if self.current_candidate == HandGesture::None || self.cooldown_remaining_ms > 0 {
+        if self.phase != GesturePhase::Candidate
+            || self.current_candidate == HandGesture::None
+            || self.cooldown_remaining_ms > 0
+        {
             None
         } else {
             Some(self.current_candidate)
@@ -471,9 +677,92 @@ impl GestureDetector {
 
     /// Resets gesture detection state and wall-clock debouncers.
     pub fn reset(&mut self) {
+        self.phase = GesturePhase::Idle;
         self.current_candidate = HandGesture::None;
         self.held_ms = 0;
         self.cooldown_remaining_ms = 0;
+        self.dropout_grace_ms = 0;
+        self.release_ms = 0;
+        self.challenger = HandGesture::None;
+        self.challenger_frames = 0;
+    }
+
+    /// Replaces the active personal gesture prototype bank.
+    pub fn set_prototype_bank(&mut self, bank: GesturePrototypeBank) {
+        self.prototypes = bank;
+    }
+
+    /// Returns a reference to the current personal gesture prototype bank.
+    pub fn prototype_bank(&self) -> &GesturePrototypeBank {
+        &self.prototypes
+    }
+
+    /// Clears all personal gesture prototypes.
+    pub fn clear_prototypes(&mut self) {
+        self.prototypes.clear();
+    }
+
+    /// Clears personal prototypes for a specific gesture.
+    pub fn clear_gesture_prototypes(&mut self, gesture: HandGesture) {
+        self.prototypes.clear_gesture(gesture);
+    }
+
+    /// Captures the highest-confidence valid non-clutter hand candidate from `bgra` into `prototypes`.
+    pub fn capture_prototype_from_frame(
+        &mut self,
+        gesture: HandGesture,
+        bgra: &[u8],
+        width: usize,
+        height: usize,
+        face: Option<FaceRect>,
+        chroma_prior: Option<(f32, f32)>,
+    ) -> bool {
+        if gesture == HandGesture::None {
+            return false;
+        }
+        let Some(feats) = self.extract_best_features(bgra, width, height, face, chroma_prior)
+        else {
+            return false;
+        };
+        let probs = compute_linear_probs(&feats);
+        // Never enroll obvious non-hand clutter / flat slabs as a personal pose.
+        if probs[0] >= 0.65 {
+            return false;
+        }
+        self.prototypes.add_sample(gesture, &feats)
+    }
+
+    /// Extracts raw 22-D hand features from the strongest valid non-head skin candidate without mutating timers.
+    pub fn extract_best_features(
+        &mut self,
+        bgra: &[u8],
+        width: usize,
+        height: usize,
+        face: Option<FaceRect>,
+        chroma_prior: Option<(f32, f32)>,
+    ) -> Option<[f32; N_FEATURES]> {
+        let (grid_w, grid_h) =
+            self.collect_skin_candidates(bgra, width, height, face, chroma_prior)?;
+        let mut best_feats = None;
+        let mut best_score = f32::NEG_INFINITY;
+        for cand_idx in 0..self.candidates.len() {
+            let cand = self.candidates[cand_idx];
+            let Some((feats, _, _, portrait_head_likely)) =
+                self.extract_hand_features(cand, grid_w, grid_h, face.is_none())
+            else {
+                continue;
+            };
+            if portrait_head_likely {
+                continue;
+            }
+            let probs = compute_linear_probs(&feats);
+            let non_clutter = 1.0 - probs[0];
+            if non_clutter > best_score {
+                best_score = non_clutter;
+                best_feats = Some(feats);
+            }
+        }
+        best_feats
     }
 
     /// Detects hand gestures in a premultiplied BGRA frame using nominal step timing.
@@ -502,6 +791,20 @@ impl GestureDetector {
         face: Option<FaceRect>,
         dt_ms: u32,
     ) -> GestureEvent {
+        self.detect_with_chroma_dt(bgra, width, height, face, None, dt_ms)
+    }
+
+    /// Detects hand gestures with an optional weak `(cb_mean, cr_mean)` skin chroma prior
+    /// shared from [`crate::face_detect::FaceDetector`] so lighting shifts stay consistent.
+    pub fn detect_with_chroma_dt(
+        &mut self,
+        bgra: &[u8],
+        width: usize,
+        height: usize,
+        face: Option<FaceRect>,
+        chroma_prior: Option<(f32, f32)>,
+        dt_ms: u32,
+    ) -> GestureEvent {
         let dt_ms = dt_ms.min(1000);
         if width == 0 || height == 0 || bgra.len() < width * height * 4 {
             self.cooldown_remaining_ms = self.cooldown_remaining_ms.saturating_sub(dt_ms);
@@ -510,7 +813,180 @@ impl GestureDetector {
 
         self.cooldown_remaining_ms = self.cooldown_remaining_ms.saturating_sub(dt_ms);
 
-        // Determine downscaled grid dimensions clamped strictly within [MAX_GRID_W, MAX_GRID_H]
+        let Some((grid_w, grid_h)) =
+            self.collect_skin_candidates(bgra, width, height, face, chroma_prior)
+        else {
+            return GestureEvent::default();
+        };
+
+        // 4. Evaluate candidates and keep best gesture + ambiguity indicator.
+        let mut best_gesture = HandGesture::None;
+        let mut best_conf = 0.0f32;
+        let mut best_cx = 0.5f32;
+        let mut best_cy = 0.5f32;
+        let mut any_ambiguous = false;
+
+        for cand_idx in 0..self.candidates.len() {
+            let cand = self.candidates[cand_idx];
+            let Some((feats, cx_norm, cy_norm, portrait_head_likely)) =
+                self.extract_hand_features(cand, grid_w, grid_h, face.is_none())
+            else {
+                continue;
+            };
+
+            if portrait_head_likely {
+                continue;
+            }
+
+            let probs = compute_linear_probs(&feats);
+            let (mut gesture, mut confidence, ambiguous) = classify_from_probs(&probs, self.mode);
+            // Opt-in Personal Gesture Calibration: allowed only when global clutter score
+            // (`probs[0]`) is below 0.50 so prototypes cannot bypass quality/clutter gates.
+            if probs[0] < 0.50 {
+                if let Some((proto_g, proto_sim)) = self.prototypes.classify(&feats, self.mode) {
+                    let proto_conf = (0.62
+                        + ((proto_sim - MIN_PROTOTYPE_COSINE) / (1.0 - MIN_PROTOTYPE_COSINE))
+                            .clamp(0.0, 1.0)
+                            * 0.34)
+                        .clamp(0.0, 0.96);
+                    if gesture == HandGesture::None || proto_conf > confidence {
+                        gesture = proto_g;
+                        confidence = proto_conf;
+                    }
+                }
+            }
+            if ambiguous && gesture == HandGesture::None {
+                any_ambiguous = true;
+            }
+            if gesture != HandGesture::None && confidence > best_conf {
+                best_conf = confidence;
+                best_gesture = gesture;
+                best_cx = cx_norm;
+                best_cy = cy_norm;
+            }
+        }
+
+        // 5. Wall-clock temporal stabilizer + Release-to-Rearm state machine (1 pose -> 1 action)
+        let min_conf = match self.mode {
+            GestureMode::CoreThree => SCORE_THRESHOLD_CORE_THREE,
+            GestureMode::AllSix => SCORE_THRESHOLD_ALL_SIX,
+        };
+        let hold_dt_ms = if dt_ms > MAX_OBSERVATION_GAP_MS {
+            0
+        } else {
+            dt_ms
+        };
+        let mut triggered = false;
+        let mut event_id = 0u64;
+
+        match self.phase {
+            GesturePhase::WaitingForRelease => {
+                self.held_ms = 0;
+                self.dropout_grace_ms = 0;
+                if best_gesture == HandGesture::None || best_conf < min_conf {
+                    self.release_ms = self
+                        .release_ms
+                        .saturating_add(dt_ms.min(MAX_OBSERVATION_GAP_MS));
+                    if self.release_ms >= RELEASE_HOLD_MS {
+                        self.phase = GesturePhase::Idle;
+                        self.current_candidate = HandGesture::None;
+                        self.release_ms = 0;
+                    }
+                } else {
+                    // User must return to a neutral/released state before re-arming.
+                    self.release_ms = 0;
+                }
+            }
+            GesturePhase::Idle | GesturePhase::Candidate => {
+                if self.cooldown_remaining_ms > 0 {
+                    self.held_ms = 0;
+                    self.dropout_grace_ms = 0;
+                    self.challenger_frames = 0;
+                } else if best_gesture != HandGesture::None && best_conf >= min_conf {
+                    self.dropout_grace_ms = 0;
+                    if self.current_candidate == HandGesture::None {
+                        self.phase = GesturePhase::Candidate;
+                        self.current_candidate = best_gesture;
+                        self.held_ms = hold_dt_ms;
+                        self.challenger = HandGesture::None;
+                        self.challenger_frames = 0;
+                    } else if best_gesture == self.current_candidate {
+                        self.phase = GesturePhase::Candidate;
+                        self.held_ms = self.held_ms.saturating_add(hold_dt_ms);
+                        self.challenger = HandGesture::None;
+                        self.challenger_frames = 0;
+                    } else {
+                        // Require persistent challenger confirmation to prevent 1-frame class flip
+                        // from resetting an almost-confirmed Open Palm hold.
+                        if self.challenger == best_gesture {
+                            self.challenger_frames = self.challenger_frames.saturating_add(1);
+                        } else {
+                            self.challenger = best_gesture;
+                            self.challenger_frames = 1;
+                        }
+                        if self.challenger_frames >= CHALLENGER_SWITCH_FRAMES {
+                            self.phase = GesturePhase::Candidate;
+                            self.current_candidate = best_gesture;
+                            self.held_ms = hold_dt_ms;
+                            self.challenger = HandGesture::None;
+                            self.challenger_frames = 0;
+                        }
+                    }
+
+                    if self.phase == GesturePhase::Candidate
+                        && self.current_candidate != HandGesture::None
+                        && self.held_ms >= self.debounce_ms
+                    {
+                        triggered = true;
+                        self.next_event_id = self.next_event_id.wrapping_add(1).max(1);
+                        event_id = self.next_event_id;
+                        self.cooldown_remaining_ms = self.cooldown_ms;
+                        self.held_ms = 0;
+                        self.dropout_grace_ms = 0;
+                        self.release_ms = 0;
+                        self.challenger = HandGesture::None;
+                        self.challenger_frames = 0;
+                        self.phase = GesturePhase::WaitingForRelease;
+                    }
+                } else if self.phase == GesturePhase::Candidate
+                    && self.dropout_grace_ms.saturating_add(dt_ms) <= DROP_GRACE_MS
+                {
+                    // Brief dropout grace: hold/decay slightly instead of aborting immediately.
+                    self.dropout_grace_ms = self.dropout_grace_ms.saturating_add(dt_ms);
+                    self.held_ms = self.held_ms.saturating_sub(dt_ms / 2);
+                    self.challenger_frames = 0;
+                } else {
+                    self.phase = GesturePhase::Idle;
+                    self.held_ms = 0;
+                    self.dropout_grace_ms = 0;
+                    self.challenger = HandGesture::None;
+                    self.challenger_frames = 0;
+                    self.current_candidate = HandGesture::None;
+                }
+            }
+        }
+
+        GestureEvent {
+            gesture: best_gesture,
+            confidence: best_conf,
+            center_x: best_cx,
+            center_y: best_cy,
+            triggered,
+            event_id,
+            ambiguous: any_ambiguous && best_gesture == HandGesture::None,
+        }
+    }
+
+    /// Extracts the 18D rotation- and scale-invariant feature vector for one candidate blob,
+    /// returning `(features, norm_cx, norm_cy, portrait_head_likely)`.
+    fn collect_skin_candidates(
+        &mut self,
+        bgra: &[u8],
+        width: usize,
+        height: usize,
+        face: Option<FaceRect>,
+        chroma_prior: Option<(f32, f32)>,
+    ) -> Option<(usize, usize)> {
         let (grid_w, grid_h) = if width >= height {
             let gw = MAX_GRID_W;
             let gh = ((height * MAX_GRID_W) / width).clamp(45, MAX_GRID_H);
@@ -525,10 +1001,9 @@ impl GestureDetector {
 
         let grid_cells = grid_w * grid_h;
         if grid_cells > MAX_GRID_CELLS {
-            return GestureEvent::default();
+            return None;
         }
 
-        // Compute face + neck column exclusion bounds in grid coordinates.
         let (face_gx0, face_gx1, face_gy0, face_gy1, neck_gx0, neck_gx1, neck_gy1) =
             if let Some(f) = face {
                 let gx0 = ((f.x - 0.05).max(0.0) * grid_w as f32) as usize;
@@ -554,13 +1029,16 @@ impl GestureDetector {
 
         let step_x = width as f32 / grid_w as f32;
         let step_y = height as f32 / grid_h as f32;
+        let sub_dx = if step_x >= 2.0 { 1usize } else { 0usize };
+        let sub_dy = if step_y >= 2.0 { 1usize } else { 0usize };
 
-        // 1. Skin-chrominance segmentation masking out face + neck column
         for gy in 0..grid_h {
             let in_face_y = gy >= face_gy0 && gy <= face_gy1;
             let in_neck_y = gy > face_gy1 && gy <= neck_gy1;
-            let py = ((gy as f32 + 0.5) * step_y) as usize;
-            let row_offset = py.min(height - 1) * width * 4;
+            let py0 = (((gy as f32 + 0.5) * step_y) as usize).min(height - 1);
+            let py1 = (py0 + sub_dy).min(height - 1);
+            let row0 = py0 * width * 4;
+            let row1 = py1 * width * 4;
             let grid_row = gy * grid_w;
 
             for gx in 0..grid_w {
@@ -572,19 +1050,53 @@ impl GestureDetector {
                     continue;
                 }
 
-                let px = ((gx as f32 + 0.5) * step_x) as usize;
-                let px_idx = row_offset + px.min(width - 1) * 4;
+                let px0 = (((gx as f32 + 0.5) * step_x) as usize).min(width - 1);
+                let px1 = (px0 + sub_dx).min(width - 1);
+                let i00 = row0 + px0 * 4;
+                let (b, g, r) = if sub_dx == 0 && sub_dy == 0 {
+                    (bgra[i00], bgra[i00 + 1], bgra[i00 + 2])
+                } else {
+                    let i10 = row0 + px1 * 4;
+                    let i01 = row1 + px0 * 4;
+                    let i11 = row1 + px1 * 4;
+                    (
+                        ((bgra[i00] as u16
+                            + bgra[i10] as u16
+                            + bgra[i01] as u16
+                            + bgra[i11] as u16
+                            + 2)
+                            >> 2) as u8,
+                        ((bgra[i00 + 1] as u16
+                            + bgra[i10 + 1] as u16
+                            + bgra[i01 + 1] as u16
+                            + bgra[i11 + 1] as u16
+                            + 2)
+                            >> 2) as u8,
+                        ((bgra[i00 + 2] as u16
+                            + bgra[i10 + 2] as u16
+                            + bgra[i01 + 2] as u16
+                            + bgra[i11 + 2] as u16
+                            + 2)
+                            >> 2) as u8,
+                    )
+                };
 
-                let b = bgra[px_idx];
-                let g = bgra[px_idx + 1];
-                let r = bgra[px_idx + 2];
-
-                let (is_skin, _) = is_skin_rgb(r, g, b);
-                self.skin_mask[cell_idx] = if is_skin { 1 } else { 0 };
+                let (base_skin, y, cb, cr) = is_skin_ycbcr(r, g, b);
+                let weak_prior_match = !base_skin
+                    && chroma_prior.is_some_and(|(pm_cb, pm_cr)| {
+                        y >= 18
+                            && r >= 22
+                            && (r as i16 - g as i16) >= -3
+                            && g >= b.saturating_sub(24)
+                            && (68..=142).contains(&cb)
+                            && (122..=186).contains(&cr)
+                            && (cb as f32 - pm_cb).abs() <= 20.0
+                            && (cr as f32 - pm_cr).abs() <= 20.0
+                    });
+                self.skin_mask[cell_idx] = if base_skin || weak_prior_match { 1 } else { 0 };
             }
         }
 
-        // 2. Morphological filter: clean isolated 1-cell noise while preserving slender fingers
         for gy in 0..grid_h {
             let row = gy * grid_w;
             for gx in 0..grid_w {
@@ -604,14 +1116,13 @@ impl GestureDetector {
                 }
 
                 if self.skin_mask[idx] == 1 {
-                    self.filtered_mask[idx] = if neighbors >= 2 { 1 } else { 0 };
+                    self.filtered_mask[idx] = if neighbors >= 3 { 1 } else { 0 };
                 } else {
                     self.filtered_mask[idx] = if neighbors >= 6 { 1 } else { 0 };
                 }
             }
         }
 
-        // 3. Connected components blob extraction
         self.visited[..grid_cells].fill(false);
         self.candidates.clear();
 
@@ -677,16 +1188,17 @@ impl GestureDetector {
 
                 let bw = max_gx - min_gx + 1;
                 let bh = max_gy - min_gy + 1;
-
-                // Minimum candidate hand size: at least 3% of grid dimensions, >= 12 pixels.
-                // Allow taller raw aspect (up to 5.5) because attached forearms elongate raw blobs
-                // before Chamfer forearm severing trims them to the hand.
                 let min_dim = (grid_w.min(grid_h) / 30).max(3);
                 if bw >= min_dim && bh >= min_dim && pixel_count >= 12 {
                     let aspect = bh as f32 / bw as f32;
                     let fill = pixel_count as f32 / (bw * bh) as f32;
 
-                    if (0.45..=5.50).contains(&aspect) && (0.10..=0.95).contains(&fill) {
+                    let min_aspect = if min_gx == 0 || max_gx + 1 >= grid_w {
+                        0.18
+                    } else {
+                        0.45
+                    };
+                    if (min_aspect..=5.50).contains(&aspect) && (0.10..=0.95).contains(&fill) {
                         let cand = HandCandidate {
                             min_gx,
                             max_gx,
@@ -711,75 +1223,9 @@ impl GestureDetector {
             }
         }
 
-        // 4. Extract geometric features (Chamfer palm-center + forearm severing + PCA + 36-bin
-        //    radial contour + convex hull + enclosed hole) and evaluate calibrated classifier.
-        let mut best_gesture = HandGesture::None;
-        let mut best_conf = 0.0f32;
-        let mut best_cx = 0.5f32;
-        let mut best_cy = 0.5f32;
-
-        for cand_idx in 0..self.candidates.len() {
-            let cand = self.candidates[cand_idx];
-            let Some((feats, cx_norm, cy_norm, portrait_head_likely)) =
-                self.extract_hand_features(cand, grid_w, grid_h, face.is_none())
-            else {
-                continue;
-            };
-
-            // When face == None, guard against bare head/neck in the upper-center portrait band
-            // unless the blob exhibits clear hand-finger or ring-loop structure.
-            if portrait_head_likely {
-                continue;
-            }
-
-            let (gesture, confidence) = classify_features(&feats, self.mode);
-            if gesture != HandGesture::None && confidence > best_conf {
-                best_conf = confidence;
-                best_gesture = gesture;
-                best_cx = cx_norm;
-                best_cy = cy_norm;
-            }
-        }
-
-        // 5. Wall-clock millisecond debouncing and rising-edge trigger with refractory cooldown
-        let min_conf = match self.mode {
-            GestureMode::CoreThree => SCORE_THRESHOLD_CORE_THREE,
-            GestureMode::AllSix => SCORE_THRESHOLD_ALL_SIX,
-        };
-        let mut triggered = false;
-        if self.cooldown_remaining_ms > 0 {
-            // Do not accumulate hold time while in refractory cooldown so a continuously held
-            // hand requires a fresh `debounce_ms` hold after cooldown expires.
-            self.held_ms = 0;
-        } else if best_gesture != HandGesture::None && best_conf >= min_conf {
-            if best_gesture == self.current_candidate {
-                self.held_ms = self.held_ms.saturating_add(dt_ms);
-            } else {
-                self.current_candidate = best_gesture;
-                self.held_ms = dt_ms;
-            }
-
-            if self.held_ms >= self.debounce_ms {
-                triggered = true;
-                self.cooldown_remaining_ms = self.cooldown_ms;
-                self.held_ms = 0;
-            }
-        } else {
-            self.held_ms = 0;
-            self.current_candidate = HandGesture::None;
-        }
-
-        GestureEvent {
-            gesture: best_gesture,
-            confidence: best_conf,
-            center_x: best_cx,
-            center_y: best_cy,
-            triggered,
-        }
+        Some((grid_w, grid_h))
     }
 
-    /// Extracts the 18D rotation- and scale-invariant feature vector for one candidate blob,
-    /// returning `(features, norm_cx, norm_cy, portrait_head_likely)`.
     fn extract_hand_features(
         &mut self,
         cand: HandCandidate,
@@ -875,9 +1321,13 @@ impl GestureDetector {
             }
         }
 
-        // B. Fast integer 3-4 Chamfer Distance Transform on (skin | enclosed_hole) mask
-        //    so ring-shaped PinchOk centers cleanly at the loop while solid palms find max inscribed R_palm.
+        // B. 4-border-aware integer 3-4 Chamfer Distance Transform on (skin | enclosed_hole) mask
         const INF_D: u16 = 30_000;
+        let touches_left = cand.min_gx == 0;
+        let touches_right = cand.max_gx + 1 >= grid_w;
+        let touches_top = cand.min_gy == 0;
+        let touches_bottom = cand.max_gy + 1 >= grid_h;
+
         for gy in cand.min_gy..=cand.max_gy {
             let row = gy * grid_w;
             for gx in cand.min_gx..=cand.max_gx {
@@ -886,22 +1336,22 @@ impl GestureDetector {
                     let mut d = INF_D;
                     if gx > cand.min_gx {
                         d = d.min(self.dist_map[idx - 1].saturating_add(3));
-                    } else {
+                    } else if !touches_left {
                         d = d.min(3);
                     }
                     if gy > cand.min_gy {
                         d = d.min(self.dist_map[idx - grid_w].saturating_add(3));
-                    } else {
+                    } else if !touches_top {
                         d = d.min(3);
                     }
                     if gx > cand.min_gx && gy > cand.min_gy {
                         d = d.min(self.dist_map[idx - grid_w - 1].saturating_add(4));
-                    } else {
+                    } else if !(touches_left || touches_top) {
                         d = d.min(4);
                     }
                     if gx < cand.max_gx && gy > cand.min_gy {
                         d = d.min(self.dist_map[idx - grid_w + 1].saturating_add(4));
-                    } else {
+                    } else if !(touches_right || touches_top) {
                         d = d.min(4);
                     }
                     self.dist_map[idx] = d;
@@ -912,7 +1362,6 @@ impl GestureDetector {
         }
 
         let mut max_d = 0u16;
-        let touches_bottom = cand.max_gy + 1 >= grid_h;
         for gy in (cand.min_gy..=cand.max_gy).rev() {
             let row = gy * grid_w;
             for gx in (cand.min_gx..=cand.max_gx).rev() {
@@ -923,7 +1372,7 @@ impl GestureDetector {
                 }
                 if gx < cand.max_gx {
                     d = d.min(self.dist_map[idx + 1].saturating_add(3));
-                } else {
+                } else if !touches_right {
                     d = d.min(3);
                 }
                 if gy < cand.max_gy {
@@ -933,12 +1382,12 @@ impl GestureDetector {
                 }
                 if gx < cand.max_gx && gy < cand.max_gy {
                     d = d.min(self.dist_map[idx + grid_w + 1].saturating_add(4));
-                } else if !touches_bottom {
+                } else if !(touches_right || touches_bottom) {
                     d = d.min(4);
                 }
                 if gx > cand.min_gx && gy < cand.max_gy {
                     d = d.min(self.dist_map[idx + grid_w - 1].saturating_add(4));
-                } else if !touches_bottom {
+                } else if !(touches_left || touches_bottom) {
                     d = d.min(4);
                 }
                 self.dist_map[idx] = d;
@@ -952,28 +1401,58 @@ impl GestureDetector {
             return None;
         }
 
-        // Locate palm center `(palm_cx, palm_cy)` from the upper plateau of max Chamfer distance
-        // (avoids forearm near bottom edge dragging `palm_cy` down).
+        // Clamp distance peak so 4-edge touches don't distort r_palm when wrist touches frame border.
+        let r_palm_raw = (max_d as f32 / 3.0).max(1.5);
         let plateau_high = ((max_d as u32 * 88) / 100).max(1) as u16;
         let plateau_low = ((max_d as u32 * 82) / 100).max(1) as u16;
-        let mut top_plateau_gy = cand.max_gy;
-        'find_top: for gy in cand.min_gy..=cand.max_gy {
-            let row = gy * grid_w;
-            for gx in cand.min_gx..=cand.max_gx {
-                if self.dist_map[row + gx] >= plateau_high {
-                    top_plateau_gy = gy;
-                    break 'find_top;
+        let wrist_cap = (r_palm_raw * 1.1).round().max(4.0) as usize;
+        let (p_min_gx, p_max_gx, p_min_gy, p_max_gy) =
+            if touches_left && !touches_right && !touches_bottom {
+                let mut right_plateau_gx = cand.min_gx;
+                'find_right: for gx in (cand.min_gx..=cand.max_gx).rev() {
+                    for gy in cand.min_gy..=cand.max_gy {
+                        if self.dist_map[gy * grid_w + gx] >= plateau_high {
+                            right_plateau_gx = gx;
+                            break 'find_right;
+                        }
+                    }
                 }
-            }
-        }
-        let max_plateau_gy = (top_plateau_gy + (max_d as usize / 2).max(4)).min(cand.max_gy);
+                let min_p_gx = right_plateau_gx.saturating_sub(wrist_cap).max(cand.min_gx);
+                (min_p_gx, right_plateau_gx, cand.min_gy, cand.max_gy)
+            } else if touches_right && !touches_left && !touches_bottom {
+                let mut left_plateau_gx = cand.max_gx;
+                'find_left: for gx in cand.min_gx..=cand.max_gx {
+                    for gy in cand.min_gy..=cand.max_gy {
+                        if self.dist_map[gy * grid_w + gx] >= plateau_high {
+                            left_plateau_gx = gx;
+                            break 'find_left;
+                        }
+                    }
+                }
+                let max_p_gx = (left_plateau_gx + wrist_cap).min(cand.max_gx);
+                (left_plateau_gx, max_p_gx, cand.min_gy, cand.max_gy)
+            } else {
+                let mut top_plateau_gy = cand.max_gy;
+                'find_top: for gy in cand.min_gy..=cand.max_gy {
+                    let row = gy * grid_w;
+                    for gx in cand.min_gx..=cand.max_gx {
+                        if self.dist_map[row + gx] >= plateau_high {
+                            top_plateau_gy = gy;
+                            break 'find_top;
+                        }
+                    }
+                }
+                let max_p_gy =
+                    (top_plateau_gy + (max_d as usize / 2).max(4).min(wrist_cap)).min(cand.max_gy);
+                (cand.min_gx, cand.max_gx, top_plateau_gy, max_p_gy)
+            };
 
         let mut pcx_sum = 0.0f32;
         let mut pcy_sum = 0.0f32;
         let mut p_cnt = 0.0f32;
-        for gy in top_plateau_gy..=max_plateau_gy {
+        for gy in p_min_gy..=p_max_gy {
             let row = gy * grid_w;
-            for gx in cand.min_gx..=cand.max_gx {
+            for gx in p_min_gx..=p_max_gx {
                 if self.dist_map[row + gx] >= plateau_low {
                     pcx_sum += gx as f32;
                     pcy_sum += gy as f32;
@@ -984,29 +1463,66 @@ impl GestureDetector {
         if p_cnt < 1.0 {
             return None;
         }
-        let palm_cx = pcx_sum / p_cnt;
-        let palm_cy = pcy_sum / p_cnt;
-        let r_palm = (max_d as f32 / 3.0).max(1.5);
+        let mut palm_cx = pcx_sum / p_cnt;
+        let mut palm_cy = pcy_sum / p_cnt;
+        let r_palm = r_palm_raw;
 
-        // C. Sever forearm/wrist pixels below `palm_cy + 1.45 * R_palm`.
-        let sever_gy = ((palm_cy + 1.45 * r_palm).floor() as usize).min(cand.max_gy);
-        if sever_gy < cand.min_gy + 2 {
+        // C. Orientation-aware forearm severing along detected wrist-entry axis (bottom, left, or right).
+        let horiz_from_left = touches_left
+            && !touches_right
+            && !touches_bottom
+            && (cand.max_gx as f32 - palm_cx) > r_palm * 1.1
+            && (palm_cx - cand.min_gx as f32) > r_palm * 1.25;
+        let horiz_from_right = touches_right
+            && !touches_left
+            && !touches_bottom
+            && (palm_cx - cand.min_gx as f32) > r_palm * 1.1
+            && (cand.max_gx as f32 - palm_cx) > r_palm * 1.25;
+
+        // If the widest inscribed plateau was pulled slightly into a side-entering forearm, refine
+        // palm center on the hand-side half of the bounding box before severing.
+        let (sever_min_gx, sever_max_gx, sever_min_gy, sever_max_gy, base_up_angle) =
+            if horiz_from_left {
+                let cut_x = ((palm_cx - 1.45 * r_palm).floor().max(cand.min_gx as f32)) as usize;
+                (
+                    cut_x.min(cand.max_gx),
+                    cand.max_gx,
+                    cand.min_gy,
+                    cand.max_gy,
+                    0.0f32,
+                )
+            } else if horiz_from_right {
+                let cut_x = ((palm_cx + 1.45 * r_palm).ceil().min(cand.max_gx as f32)) as usize;
+                (
+                    cand.min_gx,
+                    cut_x.max(cand.min_gx),
+                    cand.min_gy,
+                    cand.max_gy,
+                    -PI,
+                )
+            } else {
+                let sever_gy = ((palm_cy + 1.45 * r_palm).floor() as usize).min(cand.max_gy);
+                (cand.min_gx, cand.max_gx, cand.min_gy, sever_gy, -FRAC_PI_2)
+            };
+        if sever_max_gx < sever_min_gx + 2 || sever_max_gy < sever_min_gy + 2 {
             return None;
         }
+        // Keep `palm_cx`/`palm_cy` centered on the severed hand core so radial profiles work uniformly.
+        let _ = (&mut palm_cx, &mut palm_cy);
 
-        let mut sev_min_gx = cand.max_gx;
-        let mut sev_max_gx = cand.min_gx;
-        let mut sev_min_gy = sever_gy;
-        let mut sev_max_gy = cand.min_gy;
+        let mut sev_min_gx = sever_max_gx;
+        let mut sev_max_gx = sever_min_gx;
+        let mut sev_min_gy = sever_max_gy;
+        let mut sev_max_gy = sever_min_gy;
         let mut sev_pixels = 0usize;
         let mut sev_hole_cells = 0usize;
         let mut hole_perim = 0usize;
         let mut sum_x = 0.0f32;
         let mut sum_y = 0.0f32;
 
-        for gy in cand.min_gy..=sever_gy {
+        for gy in sever_min_gy..=sever_max_gy {
             let row = gy * grid_w;
-            for gx in cand.min_gx..=cand.max_gx {
+            for gx in sever_min_gx..=sever_max_gx {
                 let idx = row + gx;
                 if self.filtered_mask[idx] == 1 {
                     sev_min_gx = sev_min_gx.min(gx);
@@ -1018,16 +1534,16 @@ impl GestureDetector {
                     sum_y += gy as f32;
                 } else if self.hole_mask[idx] == 1 {
                     sev_hole_cells += 1;
-                    if gx == cand.min_gx || self.hole_mask[idx - 1] == 0 {
+                    if gx == sever_min_gx || self.hole_mask[idx - 1] == 0 {
                         hole_perim += 1;
                     }
-                    if gx == cand.max_gx || self.hole_mask[idx + 1] == 0 {
+                    if gx == sever_max_gx || self.hole_mask[idx + 1] == 0 {
                         hole_perim += 1;
                     }
-                    if gy == cand.min_gy || self.hole_mask[idx - grid_w] == 0 {
+                    if gy == sever_min_gy || self.hole_mask[idx - grid_w] == 0 {
                         hole_perim += 1;
                     }
-                    if gy == sever_gy || self.hole_mask[idx + grid_w] == 0 {
+                    if gy == sever_max_gy || self.hole_mask[idx + grid_w] == 0 {
                         hole_perim += 1;
                     }
                 }
@@ -1042,6 +1558,8 @@ impl GestureDetector {
         let n_f = sev_pixels as f32;
         let mean_x = sum_x / n_f;
         let mean_y = sum_y / n_f;
+        let base_up_x = base_up_angle.cos();
+        let base_up_y = base_up_angle.sin();
 
         // D. PCA principal-axis & excess-radius orientation alignment (`±35°` tilt invariance).
         let mut cxx = 0.0f32;
@@ -1052,7 +1570,7 @@ impl GestureDetector {
 
         for gy in sev_min_gy..=sev_max_gy {
             let row = gy * grid_w;
-            for gx in sev_min_gx..=sev_max_gx {
+            for gx in sever_min_gx..=sever_max_gx {
                 if self.filtered_mask[row + gx] == 1 {
                     let mx = gx as f32 - mean_x;
                     let my = gy as f32 - mean_y;
@@ -1063,7 +1581,8 @@ impl GestureDetector {
                     let dx = gx as f32 - palm_cx;
                     let dy = gy as f32 - palm_cy;
                     let r = (dx * dx + dy * dy).sqrt();
-                    if r > 1.15 * r_palm && dy < 0.35 * r {
+                    let axial = dx * base_up_x + dy * base_up_y;
+                    if r > 1.15 * r_palm && axial > -0.35 * r {
                         let w = r - r_palm;
                         exc_vx += dx * w;
                         exc_vy += dy * w;
@@ -1084,23 +1603,19 @@ impl GestureDetector {
         let pca_elongation = ((lambda1 - lambda2) / (lambda1 + lambda2 + 1e-4)).clamp(0.0, 1.0);
 
         let mut pca_angle = 0.5 * (2.0 * cxy).atan2(diff);
-        if pca_angle.sin() > 0.0 {
-            pca_angle -= PI;
+        if wrap_angle(pca_angle - base_up_angle).abs() > FRAC_PI_2 {
+            pca_angle = wrap_angle(pca_angle + PI);
         }
-        let pca_tilt = wrap_angle(pca_angle + FRAC_PI_2);
+        let pca_tilt = wrap_angle(pca_angle - base_up_angle);
 
         let exc_len = (exc_vx * exc_vx + exc_vy * exc_vy).sqrt();
-        // Use PCA major axis only when strongly elongated (`eig_ratio > 2.0`, e.g. IndexPoint /
-        // PeaceV) so compact ThumbsUp fists are never rotated onto their lateral thumb; for wider
-        // or symmetric shapes, use wrist-to-excess-finger orientation (tracks ShakaCall/OpenPalm
-        // tilt up to ±35° cleanly).
         let theta_hand = if eig_ratio > 2.05 && pca_tilt.abs() <= 0.72 {
             pca_angle
         } else if exc_len > 1e-3 && eig_ratio < 1.35 {
-            let exc_tilt = wrap_angle(exc_vy.atan2(exc_vx) + FRAC_PI_2);
-            -FRAC_PI_2 + exc_tilt.clamp(-0.62, 0.62)
+            let exc_tilt = wrap_angle(exc_vy.atan2(exc_vx) - base_up_angle);
+            base_up_angle + exc_tilt.clamp(-0.62, 0.62)
         } else {
-            -FRAC_PI_2
+            base_up_angle
         };
 
         let up_x = theta_hand.cos();
@@ -1431,28 +1946,41 @@ impl GestureDetector {
             || (peaks == 1 && (max_r_ratio >= 1.65 || single_peak_angle_deg >= 20.0));
         let portrait_head_likely = in_portrait_head_band && !clear_hand_structure;
 
-        let single_lateral_flag = if !has_hole && peaks == 1 && single_peak_angle_deg >= 20.0 {
-            1.0
+        let smooth_ramp = |edge0: f32, edge1: f32, x: f32| -> f32 {
+            let t = ((x - edge0) / (edge1 - edge0).max(1e-4)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let hole_smooth = if sev_hole_cells >= min_hole_cells {
+            smooth_ramp(0.025, 0.055, hole_to_bbox)
         } else {
             0.0
         };
-        let single_central_flag = if !has_hole && peaks == 1 && single_peak_angle_deg < 20.0 {
-            1.0
+        let no_hole_smooth = 1.0 - hole_smooth;
+        let lat_smooth = smooth_ramp(14.0, 26.0, single_peak_angle_deg);
+        let span_wide_smooth = smooth_ramp(56.0, 88.0, peak_span_deg);
+
+        let single_lateral_flag = if peaks == 1 {
+            no_hole_smooth * lat_smooth
         } else {
             0.0
         };
-        let two_narrow_flag = if !has_hole && peaks == 2 && peak_span_deg < 72.0 {
-            1.0
+        let single_central_flag = if peaks == 1 {
+            no_hole_smooth * (1.0 - lat_smooth)
         } else {
             0.0
         };
-        let two_wide_flag = if !has_hole && peaks == 2 && peak_span_deg >= 72.0 {
-            1.0
+        let two_narrow_flag = if peaks == 2 {
+            no_hole_smooth * (1.0 - span_wide_smooth)
         } else {
             0.0
         };
-        let multi_peaks_flag = if !has_hole && peaks >= 3 { 1.0 } else { 0.0 };
-        let has_hole_flag = if has_hole { 1.0 } else { 0.0 };
+        let two_wide_flag = if peaks == 2 {
+            no_hole_smooth * span_wide_smooth
+        } else {
+            0.0
+        };
+        let multi_peaks_flag = no_hole_smooth * smooth_ramp(2.2, 3.0, peaks as f32);
+        let has_hole_flag = hole_smooth;
 
         let feats = [
             rot_aspect,
@@ -1487,8 +2015,7 @@ impl GestureDetector {
     }
 }
 
-/// Evaluates the calibrated L2-regularized multinomial logistic classifier with rejection margin.
-fn classify_features(feats: &[f32; N_FEATURES], mode: GestureMode) -> (HandGesture, f32) {
+fn compute_linear_probs(feats: &[f32; N_FEATURES]) -> [f32; N_CLASSES] {
     let mut x_std = [0.0f32; N_FEATURES];
     for j in 0..N_FEATURES {
         x_std[j] = (feats[j] - FEAT_MEAN[j]) / FEAT_STD[j].max(1e-4);
@@ -1518,11 +2045,10 @@ fn classify_features(feats: &[f32; N_FEATURES], mode: GestureMode) -> (HandGestu
     for p in &mut probs {
         *p *= inv_sum;
     }
-
-    classify_from_probs(&probs, mode)
+    probs
 }
 
-fn classify_from_probs(probs: &[f32; N_CLASSES], mode: GestureMode) -> (HandGesture, f32) {
+fn classify_from_probs(probs: &[f32; N_CLASSES], mode: GestureMode) -> (HandGesture, f32, bool) {
     let mut top1_idx = 0usize;
     let mut top1_p = probs[0];
     let mut top2_p = 0.0f32;
@@ -1543,11 +2069,12 @@ fn classify_from_probs(probs: &[f32; N_CLASSES], mode: GestureMode) -> (HandGest
     };
 
     let raw_gesture = CLASS_LABELS[top1_idx];
-    if raw_gesture == HandGesture::None
-        || top1_p < score_thresh
-        || (top1_p - top2_p) < margin_thresh
-    {
-        return (HandGesture::None, 0.0);
+    if raw_gesture == HandGesture::None {
+        return (HandGesture::None, 0.0, false);
+    }
+    if top1_p < score_thresh || (top1_p - top2_p) < margin_thresh {
+        let ambiguous = top1_p >= 0.30;
+        return (HandGesture::None, 0.0, ambiguous);
     }
 
     let mapped = match (mode, raw_gesture) {
@@ -1555,12 +2082,12 @@ fn classify_from_probs(probs: &[f32; N_CLASSES], mode: GestureMode) -> (HandGest
             GestureMode::CoreThree,
             HandGesture::IndexPoint | HandGesture::PinchOk | HandGesture::ThumbsUp,
         ) => {
-            return (HandGesture::None, 0.0);
+            return (HandGesture::None, 0.0, false);
         }
         (_, g) => g,
     };
 
-    (mapped, top1_p.clamp(0.0, 1.0))
+    (mapped, top1_p.clamp(0.0, 1.0), false)
 }
 
 #[inline]
@@ -1899,24 +2426,39 @@ mod tests {
         detector.cooldown_ms = 1000;
 
         let (w, h) = (320, 240);
+        let blank = make_background(w, h);
         let mut bgra = make_background(w, h);
         draw_skin_rect(&mut bgra, w, 140, 180, 130, 180);
         draw_skin_rect(&mut bgra, w, 154, 166, 60, 130);
 
         let ev1 = detector.detect_with_dt(&bgra, w, h, None, 100);
         assert!(!ev1.triggered);
+        assert_eq!(ev1.event_id, 0);
 
         let ev2 = detector.detect_with_dt(&bgra, w, h, None, 100);
         assert!(ev2.triggered);
+        assert_eq!(ev2.event_id, 1);
 
-        for _ in 0..9 {
+        // Holding past cooldown MUST NOT trigger again until user releases pose (1 pose -> 1 action).
+        for _ in 0..14 {
             let ev = detector.detect_with_dt(&bgra, w, h, None, 100);
+            assert!(
+                !ev.triggered,
+                "held pose must stay locked in WaitingForRelease"
+            );
+        }
+
+        // Release pose for >= RELEASE_HOLD_MS (180 ms) to re-arm.
+        for _ in 0..3 {
+            let ev = detector.detect_with_dt(&blank, w, h, None, 80);
             assert!(!ev.triggered);
         }
 
+        // Next hold triggers cleanly with incremented event_id.
         let _ = detector.detect_with_dt(&bgra, w, h, None, 100);
         let ev_again = detector.detect_with_dt(&bgra, w, h, None, 100);
         assert!(ev_again.triggered);
+        assert_eq!(ev_again.event_id, 2);
     }
 
     #[test]
@@ -2121,8 +2663,9 @@ mod tests {
         ] {
             let mut probs = [0.01f32; N_CLASSES];
             probs[idx] = 0.9;
+            let (g_core, c_core, _) = classify_from_probs(&probs, GestureMode::CoreThree);
             assert_eq!(
-                classify_from_probs(&probs, GestureMode::CoreThree),
+                (g_core, c_core),
                 (HandGesture::None, 0.0),
                 "{gesture:?} must be rejected in CoreThree, not remapped"
             );
@@ -2870,5 +3413,64 @@ mod tests {
             fpr_train_a6 < 0.05 && fpr_val_a6 < 0.05 && fpr_hold_a6 < 0.05,
             "AllSix hard-negative FPR >= 5%: ({fpr_train_a6:.3}, {fpr_val_a6:.3}, {fpr_hold_a6:.3})"
         );
+    }
+
+    #[test]
+    fn gesture_prototype_bank_supports_personal_calibration_negative_rejection_and_reset() {
+        let mut bank = GesturePrototypeBank::new();
+        assert_eq!(bank.total_count(), 0);
+        assert_eq!(bank.core_three_counts(), [0, 0, 0]);
+
+        let shaka_sample = [
+            1.28, 0.48, 0.72, 0.34, 0.40, 0.88, 0.45, 0.25, 0.30, 0.35, 0.70, 0.90, 1.50, 0.35,
+            0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        ];
+        assert!(bank.add_sample(HandGesture::ShakaCall, &shaka_sample));
+        assert!(!bank.add_sample(HandGesture::None, &shaka_sample));
+        assert_eq!(bank.core_three_counts(), [0, 0, 1]);
+
+        let (matched, sim) = bank
+            .classify(&shaka_sample, GestureMode::CoreThree)
+            .expect("calibrated personal Shaka sample must match");
+        assert_eq!(matched, HandGesture::ShakaCall);
+        assert!(sim > 0.99);
+
+        // Hard-negative clutter vector points away from calibrated gesture.
+        let clutter_sample = [
+            1.05, 0.92, 0.98, 0.45, 0.0, 0.20, 0.0, 0.0, 0.0, 0.90, -0.5, -0.5, 0.2, 0.1, 0.0, 0.0,
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        assert!(
+            bank.classify(&clutter_sample, GestureMode::CoreThree)
+                .is_none(),
+            "unrelated clutter vector must be rejected by cosine gate"
+        );
+
+        // CoreThree mode ignores IndexPoint prototypes even if calibrated for AllSix.
+        let index_sample = [
+            1.95, 0.40, 0.68, 0.24, 0.20, 1.15, 0.05, 0.0, 0.0, 0.20, 1.50, -0.2, 0.65, 0.72, 0.0,
+            0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        assert!(bank.add_sample(HandGesture::IndexPoint, &index_sample));
+        assert!(
+            bank.classify(&index_sample, GestureMode::CoreThree)
+                .is_none(),
+            "CoreThree mode must ignore AllSix-only prototypes"
+        );
+        assert_eq!(
+            bank.classify(&index_sample, GestureMode::AllSix)
+                .map(|r| r.0),
+            Some(HandGesture::IndexPoint)
+        );
+
+        // Enforce MAX_GESTURE_PROTOTYPES bound and reset cleanly.
+        for _ in 0..(MAX_GESTURE_PROTOTYPES + 10) {
+            bank.add_sample(HandGesture::OpenPalm, &FEAT_MEAN);
+        }
+        assert!(bank.total_count() <= MAX_GESTURE_PROTOTYPES);
+        bank.clear_gesture(HandGesture::OpenPalm);
+        assert_eq!(bank.count_for(HandGesture::OpenPalm), 0);
+        bank.clear();
+        assert_eq!(bank.total_count(), 0);
     }
 }

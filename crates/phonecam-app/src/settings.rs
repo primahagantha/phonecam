@@ -101,13 +101,35 @@ struct SettingsFile {
     #[serde(default)]
     custom_lut_path: Option<String>,
     #[serde(default)]
+    vignette_enabled: Option<bool>,
+    #[serde(default)]
     portrait_blur: Option<bool>,
     #[serde(default)]
     portrait_blur_intensity: Option<f32>,
     #[serde(default)]
+    background_mode: Option<phonecam_media::BackgroundMode>,
+    #[serde(default)]
+    seg_failure_policy: Option<phonecam_media::SegFailurePolicy>,
+    #[serde(default)]
+    background_image_name: Option<String>,
+    #[serde(default)]
+    background_image_path: Option<String>,
+    #[serde(default)]
     auto_framing: Option<bool>,
     #[serde(default)]
+    group_framing: Option<bool>,
+    #[serde(default)]
     hand_gestures: Option<bool>,
+    #[serde(default)]
+    gesture_mode: Option<phonecam_media::GestureMode>,
+    #[serde(default)]
+    ar_overlay_mode: Option<phonecam_media::ArOverlayMode>,
+    #[serde(default)]
+    vision_compute_mode: Option<phonecam_media::VisionComputeMode>,
+    #[serde(default)]
+    vision_max_fps: Option<u32>,
+    #[serde(default)]
+    preview_eco_mode: Option<bool>,
     #[serde(default)]
     show_thirds_grid: Option<bool>,
     #[serde(default)]
@@ -245,12 +267,32 @@ fn coerce(file: SettingsFile) -> Settings {
             .custom_lut_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        vignette_enabled: file.vignette_enabled.unwrap_or(defaults.vignette_enabled),
         portrait_blur: file.portrait_blur.unwrap_or(defaults.portrait_blur),
         portrait_blur_intensity: file
             .portrait_blur_intensity
             .unwrap_or(defaults.portrait_blur_intensity),
+        background_mode: file.background_mode.unwrap_or(defaults.background_mode),
+        seg_failure_policy: file
+            .seg_failure_policy
+            .unwrap_or(defaults.seg_failure_policy),
+        background_image_name: file
+            .background_image_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         auto_framing: file.auto_framing.unwrap_or(defaults.auto_framing),
+        group_framing: file.group_framing.unwrap_or(defaults.group_framing),
         hand_gestures: file.hand_gestures.unwrap_or(defaults.hand_gestures),
+        gesture_mode: file.gesture_mode.unwrap_or(defaults.gesture_mode),
+        ar_overlay_mode: file.ar_overlay_mode.unwrap_or(defaults.ar_overlay_mode),
+        vision_compute_mode: file
+            .vision_compute_mode
+            .unwrap_or(defaults.vision_compute_mode),
+        vision_max_fps: file
+            .vision_max_fps
+            .map(|fps| fps.clamp(5, 60))
+            .unwrap_or(defaults.vision_max_fps),
+        preview_eco_mode: file.preview_eco_mode.unwrap_or(defaults.preview_eco_mode),
         show_thirds_grid: file.show_thirds_grid.unwrap_or(defaults.show_thirds_grid),
         show_zebra_clipping: file
             .show_zebra_clipping
@@ -281,6 +323,24 @@ fn is_dimension(value: u32) -> bool {
 
 static CACHED_SERVER_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static CACHED_CUSTOM_LUT_PATH: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+static CACHED_BG_IMAGE_PATH: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+/// Loads the persisted virtual background image file path from `desktop-settings.json`, if any.
+pub fn load_background_image_path() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(settings_path()).ok()?;
+    let file = serde_json::from_str::<SettingsFile>(&text).ok()?;
+    let path = file
+        .background_image_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    *CACHED_BG_IMAGE_PATH.lock() = Some(path.clone());
+    Some(PathBuf::from(path))
+}
+
+/// Updates the cached background image path that is persisted alongside settings.
+pub fn set_background_image_path(path: Option<&std::path::Path>) {
+    *CACHED_BG_IMAGE_PATH.lock() = path.map(|p| p.to_string_lossy().into_owned());
+}
 
 /// Loads the persisted custom `.cube` LUT file path from `desktop-settings.json`, if any.
 pub fn load_custom_lut_path() -> Option<PathBuf> {
@@ -373,6 +433,18 @@ fn save_at(
         None
     };
 
+    let preserved_bg_image_path = if settings.background_image_name.is_some() {
+        CACHED_BG_IMAGE_PATH.lock().clone().or_else(|| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<SettingsFile>(&text).ok())
+                .and_then(|f| f.background_image_path)
+                .filter(|s| !s.trim().is_empty())
+        })
+    } else {
+        None
+    };
+
     let file = SettingsFile {
         vcam_enabled: Some(settings.vcam_enabled),
         output_mirror: Some(settings.output_mirror),
@@ -403,10 +475,21 @@ fn save_at(
         lut_strength: Some(settings.lut_strength.clamp(0.0, 1.0)),
         custom_lut_name: settings.custom_lut_name.clone(),
         custom_lut_path: preserved_custom_lut_path,
+        vignette_enabled: Some(settings.vignette_enabled),
         portrait_blur: Some(settings.portrait_blur),
         portrait_blur_intensity: Some(settings.portrait_blur_intensity),
+        background_mode: Some(settings.background_mode),
+        seg_failure_policy: Some(settings.seg_failure_policy),
+        background_image_name: settings.background_image_name.clone(),
+        background_image_path: preserved_bg_image_path,
         auto_framing: Some(settings.auto_framing),
+        group_framing: Some(settings.group_framing),
         hand_gestures: Some(settings.hand_gestures),
+        gesture_mode: Some(settings.gesture_mode),
+        ar_overlay_mode: Some(settings.ar_overlay_mode),
+        vision_compute_mode: Some(settings.vision_compute_mode),
+        vision_max_fps: Some(settings.vision_max_fps.clamp(5, 60)),
+        preview_eco_mode: Some(settings.preview_eco_mode),
         show_thirds_grid: Some(settings.show_thirds_grid),
         show_zebra_clipping: Some(settings.show_zebra_clipping),
         preferred_framing_preset: Some(settings.preferred_framing_preset.as_str().to_string()),
@@ -424,6 +507,33 @@ fn save_at(
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, text)?;
     std::fs::rename(&temp, path)?;
+    Ok(())
+}
+
+/// Path where personal gesture calibration prototypes persist (`gesture_prototypes.json`).
+pub fn gesture_prototypes_path() -> PathBuf {
+    data_dir().join("gesture_prototypes.json")
+}
+
+/// Loads saved personal gesture prototypes, falling back to an empty bank on error.
+pub fn load_gesture_prototypes() -> phonecam_media::GesturePrototypeBank {
+    let path = gesture_prototypes_path();
+    let Ok(bytes) = std::fs::read(&path) else {
+        return phonecam_media::GesturePrototypeBank::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// Atomically persists personal gesture prototypes into `%APPDATA%\PhoneCam\gesture_prototypes.json`.
+pub fn save_gesture_prototypes(bank: &phonecam_media::GesturePrototypeBank) -> std::io::Result<()> {
+    let path = gesture_prototypes_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(bank).map_err(std::io::Error::other)?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, text)?;
+    std::fs::rename(&temp, &path)?;
     Ok(())
 }
 
@@ -1136,6 +1246,30 @@ mod dpapi_and_isolation_tests {
         assert_eq!(first.cert_sha256(), second.cert_sha256());
         assert_eq!(first.cert_der(), second.cert_der());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gesture_prototypes_json_roundtrip_and_reset_stay_clean() {
+        let dir = std::env::temp_dir().join(format!("phonecam-proto-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        set_data_dir_override_for_test(Some(dir.clone()));
+
+        let mut bank = phonecam_media::GesturePrototypeBank::new();
+        let sample = [1.0f32; phonecam_media::GESTURE_FEATURE_DIM];
+        assert!(bank.add_sample(phonecam_media::HandGesture::OpenPalm, &sample));
+        save_gesture_prototypes(&bank).unwrap();
+
+        let reloaded = load_gesture_prototypes();
+        assert_eq!(reloaded.total_count(), 1);
+        assert_eq!(reloaded.core_three_counts(), [1, 0, 0]);
+
+        let cleared = phonecam_media::GesturePrototypeBank::default();
+        save_gesture_prototypes(&cleared).unwrap();
+        assert_eq!(load_gesture_prototypes().total_count(), 0);
+
+        set_data_dir_override_for_test(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -272,6 +272,28 @@ pub fn portrait_aware_picture(
     src_w: u32,
     src_h: u32,
 ) -> AnyElement {
+    portrait_aware_picture_with_eco(image, src_w, src_h, false)
+}
+
+/// Renders the preview picture, skipping the second PiP backdrop draw when `eco_mode` is enabled.
+pub fn portrait_aware_picture_with_eco(
+    image: std::sync::Arc<gpui::RenderImage>,
+    src_w: u32,
+    src_h: u32,
+    eco_mode: bool,
+) -> AnyElement {
+    if eco_mode {
+        return div()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(
+                gpui::img(image)
+                    .w_full()
+                    .h_full()
+                    .object_fit(gpui::ObjectFit::Contain),
+            )
+            .into_any_element();
+    }
     let Some((pip_w, pip_h)) = pip_rect_frac(src_w, src_h) else {
         // Fast path, unchanged from before this feature.
         return div()

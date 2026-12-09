@@ -553,7 +553,7 @@
         }
 
         const data = await res.json();
-        const tag = typeof data.tag_name === "string" && data.tag_name ? data.tag_name : "v1.6.0";
+        const tag = typeof data.tag_name === "string" && data.tag_name ? data.tag_name : "v1.6.1";
         const assets = Array.isArray(data.assets) ? data.assets : [];
 
         const exeAsset = assets.find((a) => typeof a.name === "string" && /setup.*\.exe$/i.test(a.name))
@@ -606,7 +606,7 @@
         }
       } catch {
         if (heroMeta) {
-          heroMeta.textContent = "Showing v1.6.0 release links (GitHub API rate-limited or offline).";
+          heroMeta.textContent = "Showing v1.6.1 release links (GitHub API rate-limited or offline).";
         }
         if (notesDate) {
           notesDate.textContent = "Offline / cached release links";

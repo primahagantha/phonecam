@@ -65,6 +65,24 @@ fn lut_to_u8(p: phonecam_media::LutPreset) -> u8 {
     }
 }
 
+fn ar_overlay_to_u8(m: phonecam_media::ArOverlayMode) -> u8 {
+    match m {
+        phonecam_media::ArOverlayMode::Off => 0,
+        phonecam_media::ArOverlayMode::StudioGlasses => 1,
+        phonecam_media::ArOverlayMode::PrivacyVisor => 2,
+        phonecam_media::ArOverlayMode::FramingBadge => 3,
+    }
+}
+
+fn u8_to_ar_overlay(v: u8) -> phonecam_media::ArOverlayMode {
+    match v {
+        1 => phonecam_media::ArOverlayMode::StudioGlasses,
+        2 => phonecam_media::ArOverlayMode::PrivacyVisor,
+        3 => phonecam_media::ArOverlayMode::FramingBadge,
+        _ => phonecam_media::ArOverlayMode::Off,
+    }
+}
+
 fn u8_to_lut(v: u8) -> phonecam_media::LutPreset {
     match v {
         0 => phonecam_media::LutPreset::None,
@@ -176,6 +194,113 @@ fn gesture_candidate_label(gesture: phonecam_media::HandGesture) -> Option<&'sta
     }
 }
 
+/// Safely decodes a background image outside the 60 FPS hot path, capping dimensions to
+/// `<= 1920 px` and size `<= 25 MB` to protect memory on low-end devices.
+fn decode_background_image_capped(path: &std::path::Path) -> Result<image::RgbaImage, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat image: {e}"))?;
+    if meta.len() > 25 * 1024 * 1024 {
+        return Err("image file exceeds 25 MB limit".to_string());
+    }
+    let dyn_img = image::open(path).map_err(|e| format!("invalid image file: {e}"))?;
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err(format!("unsupported image dimensions {w}x{h}"));
+    }
+    let long = w.max(h);
+    let rgba = if long > 1920 {
+        let nw = ((w as u64 * 1920) / long as u64).max(1) as u32;
+        let nh = ((h as u64 * 1920) / long as u64).max(1) as u32;
+        dyn_img
+            .resize_exact(nw, nh, image::imageops::FilterType::Triangle)
+            .to_rgba8()
+    } else {
+        dyn_img.to_rgba8()
+    };
+    Ok(rgba)
+}
+
+/// Cover-scales a decoded `RgbaImage` into packed BGRA matching `(dst_w, dst_h)` cleanly.
+fn cover_resize_rgba_to_bgra(src: &image::RgbaImage, dst_w: u32, dst_h: u32, dst: &mut Vec<u8>) {
+    let (sw, sh) = (src.width() as usize, src.height() as usize);
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return;
+    }
+    dst.resize(dw * dh * 4, 0);
+    let scale = (dw as f32 / sw as f32).max(dh as f32 / sh as f32);
+    let crop_w = (dw as f32 / scale).min(sw as f32);
+    let crop_h = (dh as f32 / scale).min(sh as f32);
+    let off_x = (sw as f32 - crop_w) * 0.5;
+    let off_y = (sh as f32 - crop_h) * 0.5;
+    let raw = src.as_raw();
+    for dy in 0..dh {
+        let sy = ((off_y + (dy as f32 + 0.5) / dh as f32 * crop_h) as usize).min(sh - 1);
+        let s_row = sy * sw * 4;
+        let d_row = dy * dw * 4;
+        for dx in 0..dw {
+            let sx = ((off_x + (dx as f32 + 0.5) / dw as f32 * crop_w) as usize).min(sw - 1);
+            let si = s_row + sx * 4;
+            let di = d_row + dx * 4;
+            dst[di] = raw[si + 2]; // B
+            dst[di + 1] = raw[si + 1]; // G
+            dst[di + 2] = raw[si]; // R
+            dst[di + 3] = 255;
+        }
+    }
+}
+
+/// Downscales a BGRA frame into a reusable destination slice whose long edge is `<= max_edge`.
+/// uploads `<= max_edge` long edge while Virtual Camera keeps full native resolution.
+fn downscale_bgra_max_edge(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_edge: u32,
+    dst: &mut Vec<u8>,
+) -> (u32, u32) {
+    let long = src_w.max(src_h);
+    if src_w < 2 || src_h < 2 || long <= max_edge || max_edge < 64 {
+        let len = src_w as usize * src_h as usize * 4;
+        dst.resize(len, 0);
+        if src.len() >= len {
+            dst[..len].copy_from_slice(&src[..len]);
+        }
+        return (src_w, src_h);
+    }
+    let dst_w = (((src_w as u64 * max_edge as u64) / long as u64).max(2) as u32) & !1;
+    let dst_h = (((src_h as u64 * max_edge as u64) / long as u64).max(2) as u32) & !1;
+    let dw = dst_w.max(2) as usize;
+    let dh = dst_h.max(2) as usize;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let needed = dw * dh * 4;
+    dst.resize(needed, 0);
+    for dy in 0..dh {
+        let sy0 = (dy * sh) / dh;
+        let sy1 = (sy0 + 1).min(sh - 1);
+        let row0 = sy0 * sw * 4;
+        let row1 = sy1 * sw * 4;
+        let out_row = dy * dw * 4;
+        for dx in 0..dw {
+            let sx0 = (dx * sw) / dw;
+            let sx1 = (sx0 + 1).min(sw - 1);
+            let p00 = row0 + sx0 * 4;
+            let p10 = row0 + sx1 * 4;
+            let p01 = row1 + sx0 * 4;
+            let p11 = row1 + sx1 * 4;
+            let o = out_row + dx * 4;
+            for c in 0..4 {
+                let sum = src[p00 + c] as u16
+                    + src[p10 + c] as u16
+                    + src[p01 + c] as u16
+                    + src[p11 + c] as u16;
+                dst[o + c] = ((sum + 2) >> 2) as u8;
+            }
+        }
+    }
+    (dw as u32, dh as u32)
+}
+
 /// The size the shared buffer should publish at.
 ///
 /// Follows the stream unless the user has pinned a size. Upscaling costs real
@@ -217,12 +342,22 @@ pub struct PublishScratch {
     pub tracker: phonecam_media::AutoFramingTracker,
     /// Sequence number of the last [`phonecam_media::VisionSnapshot`] consumed on this thread.
     pub last_vision_seq: u64,
+    /// Last confirmed [`phonecam_media::GestureEvent::event_id`] executed by this consumer.
+    pub last_gesture_event_id: u64,
     /// Generation counter matching `Runtime::auto_framing_reset_gen`.
     pub last_reset_gen: u64,
     /// Previous `auto_framing` toggle state so toggling off/on resets the tracker cleanly.
     pub was_auto_framing: bool,
     /// Pre-allocated scratch buffer for unrotating the 256×144 person matte when rotated.
     pub matte_unrotated: Vec<u8>,
+    /// Pre-allocated downscaled preview staging buffer used when `preview_eco_mode` is enabled.
+    pub preview_eco_buf: Vec<u8>,
+    /// Desktop `now_us()` of the last preview frame pushed into `self.frames`.
+    pub last_preview_push_us: i64,
+    /// Cached resized virtual-background BGRA buffer synced to `Runtime::bg_image_gen`.
+    pub cached_bg_bgra: Vec<u8>,
+    pub cached_bg_dims: (u32, u32),
+    pub cached_bg_gen: u64,
     /// Timestamp (ms) of the last gesture hold-progress UI sync (throttled ~20 Hz).
     pub last_gesture_hud_sync_ms: i64,
     /// Last published hold progress value so small changes are throttled cleanly.
@@ -244,9 +379,15 @@ impl Default for PublishScratch {
             last_size: None,
             tracker: phonecam_media::AutoFramingTracker::new(1.25, 0.12),
             last_vision_seq: 0,
+            last_gesture_event_id: 0,
             last_reset_gen: 0,
             was_auto_framing: false,
             matte_unrotated: Vec::new(),
+            preview_eco_buf: Vec::new(),
+            last_preview_push_us: 0,
+            cached_bg_bgra: Vec::new(),
+            cached_bg_dims: (0, 0),
+            cached_bg_gen: 0,
             last_gesture_hud_sync_ms: 0,
             last_published_hold_progress: 0.0,
             last_published_candidate: None,
@@ -382,10 +523,23 @@ pub struct Runtime {
     custom_lut: Mutex<Option<Arc<phonecam_media::Lut3D>>>,
     /// Lock-free flag indicating whether `custom_lut` is currently loaded.
     has_custom_lut: AtomicBool,
+    /// Atomic mirror of `settings.vignette_enabled` for creative vignette toggle.
+    vignette_enabled: AtomicBool,
+    /// Atomic mirror of `settings.ar_overlay_mode` (2D landmark overlays).
+    ar_overlay_mode: AtomicU8,
+    /// Lock-free calibration active latch + last seen prototype generation for disk sync.
+    calibrating_active: AtomicBool,
+    last_proto_gen: AtomicU64,
     /// Atomic mirror of `settings.portrait_blur` for lock-free per-frame reads in effects pipeline.
     portrait_blur: AtomicBool,
     /// Atomic mirror of `settings.portrait_blur_intensity` (f32::to_bits) for lock-free reads.
     portrait_blur_intensity: AtomicU32,
+    /// Active background replacement mode and matte failure policy.
+    background_mode: Mutex<phonecam_media::BackgroundMode>,
+    seg_failure_policy: Mutex<phonecam_media::SegFailurePolicy>,
+    /// Decoded background image source (`RGBA8`) capped outside the hot path.
+    source_bg_image: Mutex<Option<image::RgbaImage>>,
+    bg_image_gen: AtomicU64,
     /// Atomic mirror of `settings.auto_framing` for lock-free per-frame reads.
     auto_framing: AtomicBool,
     /// Generation counter bumped on `ResetAutoFraming` or toggle so the video thread resets tracker.
@@ -396,7 +550,9 @@ pub struct Runtime {
     pending_framing_preset: Mutex<Option<phonecam_media::effects::FramingPreset>>,
     /// Atomic mirror of `settings.hand_gestures` for lock-free per-frame reads.
     hand_gestures: AtomicBool,
-    /// Dedicated background async vision pipeline (YuNet + Selfie Segmentation + CoreThree gestures).
+    /// Atomic mirror of `settings.preview_eco_mode` for lock-free preview throttling/scaling.
+    preview_eco_mode: AtomicBool,
+    /// Dedicated background async vision pipeline (YuNet + Selfie Segmentation + Gestures).
     vision: std::sync::OnceLock<Arc<phonecam_media::AsyncVisionPipeline>>,
     /// Last ML backend code published into `state.ml_status` (`u8::MAX` = unpublished).
     last_ml_backend: AtomicU8,
@@ -500,6 +656,25 @@ impl Runtime {
         }
         let has_custom_lut = loaded_custom_lut.is_some();
         let lut_strength = settings.lut_strength.clamp(0.0, 1.0);
+        let loaded_bg_image = if state.settings.background_image_name.is_some() {
+            crate::settings::load_background_image_path()
+                .filter(|p| p.is_file())
+                .and_then(|path| decode_background_image_capped(&path).ok())
+        } else {
+            None
+        };
+        if loaded_bg_image.is_none() && state.settings.background_image_name.is_some() {
+            state.settings.background_image_name = None;
+            if state.settings.background_mode == phonecam_media::BackgroundMode::Image {
+                state.settings.background_mode = phonecam_media::BackgroundMode::Blur;
+            }
+        }
+        let bg_gen = if loaded_bg_image.is_some() { 1 } else { 0 };
+        let initial_bg_mode = state.settings.background_mode;
+        let initial_seg_policy = state.settings.seg_failure_policy;
+        let initial_proto_counts = crate::settings::load_gesture_prototypes().core_three_counts();
+        state.prototype_counts = initial_proto_counts;
+
         let tls_identity = crate::settings::load_or_create_tls_identity();
         let tls_server_config = tls_identity
             .server_config()
@@ -563,11 +738,20 @@ impl Runtime {
             lut_strength: AtomicU32::new(lut_strength.to_bits()),
             custom_lut: Mutex::new(loaded_custom_lut),
             has_custom_lut: AtomicBool::new(has_custom_lut),
+            vignette_enabled: AtomicBool::new(settings.vignette_enabled),
+            ar_overlay_mode: AtomicU8::new(ar_overlay_to_u8(settings.ar_overlay_mode)),
+            calibrating_active: AtomicBool::new(false),
+            last_proto_gen: AtomicU64::new(0),
             portrait_blur: AtomicBool::new(settings.portrait_blur),
             portrait_blur_intensity: AtomicU32::new(settings.portrait_blur_intensity.to_bits()),
+            background_mode: Mutex::new(initial_bg_mode),
+            seg_failure_policy: Mutex::new(initial_seg_policy),
+            source_bg_image: Mutex::new(loaded_bg_image),
+            bg_image_gen: AtomicU64::new(bg_gen),
             auto_framing: AtomicBool::new(settings.auto_framing),
             auto_framing_reset_gen: AtomicU64::new(0),
             hand_gestures: AtomicBool::new(settings.hand_gestures),
+            preview_eco_mode: AtomicBool::new(settings.preview_eco_mode),
             show_zebra_clipping: AtomicBool::new(settings.show_zebra_clipping),
             pending_framing_preset: Mutex::new(Some(settings.preferred_framing_preset)),
             vision: std::sync::OnceLock::new(),
@@ -668,15 +852,40 @@ impl Runtime {
             .store(state.settings.auto_framing, Ordering::Relaxed);
         self.hand_gestures
             .store(state.settings.hand_gestures, Ordering::Relaxed);
+        self.preview_eco_mode
+            .store(state.settings.preview_eco_mode, Ordering::Relaxed);
         self.has_active_toast
             .store(state.toast_expires_at_ms.is_some(), Ordering::Relaxed);
     }
 
     /// Lazily spawns the dedicated background [`phonecam_media::AsyncVisionPipeline`] once
-    /// and returns a shared reference to it.
+    /// and returns a shared reference to it. Configured from persisted user settings so
+    /// low-end devices start with `CpuOnly` (0% GPU) unless DirectML is explicitly chosen.
     pub fn vision(&self) -> &Arc<phonecam_media::AsyncVisionPipeline> {
-        self.vision
-            .get_or_init(|| Arc::new(phonecam_media::AsyncVisionPipeline::spawn_default()))
+        self.vision.get_or_init(|| {
+            let (gesture_mode, compute_mode, max_fps, group_framing) = {
+                let state = self.state.lock();
+                (
+                    state.settings.gesture_mode,
+                    state.settings.vision_compute_mode,
+                    state.settings.vision_max_fps,
+                    state.settings.group_framing,
+                )
+            };
+            let cfg = phonecam_media::VisionConfig {
+                gesture_mode,
+                compute_mode,
+                max_fps: max_fps.clamp(5, 60),
+                group_framing,
+                ..phonecam_media::VisionConfig::default()
+            };
+            let pipeline = phonecam_media::AsyncVisionPipeline::spawn(cfg);
+            let saved_bank = crate::settings::load_gesture_prototypes();
+            if saved_bank.total_count() > 0 {
+                pipeline.set_prototype_bank(saved_bank);
+            }
+            Arc::new(pipeline)
+        })
     }
 
     /// Publishes the active local ML backend label into `state.ml_status` whenever
@@ -707,13 +916,38 @@ impl Runtime {
             return;
         }
         let bokeh_label = snap.portrait_bokeh_status;
-        let mut last_bokeh = self.last_bokeh_status.lock();
-        if *last_bokeh != Some(bokeh_label) {
-            *last_bokeh = Some(bokeh_label);
-            drop(last_bokeh);
+        let mut bokeh_dirty = false;
+        {
+            let mut last_bokeh = self.last_bokeh_status.lock();
+            if *last_bokeh != Some(bokeh_label) {
+                *last_bokeh = Some(bokeh_label);
+                bokeh_dirty = true;
+            }
+        }
+        let proto_gen_changed =
+            snap.prototype_generation != self.last_proto_gen.load(Ordering::Acquire);
+        if proto_gen_changed {
+            self.last_proto_gen
+                .store(snap.prototype_generation, Ordering::Release);
+            let bank = vision.prototype_bank();
+            let _ = crate::settings::save_gesture_prototypes(&bank);
+        }
+        let prev_cal = self.calibrating_active.load(Ordering::Relaxed);
+        let now_cal = snap.calibrating_gesture.is_some();
+        if prev_cal != now_cal {
+            self.calibrating_active.store(now_cal, Ordering::Relaxed);
+        }
+        if bokeh_dirty || proto_gen_changed || prev_cal != now_cal {
             {
                 let mut state = self.state.lock();
-                state.portrait_bokeh_status = Some(bokeh_label.to_string());
+                if bokeh_dirty {
+                    state.portrait_bokeh_status = Some(bokeh_label.to_string());
+                }
+                state.prototype_counts = snap.prototype_counts;
+                state.calibrating_gesture = snap.calibrating_gesture;
+                if prev_cal && !now_cal && proto_gen_changed {
+                    state.set_toast("Saved personal gesture calibration", 2_200);
+                }
             }
             self.bump_state_version();
         }
@@ -1174,10 +1408,25 @@ impl Runtime {
     /// with a message about a second copy of *this* app, which is not what
     /// happened.
     pub fn start(self: &Arc<Self>) -> Option<u16> {
-        // Initialize the background async vision worker once at app start so Labs
-        // displays the detected ML backend status immediately.
-        let vision = self.vision();
-        self.sync_ml_status_from_vision(vision);
+        // Seed honest default ML status label without eagerly spawning `phonecam-vision` or
+        // allocating its ~770 KB ring buffer while all vision/FX toggles are OFF.
+        {
+            let mut state = self.state.lock();
+            if state.ml_status.is_none() {
+                state.ml_status = Some(
+                    match state.settings.vision_compute_mode {
+                        phonecam_media::VisionComputeMode::PureRustOnly => {
+                            phonecam_media::MlBackendStatus::FastCpuFallback.status_label()
+                        }
+                        phonecam_media::VisionComputeMode::CpuOnly => {
+                            "Idle (ONNX CPU ready · 0% GPU)"
+                        }
+                        phonecam_media::VisionComputeMode::AutoDirectMl => "Idle (DirectML ready)",
+                    }
+                    .to_string(),
+                );
+            }
+        }
         let port = std::env::var("PHONECAM_PORT")
             .ok()
             .and_then(|value| value.parse::<u16>().ok())
@@ -1560,6 +1809,9 @@ impl Runtime {
         let mut saw_keyframe = false;
         let mut consecutive_decode_errors: u32 = 0;
         let mut scratch = PublishScratch::default();
+        if let Some(vision) = self.vision.get() {
+            vision.reset();
+        }
 
         // Decoupled ultra-low-latency TCP ingest pipeline:
         // A dedicated reader thread drains the socket into a tight bounded queue (depth 3)
@@ -2270,12 +2522,17 @@ impl Runtime {
         auto_framing: bool,
     ) {
         let gesture_event = gesture_res.event;
-        if gesture_event.triggered && is_new_frame {
+        let fresh_event_id =
+            gesture_event.event_id == 0 || gesture_event.event_id != scratch.last_gesture_event_id;
+        if gesture_event.triggered && is_new_frame && fresh_event_id {
+            if gesture_event.event_id != 0 {
+                scratch.last_gesture_event_id = gesture_event.event_id;
+            }
             let msg: Option<&'static str> = if auto_framing {
                 scratch
                     .tracker
                     .handle_gesture(&gesture_event)
-                    .map(|action| match gesture_event.gesture {
+                    .map(|_| match gesture_event.gesture {
                         phonecam_media::HandGesture::OpenPalm => {
                             if scratch.tracker.is_tracking_locked() {
                                 "Open Palm: Tracking Locked"
@@ -2290,13 +2547,23 @@ impl Runtime {
                                 "V-Sign: 1.0x Zoom"
                             }
                         }
-                        phonecam_media::HandGesture::ShakaCall
-                        | phonecam_media::HandGesture::ThumbsUp => "Reset: 1.0x Framing",
-                        _ => action,
+                        phonecam_media::HandGesture::ThumbsUp => {
+                            if scratch.tracker.target_zoom > 1.5 {
+                                "Thumbs Up: 2.0x Zoom"
+                            } else {
+                                "Thumbs Up: 1.0x Zoom"
+                            }
+                        }
+                        phonecam_media::HandGesture::IndexPoint => "Index: 1.5x Zoom",
+                        phonecam_media::HandGesture::PinchOk => "Pinch: 2.2x Macro",
+                        phonecam_media::HandGesture::ShakaCall => "Shaka: Reset 1.0x Framing",
+                        phonecam_media::HandGesture::None => "",
                     })
+                    .filter(|s| !s.is_empty())
             } else {
                 // Standalone gesture routing when Auto-Framing is off: route zoom/reset
-                // actions directly to optical/digital phone zoom (`SetZoom`)!
+                // actions directly to optical/digital phone zoom (`SetZoom`).
+                // OpenPalm tracking lock requires Auto-Framing and is explicitly ignored/explained.
                 match gesture_event.gesture {
                     phonecam_media::HandGesture::PeaceV => {
                         let cur_zoom = f32::from_bits(self.zoom_bits.load(Ordering::Relaxed));
@@ -2308,20 +2575,32 @@ impl Runtime {
                             "V-Sign: 1.0x Zoom"
                         })
                     }
-                    phonecam_media::HandGesture::ShakaCall
-                    | phonecam_media::HandGesture::ThumbsUp => {
-                        self.set_zoom(1.0);
-                        Some("Reset: 1.0x Zoom")
-                    }
-                    phonecam_media::HandGesture::OpenPalm => {
-                        scratch.tracker.toggle_tracking_lock();
-                        Some(if scratch.tracker.is_tracking_locked() {
-                            "Open Palm: Tracking Locked"
+                    phonecam_media::HandGesture::ThumbsUp => {
+                        let cur_zoom = f32::from_bits(self.zoom_bits.load(Ordering::Relaxed));
+                        let next_zoom = if cur_zoom > 1.5 { 1.0 } else { 2.0 };
+                        self.set_zoom(next_zoom);
+                        Some(if next_zoom > 1.5 {
+                            "Thumbs Up: 2.0x Zoom"
                         } else {
-                            "Open Palm: Tracking Unlocked"
+                            "Thumbs Up: 1.0x Zoom"
                         })
                     }
-                    _ => None,
+                    phonecam_media::HandGesture::IndexPoint => {
+                        self.set_zoom(1.5);
+                        Some("Index: 1.5x Zoom")
+                    }
+                    phonecam_media::HandGesture::PinchOk => {
+                        self.set_zoom(2.2);
+                        Some("Pinch: 2.2x Macro")
+                    }
+                    phonecam_media::HandGesture::ShakaCall => {
+                        self.set_zoom(1.0);
+                        Some("Shaka: Reset 1.0x Zoom")
+                    }
+                    phonecam_media::HandGesture::OpenPalm => {
+                        Some("Enable Auto-Framing for Tracking Lock")
+                    }
+                    phonecam_media::HandGesture::None => None,
                 }
             };
 
@@ -2458,9 +2737,14 @@ impl Runtime {
             f32::from_bits(self.portrait_blur_intensity.load(Ordering::Relaxed)).clamp(0.0, 1.0);
         let auto_framing = self.auto_framing.load(Ordering::Relaxed);
         let hand_gestures = self.hand_gestures.load(Ordering::Relaxed);
+        let calibrating = self.calibrating_active.load(Ordering::Relaxed);
+        let vignette_enabled = self.vignette_enabled.load(Ordering::Relaxed);
+        let ar_mode = u8_to_ar_overlay(self.ar_overlay_mode.load(Ordering::Relaxed));
+        let ar_active = ar_mode != phonecam_media::ArOverlayMode::Off;
         let show_zebra = self.show_zebra_clipping.load(Ordering::Relaxed);
-        let any_visual_fx = lut_active || portrait_blur || auto_framing;
-        let any_vision = auto_framing || portrait_blur || hand_gestures;
+        let any_visual_fx =
+            lut_active || portrait_blur || auto_framing || vignette_enabled || ar_active;
+        let any_vision = auto_framing || portrait_blur || hand_gestures || ar_active || calibrating;
 
         // Auto-clear expired gesture HUD chips (~2.5s) even while streaming continuously.
         if self.gesture_action_expires_at_ms.load(Ordering::Relaxed) > 0 {
@@ -2519,7 +2803,7 @@ impl Runtime {
                 }
             }
 
-            if !preview_needed && !hand_gestures {
+            if !preview_needed && !hand_gestures && !calibrating {
                 return;
             }
 
@@ -2529,7 +2813,7 @@ impl Runtime {
                 return;
             }
 
-            if hand_gestures {
+            if hand_gestures || calibrating {
                 let vision = self.vision();
                 self.sync_ml_status_from_vision(vision);
                 vision.submit_frame_bgra(
@@ -2555,8 +2839,16 @@ impl Runtime {
             if !preview_needed {
                 return;
             }
+            if show_zebra {
+                let report = phonecam_media::effects::analyze_zebra(
+                    &scratch.bgra,
+                    planes.width,
+                    planes.height,
+                );
+                self.state.lock().zebra_report = Some(report);
+            }
         } else {
-            if !vcam_enabled && !preview_needed && !hand_gestures {
+            if !vcam_enabled && !preview_needed && !hand_gestures && !calibrating {
                 return;
             }
 
@@ -2567,6 +2859,7 @@ impl Runtime {
             }
 
             let mut snap_face: Option<phonecam_media::FaceRect> = None;
+            let mut snap_landmarks: Option<[(f32, f32); 5]> = None;
             let mut upright_face_h: Option<f32> = None;
             let mut snap_matte: Option<phonecam_media::SegmentationMatte> = None;
             let mut snap_rot: u32 = 0;
@@ -2580,9 +2873,9 @@ impl Runtime {
                     planes.width,
                     planes.height,
                     rotation,
-                    auto_framing || portrait_blur || hand_gestures,
+                    auto_framing || portrait_blur || hand_gestures || ar_active || calibrating,
                     portrait_blur,
-                    hand_gestures,
+                    hand_gestures || calibrating,
                 );
                 let snap = vision.latest_results();
                 is_new_vision_frame =
@@ -2590,6 +2883,7 @@ impl Runtime {
                 upright_face_h = snap.face.map(|f| f.height);
                 snap_rot = snap.source_rotation_deg;
                 snap_face = snap.face.map(|f| f.unrotate(snap_rot));
+                snap_landmarks = snap.landmarks;
                 snap_matte = snap.matte;
 
                 if hand_gestures {
@@ -2608,19 +2902,61 @@ impl Runtime {
                 }
             }
 
-            // Portrait Bokeh runs before auto-framing crop so the full-frame segmentation matte
-            // aligns 1:1 with the person without requiring crop warping.
-            if portrait_blur && blur_amt > 0.001 {
+            // Skip all heavy pixel FX & VCam encoding when neither VCam nor UI preview wants output.
+            if !vcam_enabled && !preview_needed {
+                return;
+            }
+
+            // Background Blur / Replacement runs before auto-framing crop so the full-frame
+            // segmentation matte aligns 1:1 with the person without requiring crop warping.
+            let bg_mode = *self.background_mode.lock();
+            let bg_active = portrait_blur
+                && (!matches!(bg_mode, phonecam_media::BackgroundMode::Blur) || blur_amt > 0.001);
+            if bg_active {
+                let failure_policy = *self.seg_failure_policy.lock();
+                if bg_mode == phonecam_media::BackgroundMode::Image {
+                    let cur_gen = self.bg_image_gen.load(Ordering::Acquire);
+                    if scratch.cached_bg_gen != cur_gen
+                        || scratch.cached_bg_dims != (planes.width, planes.height)
+                    {
+                        scratch.cached_bg_gen = cur_gen;
+                        scratch.cached_bg_dims = (planes.width, planes.height);
+                        if let Some(src_img) = self.source_bg_image.lock().as_ref() {
+                            cover_resize_rgba_to_bgra(
+                                src_img,
+                                planes.width,
+                                planes.height,
+                                &mut scratch.cached_bg_bgra,
+                            );
+                        } else {
+                            scratch.cached_bg_bgra.clear();
+                        }
+                    }
+                }
+                let bg_img_slice = if bg_mode == phonecam_media::BackgroundMode::Image
+                    && !scratch.cached_bg_bgra.is_empty()
+                {
+                    Some(scratch.cached_bg_bgra.as_slice())
+                } else {
+                    None
+                };
+                let face_for_bokeh = snap_face.or(scratch.tracker.last_face);
                 if let Some(matte) = snap_matte.as_ref() {
                     if snap_rot % 360 == 0 {
-                        phonecam_media::apply_portrait_bokeh_with_matte(
+                        phonecam_media::apply_background_effect_with_matte(
                             &mut scratch.bgra,
                             planes.width,
                             planes.height,
                             matte.as_slice(),
                             matte.width,
                             matte.height,
+                            bg_mode,
                             blur_amt,
+                            bg_img_slice,
+                            failure_policy,
+                            face_for_bokeh,
+                            rotation,
+                            is_new_vision_frame,
                             &mut scratch.effects_scratch,
                         );
                     } else if let Some((umw, umh)) = unrotate_matte_into(
@@ -2630,28 +2966,52 @@ impl Runtime {
                         snap_rot,
                         &mut scratch.matte_unrotated,
                     ) {
-                        phonecam_media::apply_portrait_bokeh_with_matte(
+                        phonecam_media::apply_background_effect_with_matte(
                             &mut scratch.bgra,
                             planes.width,
                             planes.height,
                             &scratch.matte_unrotated[..umw * umh],
                             umw as u32,
                             umh as u32,
+                            bg_mode,
                             blur_amt,
+                            bg_img_slice,
+                            failure_policy,
+                            face_for_bokeh,
+                            rotation,
+                            is_new_vision_frame,
                             &mut scratch.effects_scratch,
                         );
                     }
                 } else {
-                    let face_for_bokeh = snap_face.or(scratch.tracker.last_face);
-                    phonecam_media::apply_portrait_blur_with_scratch(
+                    phonecam_media::apply_background_effect_with_matte(
                         &mut scratch.bgra,
                         planes.width,
                         planes.height,
+                        &[],
+                        0,
+                        0,
+                        bg_mode,
                         blur_amt,
+                        bg_img_slice,
+                        failure_policy,
                         face_for_bokeh,
+                        rotation,
+                        is_new_vision_frame,
                         &mut scratch.effects_scratch,
                     );
                 }
+            }
+
+            if ar_active {
+                phonecam_media::apply_ar_overlay_with_landmarks(
+                    &mut scratch.bgra,
+                    planes.width,
+                    planes.height,
+                    snap_landmarks,
+                    snap_rot,
+                    ar_mode,
+                );
             }
 
             if auto_framing {
@@ -2717,6 +3077,15 @@ impl Runtime {
                         lut_strength,
                     );
                 }
+            }
+
+            if vignette_enabled {
+                phonecam_media::apply_studio_vignette(
+                    &mut scratch.bgra,
+                    planes.width,
+                    planes.height,
+                    0.85,
+                );
             }
 
             if show_zebra {
@@ -2811,22 +3180,46 @@ impl Runtime {
             (planes.width, planes.height)
         };
 
-        let previous = self.frames.lock().replace(Frame {
-            bgra: std::mem::take(&mut scratch.spare),
-            width: pub_width,
-            height: pub_height,
-        });
-        if let Some(previous) = previous {
-            if scratch.spare.capacity() >= needed {
-                self.return_buffer(previous.bgra);
-            } else {
-                scratch.spare = previous.bgra;
-            }
-        }
-        self.notify_ui();
+        let eco_preview = self.preview_eco_mode.load(Ordering::Relaxed);
+        let skip_eco_frame = eco_preview
+            && scratch.last_size == Some((pub_width, pub_height))
+            && now.saturating_sub(scratch.last_preview_push_us) < 33_000;
 
-        // The size only changes on a reconfigure, so it is compared rather than
-        // written every frame under the state lock.
+        if !skip_eco_frame {
+            scratch.last_preview_push_us = now;
+            let (frame_buf, frame_w, frame_h) = if eco_preview && pub_width.max(pub_height) > 960 {
+                let (ew, eh) = downscale_bgra_max_edge(
+                    &scratch.spare,
+                    pub_width,
+                    pub_height,
+                    960,
+                    &mut scratch.preview_eco_buf,
+                );
+                (std::mem::take(&mut scratch.preview_eco_buf), ew, eh)
+            } else {
+                (std::mem::take(&mut scratch.spare), pub_width, pub_height)
+            };
+
+            let previous = self.frames.lock().replace(Frame {
+                bgra: frame_buf,
+                width: frame_w,
+                height: frame_h,
+            });
+            if let Some(previous) = previous {
+                if eco_preview && pub_width.max(pub_height) > 960 {
+                    if previous.bgra.capacity() > scratch.preview_eco_buf.capacity() {
+                        scratch.preview_eco_buf = previous.bgra;
+                    }
+                } else if scratch.spare.capacity() >= needed {
+                    self.return_buffer(previous.bgra);
+                } else {
+                    scratch.spare = previous.bgra;
+                }
+            }
+            self.notify_ui();
+        }
+
+        // Report real full stream resolution (not Eco-scaled preview dims).
         if scratch.last_size != Some((pub_width, pub_height)) {
             scratch.last_size = Some((pub_width, pub_height));
             self.state.lock().frame_size = Some((pub_width, pub_height));
@@ -3413,6 +3806,69 @@ impl Runtime {
         self.broadcast_state();
     }
 
+    /// Switches virtual background mode (`Blur`, `Solid`, `ChromaKey`, or `Image`).
+    pub fn set_background_mode(&self, mode: phonecam_media::BackgroundMode) {
+        *self.background_mode.lock() = mode;
+        self.portrait_blur.store(true, Ordering::Relaxed);
+        {
+            let mut state = self.state.lock();
+            state.settings.background_mode = mode;
+            state.settings.portrait_blur = true;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
+    /// Configures fallback policy (`Convenience` vs `PrivacySafe` slate) when matte fails.
+    pub fn set_seg_failure_policy(&self, policy: phonecam_media::SegFailurePolicy) {
+        *self.seg_failure_policy.lock() = policy;
+        {
+            let mut state = self.state.lock();
+            state.settings.seg_failure_policy = policy;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
+    /// Decodes a custom background image safely outside the 60 FPS hot path and activates `Image` mode.
+    pub fn load_background_image(&self, path: &std::path::Path) -> Result<String, String> {
+        let rgba = decode_background_image_capped(path)?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("background")
+            .to_string();
+        *self.source_bg_image.lock() = Some(rgba);
+        self.bg_image_gen.fetch_add(1, Ordering::Release);
+        *self.background_mode.lock() = phonecam_media::BackgroundMode::Image;
+        self.portrait_blur.store(true, Ordering::Relaxed);
+        crate::settings::set_background_image_path(Some(path));
+        {
+            let mut state = self.state.lock();
+            state.settings.background_image_name = Some(name.clone());
+            state.settings.background_mode = phonecam_media::BackgroundMode::Image;
+            state.settings.portrait_blur = true;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+        Ok(name)
+    }
+
+    /// Clears any loaded custom background image and restores Blur mode cleanly.
+    pub fn clear_background_image(&self) {
+        *self.source_bg_image.lock() = None;
+        self.bg_image_gen.fetch_add(1, Ordering::Release);
+        *self.background_mode.lock() = phonecam_media::BackgroundMode::Blur;
+        crate::settings::set_background_image_path(None);
+        {
+            let mut state = self.state.lock();
+            state.settings.background_image_name = None;
+            state.settings.background_mode = phonecam_media::BackgroundMode::Blur;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
     /// Configures digital pan/crop auto-framing.
     pub fn set_auto_framing(&self, enabled: bool) {
         self.auto_framing.store(enabled, Ordering::Relaxed);
@@ -3487,6 +3943,9 @@ impl Runtime {
         if !enabled {
             self.gesture_action_expires_at_ms
                 .store(0, Ordering::Relaxed);
+            if let Some(vision) = self.vision.get() {
+                vision.reset();
+            }
         }
         {
             let mut state = self.state.lock();
@@ -3497,6 +3956,157 @@ impl Runtime {
                 state.gesture_hold_progress = 0.0;
                 state.gesture_candidate = None;
             }
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
+    /// Configures gesture repertoire (`CoreThree` vs `AllSix`).
+    pub fn set_gesture_mode(&self, mode: phonecam_media::GestureMode) {
+        if let Some(vision) = self.vision.get() {
+            vision.set_gesture_mode(mode);
+        }
+        {
+            let mut state = self.state.lock();
+            state.settings.gesture_mode = mode;
+            state.active_gesture = None;
+            state.gesture_action = None;
+            state.gesture_hold_progress = 0.0;
+            state.gesture_candidate = None;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
+    /// Configures multi-face union group framing.
+    pub fn set_group_framing(&self, enabled: bool) {
+        if let Some(vision) = self.vision.get() {
+            vision.set_group_framing(enabled);
+        }
+        {
+            let mut state = self.state.lock();
+            state.settings.group_framing = enabled;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
+    /// Configures the optional Studio Vignette filter (`vignette_enabled`).
+    pub fn set_vignette(&self, enabled: bool) {
+        self.vignette_enabled.store(enabled, Ordering::Relaxed);
+        {
+            let mut state = self.state.lock();
+            state.settings.vignette_enabled = enabled;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
+    /// Configures 2D facial-landmark AR overlays (`Off` by default).
+    pub fn set_ar_overlay_mode(&self, mode: phonecam_media::ArOverlayMode) {
+        self.ar_overlay_mode
+            .store(ar_overlay_to_u8(mode), Ordering::Relaxed);
+        {
+            let mut state = self.state.lock();
+            state.settings.ar_overlay_mode = mode;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
+    /// Begins capturing personal calibration samples for `gesture` over subsequent frames.
+    pub fn start_gesture_calibration(&self, gesture: phonecam_media::HandGesture) {
+        if gesture == phonecam_media::HandGesture::None {
+            return;
+        }
+        let vision = self.vision();
+        self.calibrating_active.store(true, Ordering::Release);
+        vision.start_gesture_calibration(gesture, 5);
+        {
+            let mut state = self.state.lock();
+            state.calibrating_gesture = Some(gesture);
+        }
+        self.broadcast_state();
+    }
+
+    /// Clears saved personal gesture prototypes (`None` clears all poses) and updates disk.
+    pub fn clear_gesture_calibration(&self, gesture: Option<phonecam_media::HandGesture>) {
+        self.calibrating_active.store(false, Ordering::Release);
+        if let Some(vision) = self.vision.get() {
+            vision.clear_gesture_calibration(gesture);
+        } else {
+            let mut bank = crate::settings::load_gesture_prototypes();
+            match gesture {
+                Some(g) => bank.clear_gesture(g),
+                None => bank.clear(),
+            }
+            let _ = crate::settings::save_gesture_prototypes(&bank);
+            let counts = bank.core_three_counts();
+            {
+                let mut state = self.state.lock();
+                state.prototype_counts = counts;
+                state.calibrating_gesture = None;
+            }
+            self.broadcast_state();
+            return;
+        }
+        {
+            let mut state = self.state.lock();
+            state.calibrating_gesture = None;
+            if gesture.is_none() {
+                state.prototype_counts = [0, 0, 0];
+            }
+        }
+        self.broadcast_state();
+    }
+
+    /// Configures low-end AI compute policy (`PureRustOnly`, `CpuOnly`, `AutoDirectMl`).
+    pub fn set_vision_compute_mode(&self, mode: phonecam_media::VisionComputeMode) {
+        if let Some(vision) = self.vision.get() {
+            vision.set_compute_mode(mode);
+        }
+        {
+            let mut state = self.state.lock();
+            state.settings.vision_compute_mode = mode;
+            if self.vision.get().is_none() {
+                state.ml_status = Some(
+                    match mode {
+                        phonecam_media::VisionComputeMode::PureRustOnly => {
+                            phonecam_media::MlBackendStatus::FastCpuFallback.status_label()
+                        }
+                        phonecam_media::VisionComputeMode::CpuOnly => {
+                            "Idle (ONNX CPU ready · 0% GPU)"
+                        }
+                        phonecam_media::VisionComputeMode::AutoDirectMl => "Idle (DirectML ready)",
+                    }
+                    .to_string(),
+                );
+            }
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
+    /// Configures background vision inference rate (`15` Light vs `30` Smooth).
+    pub fn set_vision_max_fps(&self, max_fps: u32) {
+        let clamped = max_fps.clamp(5, 60);
+        if let Some(vision) = self.vision.get() {
+            vision.set_max_fps(clamped);
+        }
+        {
+            let mut state = self.state.lock();
+            state.settings.vision_max_fps = clamped;
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
+    /// Configures Light GPU / Eco preview mode (<= 960p @ 30fps on GPUI preview only).
+    pub fn set_preview_eco_mode(&self, enabled: bool) {
+        self.preview_eco_mode.store(enabled, Ordering::Relaxed);
+        {
+            let mut state = self.state.lock();
+            state.settings.preview_eco_mode = enabled;
             let _ = crate::settings::save(&state.settings);
         }
         self.broadcast_state();

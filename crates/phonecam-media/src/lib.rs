@@ -36,21 +36,24 @@ pub mod ml_vision;
 pub mod sps;
 
 pub use effects::{
-    apply_lut, apply_lut_preset_with_strength, apply_lut_with_strength, apply_portrait_blur,
-    apply_portrait_blur_with_scratch, apply_portrait_bokeh_with_matte, bgra_to_nv12,
-    AutoFramingTracker, BlurIntensity, CropRect, CropRectF, EffectsScratch, Lut3D, LutPreset,
-    MatteSmoother, OneEuroFilter, LUT_3D_SIZE,
+    apply_ar_overlay_with_landmarks, apply_background_effect_with_matte, apply_lut,
+    apply_lut_preset_with_strength, apply_lut_with_strength, apply_portrait_blur,
+    apply_portrait_blur_with_scratch, apply_portrait_bokeh_with_matte, apply_studio_vignette,
+    bgra_to_nv12, ArOverlayMode, AutoFramingTracker, BackgroundMode, BlurIntensity, CropRect,
+    CropRectF, EffectsScratch, Lut3D, LutPreset, MatteSmoother, OneEuroFilter, SegFailurePolicy,
+    LUT_3D_SIZE,
 };
 pub use face_detect::{detect_face, detect_face_rotated, FaceDetector, FaceRect, MAX_CANDIDATES};
 pub use gesture::{
     detect_gesture, detect_gesture_with_dt, GestureDetector, GestureEvent, GestureMode,
-    HandGesture, DEFAULT_COOLDOWN_MS, DEFAULT_DEBOUNCE_MS,
+    GesturePrototypeBank, GesturePrototypeEntry, HandGesture, DEFAULT_COOLDOWN_MS,
+    DEFAULT_DEBOUNCE_MS, GESTURE_FEATURE_DIM, MAX_GESTURE_PROTOTYPES,
 };
 pub use ml_vision::{
-    discover_model_file, discover_ort_dylib, AsyncVisionPipeline, GestureResult, LocalVisionEngine,
-    MlBackendStatus, SegmentationMatte, VisionConfig, VisionSnapshot, FALLBACK_OVAL_BOKEH_LABEL,
-    MATTE_BYTES, MATTE_HEIGHT, MATTE_WIDTH, SEGMENTATION_MATTE_ACTIVE_LABEL, VISION_MAILBOX_HEIGHT,
-    VISION_MAILBOX_WIDTH,
+    discover_model_file, discover_ort_dylib, AsyncVisionPipeline, FaceLandmarks5, GestureResult,
+    LocalVisionEngine, MlBackendStatus, SegmentationMatte, VisionComputeMode, VisionConfig,
+    VisionSnapshot, FALLBACK_OVAL_BOKEH_LABEL, MATTE_BYTES, MATTE_HEIGHT, MATTE_WIDTH,
+    SEGMENTATION_MATTE_ACTIVE_LABEL, VISION_MAILBOX_HEIGHT, VISION_MAILBOX_WIDTH,
 };
 pub use sps::{parse_avc_dimensions, Dimensions};
 

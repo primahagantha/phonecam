@@ -730,7 +730,12 @@ impl Render for AppView {
                                 } else {
                                     (0, 0)
                                 };
-                                preview::portrait_aware_picture(image.clone(), frame_w, frame_h)
+                                preview::portrait_aware_picture_with_eco(
+                                    image.clone(),
+                                    frame_w,
+                                    frame_h,
+                                    self.state.settings.preview_eco_mode,
+                                )
                             }
                             None => preview::preview_waiting_card_with_focus(
                                 self.state.device_name().as_deref(),

@@ -3,21 +3,21 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PhoneCam v1.6.0: Open-Source 1080p60 &amp; 4K30 Android Webcam for Windows 10/11</title>
-  <meta name="description" content="Use your Android phone as a native 1080p60 or 4K30 PC webcam over USB or Wi-Fi. Single native Rust + GPUI binary with TLS 1.3 security, Audio PTS A/V sync, 3D .cube LUTs, OLED Blackout, open-source C++17 user-mode virtual cameras for Windows 10/11, and zero telemetry." />
-  <meta name="keywords" content="PhoneCam, Android webcam, open-source webcam, 1080p60 webcam, 4K30 webcam, Windows 11 Media Foundation virtual camera, Windows 10 DirectShow virtual camera, Rust GPUI, TLS 1.3 webcam, DroidCam alternative, Microsoft Phone Link alternative, 3D cube LUT webcam" />
+  <title>PhoneCam: Free Open-Source 1080p60 &amp; 4K30 Android Webcam for Windows 10/11</title>
+  <meta name="description" content="Use your Android phone as a low-latency 1080p60 or 4K30 PC webcam over USB ADB or Wi-Fi. Single native Rust + GPUI binary with TLS 1.3 security, DPAPI secrets, Audio PTS A/V sync, 3D .cube LUTs, local virtual backgrounds, 2D landmark AR, OLED Blackout, open-source C++17 Windows 10/11 user-mode virtual cameras, and zero telemetry." />
+  <meta name="keywords" content="PhoneCam, Android webcam, open-source webcam, 1080p60 webcam, 4K30 webcam, Windows 11 Media Foundation virtual camera, Windows 10 DirectShow virtual camera, Rust GPUI, TLS 1.3 webcam, DroidCam alternative, Iriun alternative, Camo alternative, Microsoft Phone Link alternative, 3D cube LUT webcam, chroma key virtual camera" />
   <meta name="robots" content="index, follow" />
   <link rel="canonical" href="https://primahagantha.github.io/phonecam/" />
   <meta property="og:site_name" content="PhoneCam" />
-  <meta property="og:title" content="PhoneCam v1.6.0 — Open-Source 1080p60 &amp; 4K30 Android Webcam" />
-  <meta property="og:description" content="Single native Rust + GPUI binary with TLS 1.3 transport, Audio PTS A/V sync, 3D .cube LUTs, OLED Blackout, and open-source C++17 Windows 10/11 user-mode virtual cameras. Zero watermarks, zero telemetry." />
+  <meta property="og:title" content="PhoneCam — Free Open-Source 1080p60 &amp; 4K30 Android Webcam" />
+  <meta property="og:description" content="Single native Rust + GPUI binary with TLS 1.3 transport, Audio PTS A/V sync, 3D .cube LUTs, local virtual backgrounds, OLED Blackout, and open-source C++17 Windows 10/11 user-mode virtual cameras. Zero watermarks, zero telemetry." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://primahagantha.github.io/phonecam/" />
   <meta property="og:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
   <meta property="og:image:alt" content="PhoneCam Desktop GPUI interface and Android Camera2 companion app" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="PhoneCam v1.6.0 — Open-Source 1080p60 &amp; 4K30 Android Webcam" />
-  <meta name="twitter:description" content="Turn your Android phone into a 1080p60/4K30 Windows 10/11 webcam over USB or Wi-Fi. TLS 1.3 encrypted, 3D .cube LUTs, zero telemetry." />
+  <meta name="twitter:title" content="PhoneCam — Open-Source 1080p60 &amp; 4K30 Android Webcam" />
+  <meta name="twitter:description" content="Turn your Android phone into a 1080p60/4K30 Windows 10/11 webcam over USB or Wi-Fi. TLS 1.3 encrypted, 3D .cube LUTs, local Labs FX, zero telemetry." />
   <meta name="twitter:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
   <meta name="theme-color" content="#080B10" />
   <script type="application/ld+json">
@@ -26,7 +26,7 @@
     "@type": "SoftwareApplication",
     "name": "PhoneCam",
     "alternateName": "PhoneCam Big Score",
-    "softwareVersion": "1.6.0",
+    "softwareVersion": "1.6.1",
     "operatingSystem": "Windows 10, Windows 11, Android 8.0+, Linux (Experimental)",
     "applicationCategory": "MultimediaApplication",
     "license": "https://opensource.org/licenses/MIT",
@@ -40,11 +40,12 @@
       "priceCurrency": "USD"
     },
     "featureList": [
-      "Up to 1080p60 and 4K30 video over USB ADB or LAN Wi-Fi",
-      "TLS 1.3 transport encryption with QR certificate fingerprint pinning",
-      "Open-source Windows 11 Media Foundation and Windows 10 DirectShow user-mode virtual cameras",
-      "17x17x17 tetrahedral 3D .cube Color LUTs and Camera2 manual controls",
-      "Timestamped 48 kHz PCM audio with 16-segment LED VU meter and WinMM waveOut routing",
+      "Up to 1080p60 and 4K30 video over USB ADB or LAN Wi-Fi via single in-process openh264 CPU decode",
+      "TLS 1.3 transport encryption with QR certificate fingerprint pinning and DPAPI device secrets",
+      "Open-source Windows 11 Media Foundation and Windows 10 DirectShow user-mode virtual cameras (opaque NV12)",
+      "17x17x17 tetrahedral 3D .cube Color LUTs, Camera2 manual controls, and 0-nit OLED Blackout",
+      "Opt-in local Labs FX: One-Euro Auto-Framing, Virtual Background (Blur/Solid/ChromaKey/Image), 5-landmark 2D AR overlays, and Pure-Rust/ONNX CPU/DirectML compute modes",
+      "Timestamped 48 kHz PCM audio (20-byte PCMA PTS) with 16-segment LED VU meter and WinMM waveOut routing",
       "Zero telemetry, zero watermarks, and 100% offline-first operation"
     ]
   }
@@ -79,7 +80,7 @@
       <div class="header-actions">
         <a href="#download" class="version-badge" id="nav-version-badge" title="View latest release details">
           <span class="tally-dot" aria-hidden="true"></span>
-          <span class="mono" id="nav-version-text">v1.6.0</span>
+          <span class="mono" id="nav-version-text">v1.6.1</span>
         </a>
         <a class="btn btn-secondary btn-sm" href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">
           <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
@@ -202,8 +203,8 @@
             </p>
             <dl class="spec-list">
               <div class="spec-row">
-                <dt>Desktop binary (v1.6.0)</dt>
-                <dd class="mono">12.27 MB phonecam.exe + 51.7 KB VCam DLLs</dd>
+                <dt>Desktop binary (v1.6.1)</dt>
+                <dd class="mono">13.00 MB phonecam.exe + 51.7 KB VCam DLLs</dd>
               </div>
               <div class="spec-row">
                 <dt>1080p NV12+BGRA (--release)</dt>
@@ -264,10 +265,10 @@
               <svg class="pillar-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                 <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
               </svg>
-              <h3>Local Cryptographic Auth &amp; PCM Audio</h3>
+              <h3>TLS 1.3 Security &amp; Local Studio Labs</h3>
             </div>
             <p>
-              Works on air-gapped LANs or USB with zero cloud endpoints. First pairing uses a 128-bit single-use QR token (5-minute TTL) with certificate fingerprint pinning over TLS 1.3, DPAPI-protected local device secrets, and monotonic <code>u64</code> replay nonces, alongside timestamped 48 kHz PCM audio and A/V skew compensation.
+              Works offline on USB or LAN with TLS 1.3 certificate pinning, DPAPI-encrypted secrets, and monotonic <code>u64</code> replay nonces, plus timestamped 20-byte <code>PCMA</code> audio sync. Opt-in Labs add <code>Pure-Rust</code> / <code>ONNX CPU</code> / <code>DirectML</code> modes, <code>Eco Preview</code>, opaque NV12 virtual backgrounds (Blur, Studio Dark, Green Key, Image) with Privacy-Safe slate fallback, 5-landmark 2D AR overlays, and Personal Gesture Calibration.
             </p>
           </article>
         </div>
@@ -276,7 +277,7 @@
           <div class="android-callout-copy">
             <h3>Android Companion Built for Landscape &amp; Portrait</h3>
             <p>
-              Written in Kotlin + Jetpack Compose with a Rust JNI core (<code>arm64-v8a</code>, <code>armeabi-v7a</code>, <code>x86_64</code>). Probes hardware <code>StreamConfigurationMap</code> capabilities per lens, selects constrained high-speed 60 FPS ranges when supported, and runs unobstructed in portrait or landscape.
+              Written in Kotlin + Jetpack Compose with a Rust JNI core (<code>arm64-v8a</code>, <code>armeabi-v7a</code>, <code>x86_64</code>). Probes hardware <code>StreamConfigurationMap</code> capabilities per lens, selects constrained high-speed 60 FPS ranges when supported (locking Pro controls when the device HAL requires constrained mode), and runs inside a Foreground Service (<code>camera|microphone</code>) with <code>PowerManager</code> thermal protection.
             </p>
           </div>
           <figure class="android-figure">
@@ -298,7 +299,7 @@
         <div class="section-head reveal-item">
           <h2 class="section-title">Interactive Studio Lab</h2>
           <p class="section-sub">
-            Test PhoneCam's decoupled resolution and frame rate rules, 17x17x17 tetrahedral 3D <code>.cube</code> LUT presets, One-Euro Auto-Framing crop, and 0.5-second <code>CoreThree</code> hand gestures directly in your browser.
+            Preview PhoneCam's decoupled resolution and frame rate rules, 17x17x17 tetrahedral 3D <code>.cube</code> LUT presets, One-Euro Auto-Framing crop, and 0.5-second <code>CoreThree</code> hand gestures. All Labs effects (including virtual backgrounds, 2D landmark AR, and gestures) are opt-in and off by default.
           </p>
         </div>
 
@@ -625,30 +626,30 @@
             <thead>
               <tr>
                 <th scope="col">Dimension</th>
-                <th scope="col" class="col-phonecam">PhoneCam (v1.6.0)</th>
+                <th scope="col" class="col-phonecam">PhoneCam</th>
                 <th scope="col">Microsoft Phone Link</th>
               </tr>
             </thead>
             <tbody>
               <tr>
                 <th scope="row">Native Windows Continuity</th>
-                <td class="col-phonecam">Webcam &amp; audio only (no SMS, calls, or notifications)</td>
-                <td><strong>Built-in SMS, notifications, calls, photo sync &amp; Win11 camera bridge</strong></td>
+                <td class="col-phonecam">Webcam &amp; audio only (no SMS, calls, notifications, or screen mirroring)</td>
+                <td><strong>Built-in SMS, notifications, calls, photo sync, screen mirroring (supported phones) &amp; Win11 camera bridge</strong></td>
               </tr>
               <tr>
-                <th scope="row">Driver / Setup Footprint</th>
-                <td class="col-phonecam">User-mode DirectShow (Win10) &amp; Media Foundation (Win11) DLLs</td>
-                <td><strong>Zero extra driver install</strong> on supported Win11 / Samsung / Android builds</td>
+                <th scope="row">Driver &amp; Store Trust</th>
+                <td class="col-phonecam">User-mode DirectShow (Win10) &amp; Media Foundation (Win11) DLLs (unsigned GitHub Releases; SHA-256 verified)</td>
+                <td><strong>Signed Microsoft Store app; zero extra driver install</strong> on supported Win11 / Samsung / Android builds</td>
               </tr>
               <tr>
                 <th scope="row">Account &amp; Air-Gapped Privacy</th>
-                <td class="col-phonecam"><strong>100% FOSS, offline-first, TLS 1.3 over USB/LAN, zero telemetry</strong></td>
+                <td class="col-phonecam"><strong>100% FOSS, offline-first, TLS 1.3 over USB/LAN + DPAPI secrets, zero telemetry</strong></td>
                 <td>Requires Microsoft account &amp; cloud-linked services; no air-gapped USB/LAN mode</td>
               </tr>
               <tr>
                 <th scope="row">Pro Camera2 &amp; Studio FX</th>
-                <td class="col-phonecam"><strong>Manual WB, EV, Focus, 60fps unlock, 3D .cube LUTs, Auto-Frame, Bokeh, Gestures</strong></td>
-                <td>Basic auto webcam stream; no manual Camera2, LUTs, or vision effects</td>
+                <td class="col-phonecam"><strong>Manual WB, EV, Focus, 60fps unlock, 3D .cube LUTs, Auto-Frame, Virtual Background (opaque NV12 / ChromaKey), 2D landmark AR, Hand Gestures</strong></td>
+                <td>Basic auto-exposure webcam stream; no manual Camera2, LUTs, or vision effects</td>
               </tr>
               <tr>
                 <th scope="row">OS &amp; Device Compatibility</th>
@@ -656,9 +657,9 @@
                 <td>Camera bridge limited to Windows 11 + specific Link to Windows builds</td>
               </tr>
               <tr>
-                <th scope="row">Audio Microphone Routing</th>
-                <td class="col-phonecam">48 kHz PCM + VU meter + WinMM <code>waveOut</code> (uses VB-Cable for virtual mic)</td>
-                <td>System call audio integration</td>
+                <th scope="row">CPU Decode &amp; Audio Routing</th>
+                <td class="col-phonecam"><code>openh264</code> CPU decode (4K30/Bokeh use more CPU; Eco Preview available); 48 kHz PCM + WinMM <code>waveOut</code> (uses VB-Cable for virtual mic)</td>
+                <td>OS-managed video bridge &amp; system call audio integration</td>
               </tr>
             </tbody>
           </table>
@@ -689,9 +690,16 @@
             </details>
 
             <details class="faq-item">
+              <summary>Does PhoneCam use hardware H.264 decode, or export alpha transparency?</summary>
+              <p>
+                H.264 decoding currently runs on CPU via <code>openh264</code> (<code>D3D11VA</code> is capability-probe-only), and the Windows Virtual Camera publishes <strong>opaque NV12</strong> frames with no alpha transparency channel—use the <em>Green Key</em> background mode if you want downstream chroma keying in OBS Studio. Low-end PCs can switch AI compute to <code>Pure-Rust (0% GPU)</code> or <code>ONNX CPU</code> and enable <code>Eco Preview</code> (<code>&lt;=960p @ 30fps</code> window preview while VCam stays native).
+              </p>
+            </details>
+
+            <details class="faq-item">
               <summary>Does PhoneCam send video, audio, or telemetry to any cloud server?</summary>
               <p>
-                Never. Decoding, 3D LUT grading, auto-framing, portrait blur, and virtual camera streaming execute locally on your PC and phone. Even the GitHub update check only queries <code>api.github.com</code> when you explicitly click Check for Updates.
+                Never. Decoding, 3D LUT grading, auto-framing, virtual backgrounds, 2D landmark AR overlays, and virtual camera streaming execute locally on your PC and phone. Even the GitHub update check only queries <code>api.github.com</code> when you explicitly click Check for Updates.
               </p>
             </details>
           </div>
@@ -843,7 +851,7 @@
               </p>
             </div>
             <div class="release-status-wrap">
-              <span class="mono release-tag-pill" id="dl-release-tag">v1.6.0</span>
+              <span class="mono release-tag-pill" id="dl-release-tag">v1.6.1</span>
               <button type="button" class="btn-outline-sm" id="dl-refresh-btn">Refresh Release</button>
             </div>
           </div>
@@ -882,13 +890,13 @@
 
             <div class="release-notes-box" id="release-notes-box">
               <div class="release-notes-head">
-                <strong id="release-notes-title">Release v1.6.0 ("Big Score") Highlights</strong>
+                <strong id="release-notes-title">Release v1.6.1 ("Big Score v1") Highlights</strong>
                 <span class="mono" id="release-notes-date">Latest GitHub Release</span>
               </div>
               <ul class="release-notes-list" id="release-notes-list">
-                <li>TLS 1.3 transport encryption on TCP <code>48721</code> with QR certificate fingerprint pinning and DPAPI-protected desktop device secrets.</li>
-                <li>Audio PTS framing and adaptive A/V sync buffer alongside Media Foundation 3.0s local staleness fail-safe and hardened 68-byte seqlock resizing.</li>
-                <li>Streamlined Studio UI surfacing 3D <code>.cube</code> LUT presets, audio controls, and post-pair OBS/Zoom verification.</li>
+                <li>Virtual background modes (Studio Dark, Green Key, custom Image) with a PrivacySafe segmentation failure policy, plus 2D landmark AR overlays and Studio Vignette.</li>
+                <li>Personal hand-gesture calibration with on-device prototype matching, multi-face group framing, and an ONNX optimization-level crash fix.</li>
+                <li>Low-end polish: selectable vision compute modes, vision FPS caps, and an Eco Preview mode that keeps the virtual camera at full resolution.</li>
               </ul>
             </div>
           </div>

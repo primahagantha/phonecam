@@ -1,14 +1,7 @@
 # One decode, two outputs: the PhoneCam framebus, honestly
 
-> **Draft engineering write-up for later publication by the maintainer**
-> (target audiences: r/rust, Show HN). This document was prepared as a
-> draft only. It does not announce anything new, and it deliberately
-> separates what is measured today from what is still a plan.
-> Every measured number below carries its source: a repository
-> document, a build/probe report recorded on the project board, or a
-> release-asset listing quoted in the README. Anything not measured
-> is labelled *"not yet measured automatically"* rather than filled
-> in with a plausible-sounding estimate.
+> **Historical Draft Snapshot (v1.5.x Architecture & Pre-Release Plan):**
+> This write-up was authored during the v1.5.x stabilization cycle (target audiences: r/rust, Show HN). For current **v1.6.0+ live hardware, release-profile, CPU/RAM, and synthetic vision benchmarks**, see [`docs/benchmarks.md`](benchmarks.md) and [`README.md`](../README.md). Any measurement labelled *"not yet measured automatically"* below reflects the v1.5.x baseline prior to v1.6.0 QA; physical 240 fps dual-clock stopwatch glass-to-glass latency remains unmeasured.
 
 PhoneCam turns an Android phone into a Windows webcam. The phone
 encodes H.264 with its hardware `MediaCodec`; a single native Rust

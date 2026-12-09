@@ -626,9 +626,13 @@ pub fn save_diagnostics_dialog(_hwnd: Option<isize>) -> SaveDialogResult {
     SaveDialogResult::Unavailable
 }
 
-/// Opens a native Windows file picker filtered to `*.cube` 3D LUT files.
 #[cfg(windows)]
-pub fn open_cube_lut_dialog(hwnd: Option<isize>) -> SaveDialogResult {
+fn open_file_dialog_with_filter(
+    hwnd: Option<isize>,
+    filter_spec: &str,
+    title_str: &str,
+    def_ext_str: &str,
+) -> SaveDialogResult {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows::core::{PCWSTR, PWSTR};
@@ -639,11 +643,9 @@ pub fn open_cube_lut_dialog(hwnd: Option<isize>) -> SaveDialogResult {
     };
 
     let mut file_buf = [0u16; 1024];
-    let filter: Vec<u16> = "3D LUT files (*.cube)\0*.cube\0All files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let title: Vec<u16> = "Load 3D .cube LUT\0".encode_utf16().collect();
-    let def_ext: Vec<u16> = "cube\0".encode_utf16().collect();
+    let filter: Vec<u16> = filter_spec.encode_utf16().collect();
+    let title: Vec<u16> = title_str.encode_utf16().collect();
+    let def_ext: Vec<u16> = def_ext_str.encode_utf16().collect();
 
     let owner = hwnd
         .filter(|h| *h != 0)
@@ -680,8 +682,35 @@ pub fn open_cube_lut_dialog(hwnd: Option<isize>) -> SaveDialogResult {
     }
 }
 
+/// Opens a native Windows file picker filtered to `*.cube` 3D LUT files.
+#[cfg(windows)]
+pub fn open_cube_lut_dialog(hwnd: Option<isize>) -> SaveDialogResult {
+    open_file_dialog_with_filter(
+        hwnd,
+        "3D LUT files (*.cube)\0*.cube\0All files (*.*)\0*.*\0\0",
+        "Load 3D .cube LUT\0",
+        "cube\0",
+    )
+}
+
+/// Opens a native Windows file picker filtered to PNG/JPEG/WebP background images.
+#[cfg(windows)]
+pub fn open_background_image_dialog(hwnd: Option<isize>) -> SaveDialogResult {
+    open_file_dialog_with_filter(
+        hwnd,
+        "Image files (*.png;*.jpg;*.jpeg;*.webp)\0*.png;*.jpg;*.jpeg;*.webp\0All files (*.*)\0*.*\0\0",
+        "Select Virtual Background Image\0",
+        "png\0",
+    )
+}
+
 #[cfg(not(windows))]
 pub fn open_cube_lut_dialog(_hwnd: Option<isize>) -> SaveDialogResult {
+    SaveDialogResult::Unavailable
+}
+
+#[cfg(not(windows))]
+pub fn open_background_image_dialog(_hwnd: Option<isize>) -> SaveDialogResult {
     SaveDialogResult::Unavailable
 }
 

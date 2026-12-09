@@ -702,6 +702,7 @@ fn apply_effect(
         SideEffect::SetFocus(distance) => runtime.set_focus(distance),
         SideEffect::SetLutFilter(preset) => runtime.set_lut_filter(preset),
         SideEffect::SetLutStrength(strength) => runtime.set_lut_strength(strength),
+        SideEffect::SetVignette(enabled) => runtime.set_vignette(enabled),
         SideEffect::LoadCustomLut => match tray::open_cube_lut_dialog(hwnd) {
             tray::SaveDialogResult::Selected(path) => match runtime.load_custom_lut(&path) {
                 Ok(name) => {
@@ -738,6 +739,41 @@ fn apply_effect(
         SideEffect::SetPortraitBlur(enabled, intensity) => {
             runtime.set_portrait_blur(enabled, intensity)
         }
+        SideEffect::SetBackgroundMode(mode) => runtime.set_background_mode(mode),
+        SideEffect::SetSegFailurePolicy(policy) => runtime.set_seg_failure_policy(policy),
+        SideEffect::LoadBackgroundImage => match tray::open_background_image_dialog(hwnd) {
+            tray::SaveDialogResult::Selected(path) => match runtime.load_background_image(&path) {
+                Ok(name) => {
+                    runtime.state.lock().set_toast(
+                        format!("Loaded background: {name}"),
+                        Timing::TOAST_MS as i64,
+                    );
+                    runtime.bump_state_version();
+                }
+                Err(err) => {
+                    runtime.log_error(
+                        "bg_image_failed",
+                        &format!("Could not load background image: {err}"),
+                    );
+                }
+            },
+            tray::SaveDialogResult::Cancelled => {}
+            tray::SaveDialogResult::Unavailable => {
+                runtime.state.lock().set_toast(
+                    "File picker is unavailable on this platform",
+                    Timing::TOAST_MS as i64,
+                );
+                runtime.bump_state_version();
+            }
+        },
+        SideEffect::ClearBackgroundImage => {
+            runtime.clear_background_image();
+            runtime
+                .state
+                .lock()
+                .set_toast("Cleared background image", Timing::TOAST_MS as i64);
+            runtime.bump_state_version();
+        }
         SideEffect::SetAutoFraming(enabled) => runtime.set_auto_framing(enabled),
         SideEffect::ResetAutoFraming => {
             runtime.reset_auto_framing();
@@ -751,6 +787,14 @@ fn apply_effect(
         SideEffect::SetShowZebraClipping(enabled) => runtime.set_show_zebra_clipping(enabled),
         SideEffect::SetFramingPreset(preset) => runtime.apply_framing_preset(preset),
         SideEffect::SetHandGestures(enabled) => runtime.set_hand_gestures(enabled),
+        SideEffect::SetGestureMode(mode) => runtime.set_gesture_mode(mode),
+        SideEffect::StartGestureCalibration(gesture) => runtime.start_gesture_calibration(gesture),
+        SideEffect::ClearGestureCalibration(gesture) => runtime.clear_gesture_calibration(gesture),
+        SideEffect::SetArOverlayMode(mode) => runtime.set_ar_overlay_mode(mode),
+        SideEffect::SetGroupFraming(enabled) => runtime.set_group_framing(enabled),
+        SideEffect::SetVisionComputeMode(mode) => runtime.set_vision_compute_mode(mode),
+        SideEffect::SetVisionMaxFps(fps) => runtime.set_vision_max_fps(fps),
+        SideEffect::SetPreviewEcoMode(enabled) => runtime.set_preview_eco_mode(enabled),
         SideEffect::SetAutoConnectUsb(enabled) => runtime.set_auto_connect_usb(enabled),
         SideEffect::SetMinimizeToTray(enabled) => runtime.set_minimize_to_tray(enabled),
         SideEffect::SetAudioStream(enabled) => {

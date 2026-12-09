@@ -7,7 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [1.6.1] - 2026-12-09 — "Big Score v1" Labs & Low-End Polish
+
+> **Status & Verification Summary:**
+> - **Desktop & Rust Workspace**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings); `phonecam-media` `99/99` (`1` ignored) + `vision_replay` `4/4`, `phonecam-ui` `160/160`, `phonecam-app` `145 lib + 4 bin + 19 E2E + 3 non-ignored live`, `phonecam-core` `81/81`, `phonecam-framebus` `32/32`, `phonecam-protocol` `42+3`, `phonecam-android-core` `12/12`; `target\release\phonecam.exe` = `13,628,928` B (`13.00 MiB`).
+> - **Android Build, Unit Tests, Lint & Release APKs**: `.\gradlew.bat test lint assembleRelease` PASS (`28` suites, `220` unit tests PASS, `0` lint errors); Release APKs: `app-universal-release.apk` (`3,993,658` B), `app-arm64-v8a-release.apk` (`2,676,038` B), `app-armeabi-v7a-release.apk` (`2,460,738` B), `app-x86_64-release.apk` (`2,666,200` B).
+> - **Live Hardware QA (`Xiaomi 2201117TG`, Android 13 / API 33, USB ADB TLS 1.3)**: `live_device_test` PASS (`54.38s`, `FrameState::Live`), `29.7 FPS` live parity (`decoded=221`, `quality=excellent`) across `LUT`, `Blur`/`Solid`/`ChromaKey` + `SegFailurePolicy::PrivacySafe` (`"Local AI (ONNX CPU)"`), `Auto-Framing` + `Group Framing`, `Hand Gestures` (`AllSix`/`CoreThree`), `2D-AR`, `Studio Vignette`, `Eco Preview` (`960×540`), `48 kHz` mono PCM audio (`sync_offset_ms = -37..-40 ms`), and UDP `48720` beacon (`tlsCertSha256`, `["tls1.3", "audio-pts-v1"]`).
+> - **Headless Testing Boundaries (`[UNABLE TO TEST HEADLESSLY]`)**: Non-loopback Wi-Fi LAN QR pairing/streaming, physical 60 fps AE hardware (test phone normal AE caps at 30 fps), interactive GPUI preview rendering / live Zoom/OBS/Teams VCam calls, and physical camera visual accuracy of hand gestures / 2D AR overlays.
+
+### Added
+- **Virtual Background Modes & Failure Policy (`phonecam-media::effects`, `phonecam-ui`, `phonecam-app`)**:
+  - Extended background processing (`BackgroundMode`) beyond `Blur` to support **Studio Dark** (`Solid(0x001E293B)`), **Green Key** (`ChromaKey(0x0000B140)` for downstream OBS/Zoom chroma keying), and cached custom **Image** (`BackgroundMode::Image`) backdrops using the `256×144` selfie segmentation matte. All Virtual Camera outputs remain **opaque NV12** (no alpha transparency channel exported).
+  - Added `SegFailurePolicy` (`Convenience` default vs `PrivacySafe` solid `#18181B` slate when real segmentation is missing/stale).
+- **Personal Hand Gesture Calibration (`GesturePrototypeBank` in `phonecam-media::gesture`, `settings.rs`, `panels.rs`)**:
+  - Added bounded (`MAX_GESTURE_PROTOTYPES = 96`, `GESTURE_FEATURE_DIM = 22`) L2-normalized personal prototype calibration persisted locally in `%APPDATA%\PhoneCam\gesture_prototypes.json`, evaluated with zero-allocation cosine matching (`MIN_PROTOTYPE_COSINE = 0.88`, `MIN_PROTOTYPE_MARGIN = 0.05`) via `+Palm`, `+V-Sign`, `+Shaka`, and `Reset` controls.
+  - Surfaced **Gesture Mode** (`CoreThree` default vs `AllSix`) directly in the Labs UI (`set_gesture_mode`).
+- **2D Landmark-Anchored AR Overlays & Studio Vignette (`ArOverlayMode`, `apply_studio_vignette`)**:
+  - Added `ArOverlayMode` (`Off` default, `StudioGlasses`, `PrivacyVisor`, `FramingBadge`) rendering zero-allocation 2D SDF overlays anchored to YuNet's 5 facial landmarks (`FaceLandmarks5` — 2D landmark overlays, not a 3D face mesh; hides automatically when landmarks are absent).
+  - Added optional **Studio Vignette** (`vignette_enabled = false` default, `apply_studio_vignette`) and **Multi-Face Group Framing** (`group_framing = false` default).
+- **Low-End Compute & Eco Preview Controls (`VisionComputeMode`, `preview_eco_mode`)**:
+  - Added `VisionComputeMode` (`PureRustOnly` 0% GPU / zero ONNX, `CpuOnly` ONNX CPU default with bounded `intra=2`/`inter=1` threads, `AutoDirectMl` Windows DX12 GPU/NPU) and `vision_max_fps` (`15` Light vs `30` Smooth).
+  - Added `preview_eco_mode` (`false` default) to cap GPUI window preview uploads to `<=960px` at `<=30 fps` while keeping Virtual Camera output at full native resolution and frame rate.
+- **Documentation & Storyboard**:
+  - Added [`docs/motion-ad-script.md`](docs/motion-ad-script.md) storyboard/script and updated `docs/v1.6.1-plan.md`, `docs/pro-features.md`, `docs/platform-support.md`, `docs/benchmarks.md`, `README.md`, and `website/index.html`.
+
+### Fixed
+- **ONNX Runtime Optimization Level Crash (`phonecam-media::ml_vision`)**:
+  - Replaced unconditional `GraphOptimizationLevel::Level3` (`ORT_ENABLE_LAYOUT = 3`, which failed with `"graph_optimization_level is not valid"` on ONNX Runtime 1.20.x DirectML/CPU) with `commit_with_opt_fallback` (`All`, `Level2`, `Level1`, `Disable`), plus YuNet `int8bq`/`int8` and Selfie Segmentation `int8` discovery and bilinear matte resampling.
+- **Pure-Rust Face Detector, Gesture & Bokeh Hardening (`face_detect.rs`, `gesture.rs`, `effects.rs`, `runtime.rs`)**:
+  - Fixed zero-contrast featureless wall false positives in `FaceDetector` via a mandatory eye-band Haar gate (`beige_wall_conf = None`), widened YCbCr/YCgCr cool-LED/deep-skin masks, and added neck-constriction cropping.
+  - Added 4-direction border-aware Chamfer + wrist-axis forearm severing for side-entering hands (`side_palm_class = OpenPalm`), smooth continuous contour features, temporal hold grace hysteresis, and fixed `ThumbsUp`/`OpenPalm` dispatch in `runtime.rs`.
+  - Upgraded `apply_background_effect_with_matte` with Chroma+Luma joint-bilateral edge refinement, rotation/freshness-gated `MatteSmoother::smooth_with_gate` (including `180°` reset), torso-aware oval fallback, responsive `OneEuroFilter` zoom settling, and `zoom_override` reset after `LOST_FACE_RETURN_MS`.
 
 ---
 

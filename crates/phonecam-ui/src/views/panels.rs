@@ -2517,6 +2517,12 @@ fn hand_gesture_guide_card_with_ui(
     mut focus: Option<&mut FocusContext<'_>>,
 ) -> AnyElement {
     let gestures_enabled = state.settings.hand_gestures;
+    let is_all_six = state.settings.gesture_mode == phonecam_media::GestureMode::AllSix;
+    let mode_label = if is_all_six {
+        "Active (6 poses)"
+    } else {
+        "Active (3 poses)"
+    };
 
     let active_status_chip = if gestures_enabled {
         if let Some(gesture) = state.active_gesture {
@@ -2524,10 +2530,13 @@ fn hand_gesture_guide_card_with_ui(
                 phonecam_media::HandGesture::OpenPalm => chip("Open Palm detected", Tone::Ok),
                 phonecam_media::HandGesture::PeaceV => chip("V-Sign detected", Tone::Ok),
                 phonecam_media::HandGesture::ShakaCall => chip("Shaka detected", Tone::Ok),
-                _ => chip("Active (3 poses)", Tone::Ok),
+                phonecam_media::HandGesture::IndexPoint => chip("Index detected", Tone::Ok),
+                phonecam_media::HandGesture::PinchOk => chip("Pinch detected", Tone::Ok),
+                phonecam_media::HandGesture::ThumbsUp => chip("Thumbs Up detected", Tone::Ok),
+                phonecam_media::HandGesture::None => chip(mode_label, Tone::Ok),
             }
         } else {
-            chip("Active (3 poses)", Tone::Ok)
+            chip(mode_label, Tone::Ok)
         }
     } else {
         chip("Experimental", Tone::Neutral)
@@ -2537,7 +2546,11 @@ fn hand_gesture_guide_card_with_ui(
         .id("labs-hand-gestures")
         .focus_with(focus.as_deref_mut(), "labs-hand-gestures")
         .detail(Some(if gestures_enabled {
-            "Hold 0.5s · 1.5s cooldown · Palm Lock | V-Sign 2.0x | Shaka Reset"
+            if is_all_six {
+                "Hold 0.5s · Re-arms on release · All 6 poses"
+            } else {
+                "Hold 0.5s · Re-arms on release · Palm Lock | V-Sign 2.0x | Shaka Reset"
+            }
         } else {
             "Off · Hold a clear pose for 0.5s when enabled"
         }))
@@ -2618,6 +2631,133 @@ fn hand_gesture_guide_card_with_ui(
                 .min_w(px(0.0))
                 .flex()
                 .flex_row()
+                .flex_wrap()
+                .gap(px(Space::XS))
+                .child(pill_button_compact(
+                    "gesture-mode-core3",
+                    "Core 3 (Reliable)",
+                    !is_all_six,
+                    false,
+                    focus.as_deref_mut(),
+                    move |_window, _cx| {
+                        push_effect(SideEffect::SetGestureMode(
+                            phonecam_media::GestureMode::CoreThree,
+                        ))
+                    },
+                ))
+                .child(pill_button_compact(
+                    "gesture-mode-all6",
+                    "All 6 (Pro)",
+                    is_all_six,
+                    false,
+                    focus.as_deref_mut(),
+                    move |_window, _cx| {
+                        push_effect(SideEffect::SetGestureMode(
+                            phonecam_media::GestureMode::AllSix,
+                        ))
+                    },
+                )),
+        )
+        .child({
+            let counts = state.prototype_counts;
+            let total_saved = counts.iter().copied().sum::<u16>();
+            let calibrating = state.calibrating_gesture;
+            let mut row = div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(Space::XS))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(Space::SM))
+                        .child(
+                            div()
+                                .font(Fonts::sans())
+                                .text_size(px(Type::XS))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(Text::BODY)
+                                .child("Personal Calibration"),
+                        )
+                        .child(if let Some(cal_g) = calibrating {
+                            chip(format!("Recording {:?}...", cal_g), Tone::Accent)
+                        } else if total_saved > 0 {
+                            chip(format!("{total_saved} samples saved"), Tone::Ok)
+                        } else {
+                            chip("Default weights", Tone::Neutral)
+                        }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(Space::XS))
+                        .child(pill_button_compact(
+                            "calibrate-palm",
+                            format!("+Palm ({})", counts[0]),
+                            calibrating == Some(phonecam_media::HandGesture::OpenPalm),
+                            calibrating.is_some(),
+                            focus.as_deref_mut(),
+                            move |_window, _cx| {
+                                push_effect(SideEffect::StartGestureCalibration(
+                                    phonecam_media::HandGesture::OpenPalm,
+                                ))
+                            },
+                        ))
+                        .child(pill_button_compact(
+                            "calibrate-peace",
+                            format!("+V-Sign ({})", counts[1]),
+                            calibrating == Some(phonecam_media::HandGesture::PeaceV),
+                            calibrating.is_some(),
+                            focus.as_deref_mut(),
+                            move |_window, _cx| {
+                                push_effect(SideEffect::StartGestureCalibration(
+                                    phonecam_media::HandGesture::PeaceV,
+                                ))
+                            },
+                        ))
+                        .child(pill_button_compact(
+                            "calibrate-shaka",
+                            format!("+Shaka ({})", counts[2]),
+                            calibrating == Some(phonecam_media::HandGesture::ShakaCall),
+                            calibrating.is_some(),
+                            focus.as_deref_mut(),
+                            move |_window, _cx| {
+                                push_effect(SideEffect::StartGestureCalibration(
+                                    phonecam_media::HandGesture::ShakaCall,
+                                ))
+                            },
+                        ))
+                        .children((total_saved > 0).then(|| {
+                            Button::ghost("Reset").id("calibrate-clear-all").on_click(
+                                |_window, _cx| {
+                                    push_effect(SideEffect::ClearGestureCalibration(None))
+                                },
+                            )
+                        })),
+                );
+            if calibrating.is_some() {
+                row = row.child(prose(
+                    "Hold the selected hand pose in front of the camera for 1 second...",
+                ));
+            }
+            row
+        })
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
                 .items_center()
                 .justify_between()
                 .gap(px(Space::SM))
@@ -2629,7 +2769,11 @@ fn hand_gesture_guide_card_with_ui(
                         .text_size(px(Type::XS))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(Text::BODY)
-                        .child("Supported gestures (3)"),
+                        .child(if is_all_six {
+                            "Supported gestures (6)"
+                        } else {
+                            "Supported gestures (3)"
+                        }),
                 )
                 .child(
                     Button::ghost(if ref_expanded {
@@ -2791,7 +2935,11 @@ fn hand_gesture_guide_card_with_ui(
                     .children(gesture_cards),
             )
             .child(prose(
-                "Tips: Use good front lighting, stay 0.4-1.2m from the camera, and keep your hand clear of your face.",
+                if is_all_six {
+                    "All 6 mode also enables Index Point (1.5x zoom), Pinch/OK (2.2x macro), and Thumbs Up (1.0x/2.0x toggle). Tips: Use good front lighting, stay 0.4-1.2m from the camera, and release each pose before repeating."
+                } else {
+                    "Tips: Use good front lighting, stay 0.4-1.2m from the camera, keep your hand clear of your face, and release each pose before triggering again."
+                },
             ));
     }
 
@@ -3928,6 +4076,16 @@ pub fn capture_panel_with_ui(
                     }),
             )
             .child(lut_actions)
+            .child(
+                Toggle::new("Studio Vignette", state.settings.vignette_enabled)
+                    .id("lut-studio-vignette")
+                    .focus_with(focus.as_deref_mut(), "lut-studio-vignette")
+                    .detail(Some("Subtle edge darkening around portrait frames"))
+                    .on_change(|enabled, _window, _cx| {
+                        push_effect(SideEffect::SetVignette(enabled))
+                    })
+                    .into_element(),
+            )
             .into_any_element(),
         Some("Applies 3D LUT color grading to both Preview & Virtual Camera.".into()),
     );
@@ -3938,6 +4096,7 @@ pub fn capture_panel_with_ui(
         state.settings.auto_framing,
         state.settings.hand_gestures,
         state.settings.portrait_blur,
+        state.settings.ar_overlay_mode != phonecam_media::ArOverlayMode::Off,
     ]
     .into_iter()
     .filter(|&x| x)
@@ -4015,16 +4174,19 @@ pub fn capture_panel_with_ui(
         let blur_enabled = state.settings.portrait_blur;
         let blur_intensity = state.settings.portrait_blur_intensity.clamp(0.1, 1.0);
         let blur_pct = (blur_intensity * 100.0).round() as u32;
+        let bg_mode = state.settings.background_mode;
+        let is_blur_mode = bg_mode == phonecam_media::BackgroundMode::Blur;
+        let bg_hint: SharedString = if !blur_enabled {
+            "Off".to_string()
+        } else if is_blur_mode {
+            format!("Blur {blur_pct}%")
+        } else {
+            bg_mode.label().to_string()
+        }
+        .into();
         let blur_element = crate::views::widgets::field(
-            "Portrait Bokeh",
-            Some(
-                if blur_enabled {
-                    format!("{blur_pct}%")
-                } else {
-                    "Off".to_string()
-                }
-                .into(),
-            ),
+            "Virtual Background & Bokeh",
+            Some(bg_hint),
             div()
                 .w_full()
                 .min_w(px(0.0))
@@ -4032,11 +4194,11 @@ pub fn capture_panel_with_ui(
                 .flex_col()
                 .gap(px(Space::SM))
                 .child(
-                    Toggle::new("Enable Portrait Bokeh Blur", blur_enabled)
+                    Toggle::new("Enable Background Effect", blur_enabled)
                         .id("labs-portrait-blur")
                         .focus_with(focus.as_deref_mut(), "labs-portrait-blur")
                         .detail(Some(if blur_enabled {
-                            "Applies to Preview & Virtual Camera"
+                            "Applies to Preview & Virtual Camera (opaque NV12)"
                         } else {
                             "Off"
                         }))
@@ -4046,9 +4208,94 @@ pub fn capture_panel_with_ui(
                         .into_element(),
                 )
                 .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(Space::XS))
+                        .child(pill_button_compact(
+                            "bg-mode-blur",
+                            "Blur",
+                            bg_mode == phonecam_media::BackgroundMode::Blur,
+                            false,
+                            focus.as_deref_mut(),
+                            move |_window, _cx| {
+                                push_effect(SideEffect::SetBackgroundMode(
+                                    phonecam_media::BackgroundMode::Blur,
+                                ))
+                            },
+                        ))
+                        .child(pill_button_compact(
+                            "bg-mode-solid",
+                            "Studio Dark",
+                            matches!(bg_mode, phonecam_media::BackgroundMode::Solid(_)),
+                            false,
+                            focus.as_deref_mut(),
+                            move |_window, _cx| {
+                                push_effect(SideEffect::SetBackgroundMode(
+                                    phonecam_media::BackgroundMode::Solid(0x001E293B),
+                                ))
+                            },
+                        ))
+                        .child(pill_button_compact(
+                            "bg-mode-chroma",
+                            "Green Key",
+                            matches!(bg_mode, phonecam_media::BackgroundMode::ChromaKey(_)),
+                            false,
+                            focus.as_deref_mut(),
+                            move |_window, _cx| {
+                                push_effect(SideEffect::SetBackgroundMode(
+                                    phonecam_media::BackgroundMode::ChromaKey(0x0000B140),
+                                ))
+                            },
+                        ))
+                        .child(pill_button_compact(
+                            "bg-mode-image",
+                            state
+                                .settings
+                                .background_image_name
+                                .clone()
+                                .unwrap_or_else(|| "Image...".to_string()),
+                            bg_mode == phonecam_media::BackgroundMode::Image,
+                            false,
+                            focus.as_deref_mut(),
+                            move |_window, _cx| push_effect(SideEffect::LoadBackgroundImage),
+                        )),
+                )
+                .children(state.settings.background_image_name.as_ref().map(|_| {
+                    div().flex().flex_row().gap(px(Space::XS)).child(
+                        Button::ghost("Clear Background Image")
+                            .id("clear-bg-image")
+                            .on_click(|_window, _cx| push_effect(SideEffect::ClearBackgroundImage)),
+                    )
+                }))
+                .child(
+                    Toggle::new(
+                        "Privacy-safe slate on matte fail",
+                        state.settings.seg_failure_policy
+                            == phonecam_media::SegFailurePolicy::PrivacySafe,
+                    )
+                    .id("labs-seg-privacy")
+                    .disabled(!blur_enabled)
+                    .focus_with(focus.as_deref_mut(), "labs-seg-privacy")
+                    .detail(Some(
+                        "Solid slate instead of camera fallback if AI matte is missing",
+                    ))
+                    .on_change(|privacy, _window, _cx| {
+                        push_effect(SideEffect::SetSegFailurePolicy(if privacy {
+                            phonecam_media::SegFailurePolicy::PrivacySafe
+                        } else {
+                            phonecam_media::SegFailurePolicy::Convenience
+                        }))
+                    })
+                    .into_element(),
+                )
+                .child(
                     Slider::new("slider-bokeh", blur_intensity, 0.10, 1.00)
                         .step(0.05)
-                        .disabled(!blur_enabled)
+                        .disabled(!blur_enabled || !is_blur_mode)
                         .focus_with(focus.as_deref_mut(), "slider-bokeh")
                         .on_change(|amt, _window, _cx| {
                             push_effect(SideEffect::SetPortraitBlur(true, amt))
@@ -4133,6 +4380,17 @@ pub fn capture_panel_with_ui(
                         }))
                         .on_change(|enabled, _window, _cx| {
                             push_effect(SideEffect::SetAutoFraming(enabled))
+                        })
+                        .into_element(),
+                )
+                .child(
+                    Toggle::new("Multi-Face Group Framing", state.settings.group_framing)
+                        .id("labs-group-framing")
+                        .disabled(!auto_framing_enabled)
+                        .focus_with(focus.as_deref_mut(), "labs-group-framing")
+                        .detail(Some("Expand framing to keep multiple people in shot"))
+                        .on_change(|enabled, _window, _cx| {
+                            push_effect(SideEffect::SetGroupFraming(enabled))
                         })
                         .into_element(),
                 )
@@ -4238,7 +4496,139 @@ pub fn capture_panel_with_ui(
             state,
             ui.gesture_ref_expanded,
             callbacks.on_toggle_gesture_ref.clone(),
-            focus,
+            focus.as_deref_mut(),
+        );
+
+        let compute_mode = state.settings.vision_compute_mode;
+        let vision_fps = state.settings.vision_max_fps;
+        let eco_preview = state.settings.preview_eco_mode;
+        let perf_element = crate::views::widgets::field(
+            "Low-End & GPU Controls",
+            Some(compute_mode.display_name().into()),
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(Space::SM))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(Space::XS))
+                        .child(pill_button_compact(
+                            "compute-pure-rust",
+                            "Pure-Rust (0% GPU)",
+                            compute_mode == phonecam_media::VisionComputeMode::PureRustOnly,
+                            false,
+                            focus.as_deref_mut(),
+                            move |_window, _cx| {
+                                push_effect(SideEffect::SetVisionComputeMode(
+                                    phonecam_media::VisionComputeMode::PureRustOnly,
+                                ))
+                            },
+                        ))
+                        .child(pill_button_compact(
+                            "compute-cpu",
+                            "ONNX CPU (0% GPU)",
+                            compute_mode == phonecam_media::VisionComputeMode::CpuOnly,
+                            false,
+                            focus.as_deref_mut(),
+                            move |_window, _cx| {
+                                push_effect(SideEffect::SetVisionComputeMode(
+                                    phonecam_media::VisionComputeMode::CpuOnly,
+                                ))
+                            },
+                        ))
+                        .child(pill_button_compact(
+                            "compute-dml",
+                            "DirectML GPU",
+                            compute_mode == phonecam_media::VisionComputeMode::AutoDirectMl,
+                            false,
+                            focus.as_deref_mut(),
+                            move |_window, _cx| {
+                                push_effect(SideEffect::SetVisionComputeMode(
+                                    phonecam_media::VisionComputeMode::AutoDirectMl,
+                                ))
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(Space::XS))
+                        .child(pill_button_compact(
+                            "vision-fps-15",
+                            "AI 15 fps (Light)",
+                            vision_fps <= 15,
+                            false,
+                            focus.as_deref_mut(),
+                            move |_window, _cx| push_effect(SideEffect::SetVisionMaxFps(15)),
+                        ))
+                        .child(pill_button_compact(
+                            "vision-fps-30",
+                            "AI 30 fps (Smooth)",
+                            vision_fps > 15,
+                            false,
+                            focus.as_deref_mut(),
+                            move |_window, _cx| push_effect(SideEffect::SetVisionMaxFps(30)),
+                        )),
+                )
+                .child(
+                    Toggle::new("Light GPU / Eco preview", eco_preview)
+                        .id("labs-preview-eco")
+                        .focus_with(focus.as_deref_mut(), "labs-preview-eco")
+                        .detail(Some("Caps window preview <=960p @ 30fps; Virtual Camera stays native"))
+                        .on_change(|enabled, _window, _cx| {
+                            push_effect(SideEffect::SetPreviewEcoMode(enabled))
+                        })
+                        .into_element(),
+                )
+                .into_any_element(),
+            Some("Turn off DirectML GPU or scale down preview while keeping full-res Virtual Camera output.".into()),
+        );
+
+        let ar_mode = state.settings.ar_overlay_mode;
+        let ar_element = crate::views::widgets::field(
+            "2D AR Overlays",
+            Some(ar_mode.display_name().into()),
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(Space::SM))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(Space::XS))
+                        .children(phonecam_media::ArOverlayMode::all().iter().map(|&mode| {
+                            let active = ar_mode == mode;
+                            pill_button_compact(
+                                format!("ar-overlay-{}", mode.display_name()),
+                                mode.display_name(),
+                                active,
+                                false,
+                                focus.as_deref_mut(),
+                                move |_window, _cx| {
+                                    push_effect(SideEffect::SetArOverlayMode(mode))
+                                },
+                            )
+                        })),
+                )
+                .into_any_element(),
+            Some("Anchored to 5 YuNet facial landmarks; hides automatically when landmarks are absent (ONNX CPU or DirectML recommended).".into()),
         );
 
         labs_children.push(prose(
@@ -4247,7 +4637,9 @@ pub fn capture_panel_with_ui(
         labs_children.push(auto_framing_element);
         labs_children.push(guides_element);
         labs_children.push(blur_element);
+        labs_children.push(ar_element);
         labs_children.push(hand_gestures_element);
+        labs_children.push(perf_element);
     } else {
         labs_children.push(prose(
             "Auto-Framing, Portrait Bokeh, and Hand Gestures (applies to Preview & Virtual Camera).",
@@ -6155,6 +6547,19 @@ fn preferences_panel_with_focus(
             }))
             .on_change(|enabled, _window, _cx| push_effect(SideEffect::SetPreviewEnabled(enabled)))
             .into_element(),
+        )
+        .child(
+            Toggle::new("Light GPU / Eco preview", state.settings.preview_eco_mode)
+                .id("prefs-preview-eco")
+                .disabled(!state.settings.preview_enabled)
+                .focus_with(focus.as_deref_mut(), "prefs-preview-eco")
+                .detail(Some(
+                    "Caps preview <=960p @ 30fps on low-end GPUs (VCam stays native)",
+                ))
+                .on_change(|enabled, _window, _cx| {
+                    push_effect(SideEffect::SetPreviewEcoMode(enabled))
+                })
+                .into_element(),
         )
         .child(
             Toggle::new(

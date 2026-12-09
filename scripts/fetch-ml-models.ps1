@@ -122,8 +122,9 @@ foreach ($item in $Artifacts) {
         Invoke-WebRequest -Uri $item.Url -OutFile $tmpFile -UseBasicParsing
         Assert-FileSha256 -Path $tmpFile -ExpectedSha256 $item.Sha256 -Label $item.File
         Move-Item -Path $tmpFile -Destination $dest -Force
+        Set-Content -Path "$dest.sha256" -Value ("{0}  {1}" -f $item.Sha256.ToLowerInvariant(), $item.File) -NoNewline
         $size = (Get-Item $dest).Length
-        Write-Host "    [OK] Staged $($item.File) ($size bytes, SHA-256 verified)"
+        Write-Host "    [OK] Staged $($item.File) ($size bytes, SHA-256 verified + .sha256 manifest)"
     }
     catch {
         Remove-Item -Path $tmpFile -Force -ErrorAction SilentlyContinue
@@ -160,8 +161,10 @@ if (-not $SkipOnnxRuntime) {
                 $zip.Dispose()
             }
 
+            $ortHash = (Get-FileHash -Path $ortDest -Algorithm SHA256).Hash.ToLowerInvariant()
+            Set-Content -Path "$ortDest.sha256" -Value ("{0}  {1}" -f $ortHash, $OrtPackage.OutputFile) -NoNewline
             $size = (Get-Item $ortDest).Length
-            Write-Host "    [OK] Extracted $($OrtPackage.OutputFile) ($size bytes, NuGet SHA-256 verified)"
+            Write-Host "    [OK] Extracted $($OrtPackage.OutputFile) ($size bytes, NuGet SHA-256 verified + .sha256 manifest)"
         }
         finally {
             Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue

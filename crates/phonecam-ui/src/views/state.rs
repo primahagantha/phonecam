@@ -359,10 +359,25 @@ pub struct Settings {
     pub lut_strength: f32,
     /// Display name of the loaded custom `.cube` 3D LUT, if any.
     pub custom_lut_name: Option<String>,
+    /// Subtle optical corner vignette filter (`false` by default).
+    pub vignette_enabled: bool,
     pub portrait_blur: bool,
     pub portrait_blur_intensity: f32,
+    pub background_mode: phonecam_media::BackgroundMode,
+    pub seg_failure_policy: phonecam_media::SegFailurePolicy,
+    pub background_image_name: Option<String>,
     pub auto_framing: bool,
+    pub group_framing: bool,
     pub hand_gestures: bool,
+    pub gesture_mode: phonecam_media::GestureMode,
+    /// Lightweight 2D landmark AR overlay (`Off` by default).
+    pub ar_overlay_mode: phonecam_media::ArOverlayMode,
+    /// Low-end AI compute policy: Pure-Rust (0% GPU), ONNX CPU (0% GPU), or DirectML GPU.
+    pub vision_compute_mode: phonecam_media::VisionComputeMode,
+    /// Max background vision inference rate (`15` for low-end / Eco, `30` for smooth).
+    pub vision_max_fps: u32,
+    /// Light-GPU preview mode: caps GPUI preview upload to <=960px @ 30 FPS while keeping VCam native.
+    pub preview_eco_mode: bool,
     /// Show rule-of-thirds lines over the preview. Off by default so the
     /// first-run picture is exactly the published frame.
     pub show_thirds_grid: bool,
@@ -414,10 +429,20 @@ impl Default for Settings {
             lut_preset: phonecam_media::LutPreset::None,
             lut_strength: 1.0,
             custom_lut_name: None,
+            vignette_enabled: false,
             portrait_blur: false,
             portrait_blur_intensity: 0.70,
+            background_mode: phonecam_media::BackgroundMode::Blur,
+            seg_failure_policy: phonecam_media::SegFailurePolicy::Convenience,
+            background_image_name: None,
             auto_framing: false,
+            group_framing: false,
             hand_gestures: false,
+            gesture_mode: phonecam_media::GestureMode::CoreThree,
+            ar_overlay_mode: phonecam_media::ArOverlayMode::Off,
+            vision_compute_mode: phonecam_media::VisionComputeMode::CpuOnly,
+            vision_max_fps: 30,
+            preview_eco_mode: false,
             show_thirds_grid: false,
             show_zebra_clipping: false,
             preferred_framing_preset: phonecam_media::effects::FramingPreset::DeskSetup,
@@ -544,6 +569,10 @@ pub struct AppState {
     pub gesture_action: Option<String>,
     /// Whether auto-framing tracking is currently locked via Open Palm gesture.
     pub tracking_locked: bool,
+    /// Personal gesture calibration counts `[OpenPalm, PeaceV, ShakaCall]`.
+    pub prototype_counts: [u16; 3],
+    /// Currently calibrating gesture pose (`None` when idle).
+    pub calibrating_gesture: Option<phonecam_media::HandGesture>,
     /// Serial of the specific ADB device currently holding the `adb reverse` tunnel, if any.
     pub active_forwarding_serial: Option<String>,
     /// Status of user-initiated software update check.
@@ -603,6 +632,8 @@ impl Default for AppState {
             gesture_candidate: None,
             gesture_action: None,
             tracking_locked: false,
+            prototype_counts: [0, 0, 0],
+            calibrating_gesture: None,
             active_forwarding_serial: None,
             update_status: UpdateStatus::Idle,
             current_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1268,10 +1299,16 @@ mod tests {
         assert_eq!(s.window_height, 720.0);
         assert!((s.lut_strength - 1.0).abs() < 1e-6);
         assert!(s.custom_lut_name.is_none());
+        assert!(!s.vignette_enabled);
+        assert_eq!(s.ar_overlay_mode, phonecam_media::ArOverlayMode::Off);
+        assert!(!s.preview_eco_mode);
+        assert!(!s.group_framing);
 
         let app = AppState::default();
         assert_eq!(app.gesture_hold_progress, 0.0);
         assert!(app.gesture_candidate.is_none());
+        assert_eq!(app.prototype_counts, [0, 0, 0]);
+        assert!(app.calibrating_gesture.is_none());
         assert!(app.active_forwarding_serial.is_none());
     }
 

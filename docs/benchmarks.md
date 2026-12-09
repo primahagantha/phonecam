@@ -43,6 +43,24 @@ Recorded on **v1.6.0 ("Big Score")** release desktop + C++17 VCam DLLs + Android
 | **Live Desktop CPU (720p30)** | **`~2.48%`** of 16-thread CPU | `1.984s` CPU time over `5s` sample during live 720p30 stream |
 | **Live Hardware & Suite Verification** | `live_device_test` **PASS** (`47.54s`, `frame_index: 2173`) · `phonecam-vcam-probe.exe` **PASS** (5 NV12 frames, `3,110,400` B each, `luma=123..124`) · `end_to_end` **19/19 PASS** (`2.92s`) · `phonecam-media` **95/95 PASS** (`22.01s`) · `CTest` **1/1 PASS** (`0.04s`) | Full TLS 1.3, Camera2 Pro controls, OLED blackout, 5 LUTs + 2 Bokeh modes, 100-msg/`73.20ms` control flood, USB pull fail-safe + auto-reconnect |
 
+### 1.4 Unreleased v1.6.1 ("Big Score v1") Build, Synthetic Vision Microbenchmark & Live QA
+Command:
+```powershell
+cargo run --release -p phonecam-media --example vision_bench
+```
+*(Single-threaded synthetic CPU microbenchmark on `1920×1080` and `320×180` synthetic frames; does not measure multi-core GPU DirectML, H.264 decode, or live network/camera overhead.)*
+
+| Metric / Kernel | Measured Value (`--release`) | Notes & CPU/RAM Caveats |
+| :--- | :--- | :--- |
+| **Unreleased `phonecam.exe` (v1.6.1 working tree)** | **`13,629,440` bytes (`13.00 MiB`)** | `+1,570,816` B (`+1.50 MiB`) vs prior `12,058,624` B unpacked baseline |
+| **Built Release APKs (v1.6.1 Gradle pass)** | Universal **`3,993,658` B** · `arm64-v8a` **`2,676,038` B** · `armeabi-v7a` **`2,460,738` B** · `x86_64` **`2,666,200` B** | `.\gradlew.bat test lint assembleRelease` (`28 suites / 220 unit tests PASS`, `0` lint errors); JNI `.so` (`arm64-v8a` `743,872` B) unchanged |
+| **`FaceDetector` (`320×180`, pure-Rust)** | **`p50 = 0.303 ms` · `p95 = 0.371 ms`** | 200 iterations after 10 warmup |
+| **`GestureDetector CoreThree` (`320×180`, pure-Rust)** | **`p50 = 0.283 ms` · `p95 = 0.329 ms`** | 200 iterations after 10 warmup |
+| **`PortraitBokeh+Matte` (`1080p`, 1/4 Dual-Kawase + bilateral)** | **`p50 = 46.946 ms` · `p95 = 50.066 ms`** | Single-threaded CPU at 1080p; at 60 fps (`16.6 ms` budget), use `Eco Preview` (`<=960p @ 30fps`) or `PureRustOnly`/`vision_max_fps = 15` on low-end PCs |
+| **`LUT WarmStudio` (`1080p`, strength `1.0`)** | **`p50 = 6.457 ms` · `p95 = 9.393 ms`** | Q6 tetrahedral `17×17×17` LUT |
+| **`AutoFraming` crop (`1080p`, `1.5x`)** | **`p50 = 8.241 ms` · `p95 = 9.944 ms`** | Bilinear sub-pixel crop (`crop_bgra_with_scratch`) |
+| **Workspace & Live Hardware QA (Android 13 / `2201117TG`, USB ADB TLS 1.3)** | `clippy` 0 warnings · `phonecam-media` **99/99** + `vision_replay` **4/4** · `ui` **160/160** · `app` **145+4+19 E2E** · `live_device_test` **PASS (`54.38s`)** · live parity **`29.7 FPS`**, `decoded=221`, `Eco Preview (960×540)`, `Local AI (ONNX CPU)`, `48 kHz` audio (`sync_offset_ms = -37..-40 ms`) | Tested `LUT`, `Blur`/`Solid`/`ChromaKey` + `PrivacySafe`, `Auto-Framing` + `Group Framing`, `Hand Gestures`, `2D-AR`, `Vignette`, UDP `48720` beacon. *Not testable headlessly*: non-loopback LAN QR pair, physical 60fps AE (test phone normal AE caps at 30fps), interactive OBS/Zoom/Teams call, and physical camera visual accuracy of gestures/2D-AR. |
+
 ---
 
 ## 2. Reproducible End-to-End Methodology

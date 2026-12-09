@@ -29,11 +29,11 @@ flowchart TD
 
     subgraph Desktop["PhoneCam Desktop (Single Native Process)"]
         Auth["TLS 1.3 + Auth (HMAC-SHA256, Replay Guard, DPAPI)"]
-        Dec["In-Process Single Decode (openh264)"]
+        Dec["In-Process Single Decode (openh264 CPU)"]
         Audio["Audio PTS Sync Buffer + dBFS VU Meter + WinMM waveOut"]
-        Shm["Windows Shared Memory (68-byte Header, Seqlock)"]
-        Labs["Labs BGRA Pipeline (Auto-Frame / Gestures / Bokeh / LUT)"]
-        UI["GPUI GPU Preview (DirectX 11 Surface)"]
+        Shm["Windows Shared Memory (68-byte Header, Seqlock, Opaque NV12)"]
+        Labs["Labs BGRA Pipeline (Auto-Frame / Bg / 2D AR / Gestures / LUT / Vignette)"]
+        UI["GPUI GPU Preview (DirectX 11 Surface · Optional Eco <=960p30)"]
 
         Auth --> Dec
         Auth --> Audio

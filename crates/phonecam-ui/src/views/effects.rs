@@ -55,15 +55,28 @@ pub enum SideEffect {
     SetFocus(Option<f32>),
     SetLutFilter(phonecam_media::LutPreset),
     SetLutStrength(f32),
+    SetVignette(bool),
     LoadCustomLut,
     ClearCustomLut,
     SetPortraitBlur(bool, f32),
+    SetBackgroundMode(phonecam_media::BackgroundMode),
+    SetSegFailurePolicy(phonecam_media::SegFailurePolicy),
+    LoadBackgroundImage,
+    ClearBackgroundImage,
     SetAutoFraming(bool),
     ResetAutoFraming,
     SetShowThirdsGrid(bool),
     SetShowZebraClipping(bool),
     SetFramingPreset(phonecam_media::effects::FramingPreset),
     SetHandGestures(bool),
+    SetGestureMode(phonecam_media::GestureMode),
+    StartGestureCalibration(phonecam_media::HandGesture),
+    ClearGestureCalibration(Option<phonecam_media::HandGesture>),
+    SetArOverlayMode(phonecam_media::ArOverlayMode),
+    SetGroupFraming(bool),
+    SetVisionComputeMode(phonecam_media::VisionComputeMode),
+    SetVisionMaxFps(u32),
+    SetPreviewEcoMode(bool),
     SetAutoConnectUsb(bool),
     SetMinimizeToTray(bool),
     SetAudioStream(bool),
@@ -278,6 +291,28 @@ mod tests {
                     pair_code: "123456".into(),
                     connect_addr: "192.168.1.50:41451".into(),
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn gate4_ar_vignette_and_calibration_effects_queue_and_drain() {
+        drain_effects();
+        push_effect(SideEffect::SetVignette(true));
+        push_effect(SideEffect::SetArOverlayMode(
+            phonecam_media::ArOverlayMode::StudioGlasses,
+        ));
+        push_effect(SideEffect::StartGestureCalibration(
+            phonecam_media::HandGesture::OpenPalm,
+        ));
+        push_effect(SideEffect::ClearGestureCalibration(None));
+        assert_eq!(
+            drain_effects(),
+            vec![
+                SideEffect::SetVignette(true),
+                SideEffect::SetArOverlayMode(phonecam_media::ArOverlayMode::StudioGlasses),
+                SideEffect::StartGestureCalibration(phonecam_media::HandGesture::OpenPalm),
+                SideEffect::ClearGestureCalibration(None),
             ]
         );
     }
