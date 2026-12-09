@@ -24,8 +24,7 @@ AppsAndFeaturesEntries:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/primahagantha/phonecam/releases/download/v1.6.1/PhoneCam-Setup-1.6.1.exe
-    # PLACEHOLDER: Replace InstallerSha256 with the actual SHA256 from SHA256SUMS.txt
-    # after publishing the v1.6.1 GitHub Release before submitting to microsoft/winget-pkgs.
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    # SHA256 from SHA256SUMS.txt in the v1.6.1 GitHub Release
+    InstallerSha256: 26DA5566BDFA04273D6F78153FD7CAAE581F1AC5334E75987952F25C18A52119
 ManifestType: installer
 ManifestVersion: 1.6.0

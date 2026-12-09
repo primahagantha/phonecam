@@ -52,7 +52,7 @@ Most Android-to-PC webcam apps lock 1080p/60fps behind subscriptions, stamp wate
 ## Quick Start (Windows 10 / 11 + Android)
 
 ### 1. Install PhoneCam Desktop (Windows 10 1809+ or Windows 11 x64)
-Download from [GitHub Releases](https://github.com/primahagantha/phonecam/releases). WinGet/Scoop manifests are staged in [`packaging/`](packaging/) with verified v1.6.0 SHA-256 checksums, but those packages are **not yet live in the WinGet/Scoop registries** — install from GitHub Releases for now (see [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md)):
+Download from [GitHub Releases](https://github.com/primahagantha/phonecam/releases). WinGet/Scoop manifests are staged in [`packaging/`](packaging/) with verified v1.6.1 SHA-256 checksums, but those packages are **not yet live in the WinGet/Scoop registries** — install from GitHub Releases for now (see [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md)):
 - **Installer (`PhoneCam-Setup-<version>.exe`)**: installs `phonecam.exe`, both user-mode virtual cameras (`PhoneCamVirtualCamera.dll` + `PhoneCamDirectShowCam.dll`), `adb.exe`, and `PhoneCam.apk`, auto-registers the right virtual camera for Windows 10 or Windows 11, and configures local Windows Firewall rules (`TCP 48721`, `UDP 48720`).
 - **Portable Zip (`PhoneCam-<version>-windows-x64.zip`)**: extract, run `phonecam-vcam-register.exe --register` (or right-click `install-virtual-camera.bat` -> **Run as administrator**), then launch `phonecam.exe`.
 
