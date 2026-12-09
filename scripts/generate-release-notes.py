@@ -23,15 +23,15 @@ CONTRIBUTOR_MAP = {
 }
 
 CATEGORY_MAP = [
-    ("🚀 Features & Enhancements", ["feat"]),
-    ("🐛 Bug Fixes & Stability", ["fix"]),
-    ("⚡ Performance Optimizations", ["perf"]),
-    ("🏗 Architecture & Core Refactoring", ["refactor"]),
-    ("📱 Android Streaming & Kotlin Engine", ["android"]),
-    ("📹 Virtual Camera & Drivers", ["vcam"]),
-    ("📝 Documentation, Skills & Standards", ["docs"]),
-    ("👷 CI/CD, Multi-Platform & Packaging", ["ci", "build"]),
-    ("🧹 Maintenance & Dependencies", ["chore", "style", "test"]),
+    ("Features & Enhancements", ["feat"]),
+    ("Bug Fixes & Stability", ["fix"]),
+    ("Performance Optimizations", ["perf"]),
+    ("Architecture & Core Refactoring", ["refactor"]),
+    ("Android Streaming & Kotlin Engine", ["android"]),
+    ("Virtual Camera & Drivers", ["vcam"]),
+    ("Documentation, Skills & Standards", ["docs"]),
+    ("CI/CD, Multi-Platform & Packaging", ["ci", "build"]),
+    ("Maintenance & Dependencies", ["chore", "style", "test"]),
 ]
 
 def run_git(cmd):
@@ -130,15 +130,16 @@ def generate_markdown(version, commits):
     
     raw_ver = version.lstrip('v')
     # Highlights / Summary table
-    md.append("### 📦 Release Assets & Artifacts")
+    md.append("### Release Assets & Artifacts")
     md.append(f"- **Windows 11 x64 Installer**: `PhoneCam-Setup-{raw_ver}.exe` (NSIS installer including desktop app, prebuilt Media Foundation virtual camera binaries, bundled ADB, firewall rules, and Android APK)")
     md.append(f"- **Windows 64-bit Portable**: `PhoneCam-v{raw_ver}-windows-x64.zip` (Standalone bundle with `run-portable.bat` and virtual camera registration scripts)")
     md.append(f"- **Linux 64-bit Binary (Experimental)**: `PhoneCam-v{raw_ver}-linux-x64.tar.gz` (Native binary; `v4l2loopback` virtual camera writer in progress)")
     md.append("- **Android APKs**: Universal package (`PhoneCam.apk`) + Multi-ABI splits (`arm64-v8a`, `armeabi-v7a`, `x86_64`)")
-    md.append("- **Checksums**: `SHA256SUMS.txt`\n")
+    md.append("")
 
     # Categories
     categorized_rendered = set()
+    maintenance_rendered = False
     for cat_title, prefixes in CATEGORY_MAP:
         entries = []
         for p in prefixes:
@@ -148,7 +149,17 @@ def generate_markdown(version, commits):
         if entries:
             md.append(f"### {cat_title}")
             md.extend(entries)
+            if cat_title == "Maintenance & Dependencies":
+                md.append("- **Checksums**: `SHA256SUMS.txt`")
+                maintenance_rendered = True
             md.append("")
+
+    # Checksums always sit under Maintenance & Dependencies, even when
+    # that section has no commits of its own in this release.
+    if not maintenance_rendered:
+        md.append("### Maintenance & Dependencies")
+        md.append("- **Checksums**: `SHA256SUMS.txt`")
+        md.append("")
 
     # Leftover commits
     other_entries = []
@@ -156,12 +167,12 @@ def generate_markdown(version, commits):
         if k not in categorized_rendered and v:
             other_entries.extend(v)
     if other_entries:
-        md.append("### 📋 Other Changes")
+        md.append("### Other Changes")
         md.extend(other_entries)
         md.append("")
 
     # Contributors section with avatars & profiles
-    md.append("### 👥 Contributors")
+    md.append("### Contributors")
     md.append("| Avatar | Contributor | Commits | Profile |")
     md.append("| :---: | :--- | :---: | :--- |")
     for u, data in sorted(contributors.items(), key=lambda x: x[1]["count"], reverse=True):

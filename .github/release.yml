@@ -1,38 +1,38 @@
 changelog:
   categories:
-    - title: "🚀 Features & Enhancements"
+    - title: "Features & Enhancements"
       labels:
         - "feature"
         - "enhancement"
         - "feat"
-    - title: "🐛 Bug Fixes & Stability"
+    - title: "Bug Fixes & Stability"
       labels:
         - "fix"
         - "bug"
         - "patch"
-    - title: "⚡ Performance Optimizations"
+    - title: "Performance Optimizations"
       labels:
         - "performance"
         - "perf"
-    - title: "🏗 Architectural & System Refactoring"
+    - title: "Architectural & System Refactoring"
       labels:
         - "refactor"
         - "architecture"
-    - title: "📱 Android & Mobile Streaming"
+    - title: "Android & Mobile Streaming"
       labels:
         - "android"
         - "kotlin"
-    - title: "📹 Virtual Camera & Drivers"
+    - title: "Virtual Camera & Drivers"
       labels:
         - "vcam"
         - "directshow"
         - "mf"
         - "v4l2"
-    - title: "📝 Documentation, Skills & Developer Guides"
+    - title: "Documentation, Skills & Developer Guides"
       labels:
         - "docs"
         - "skills"
-    - title: "👷 CI/CD, Packaging & Multi-Platform Matrix"
+    - title: "CI/CD, Packaging & Multi-Platform Matrix"
       labels:
         - "ci"
         - "build"
