@@ -45,9 +45,10 @@ pub use effects::{
 };
 pub use face_detect::{detect_face, detect_face_rotated, FaceDetector, FaceRect, MAX_CANDIDATES};
 pub use gesture::{
-    detect_gesture, detect_gesture_with_dt, GestureDetector, GestureEvent, GestureMode,
-    GesturePrototypeBank, GesturePrototypeEntry, HandGesture, DEFAULT_COOLDOWN_MS,
-    DEFAULT_DEBOUNCE_MS, GESTURE_FEATURE_DIM, MAX_GESTURE_PROTOTYPES,
+    compute_keypoint_mlp_probs, detect_gesture, detect_gesture_with_dt, extract_keypoint_features,
+    GestureDetector, GestureEvent, GestureMode, GesturePrototypeBank, GesturePrototypeEntry,
+    HandGesture, HandKeypoints, DEFAULT_COOLDOWN_MS, DEFAULT_DEBOUNCE_MS, GESTURE_FEATURE_DIM,
+    MAX_GESTURE_PROTOTYPES,
 };
 pub use ml_vision::{
     discover_model_file, discover_ort_dylib, AsyncVisionPipeline, FaceLandmarks5, GestureResult,

@@ -27,22 +27,16 @@ inline std::string& LastError() {
 size_t SectionBytes(uint32_t width, uint32_t height) {
   return kHeaderBytes + Nv12Size(width, height);
 }
-bool GrantFrameServerRead(const std::wstring& path) {
-  // The Media Foundation Frame Server normally runs as LocalService, while
-  // the core runs in the interactive user session. Do not rely on the
-  // inherited ProgramData ACL for this cross-session handoff.
-  //
-  // LocalService gets read *and* write, not read only: the reader count in the
-  // shared header is the one field the camera writes, and interlocked-updating it
-  // through a read-only mapping is an access violation that kills the Frame
-  // Server on the first live frame. Frame pixels are still written only by this
-  // process; the write access exists for the four-byte counter.
+
+bool ApplySddlAcl(const std::wstring& path, const wchar_t* sddl, const char* targetLabel,
+                  bool tolerateWriteDacDenied, DWORD* outError = nullptr) {
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)(A;;GRGW;;;LS)",
-          SDDL_REVISION_1, &descriptor, nullptr)) {
-    LastError() = "the frame buffer ACL could not be built (error " +
-                  std::to_string(GetLastError()) + ")";
+          sddl, SDDL_REVISION_1, &descriptor, nullptr)) {
+    const DWORD err = GetLastError();
+    if (outError != nullptr) *outError = err;
+    LastError() = std::string("the ") + targetLabel + " ACL could not be built (error " +
+                  std::to_string(err) + ")";
     return false;
   }
   const BOOL applied = SetFileSecurityW(
@@ -50,19 +44,149 @@ bool GrantFrameServerRead(const std::wstring& path) {
   const DWORD error = applied == TRUE ? 0 : GetLastError();
   LocalFree(descriptor);
   if (applied != TRUE) {
-    LastError() = "the frame buffer ACL could not be applied (error " +
-                  std::to_string(error) + "); the Frame Server would not be able to read it";
+    if (outError != nullptr) *outError = error;
+    if (tolerateWriteDacDenied && error == ERROR_ACCESS_DENIED) {
+      return true;
+    }
+    if (error == ERROR_ACCESS_DENIED) {
+      LastError() = std::string("Access is denied applying the ") + targetLabel +
+                    " ACL (error " + std::to_string(error) + ")";
+    } else {
+      LastError() = std::string("the ") + targetLabel + " ACL could not be applied (error " +
+                    std::to_string(error) + ")";
+    }
     return false;
   }
+  if (outError != nullptr) *outError = 0;
   return true;
 }
 
-
+bool GrantFrameServerRead(const std::wstring& path) {
+  // LocalService gets read *and* write to interlocked-update `readers`;
+  // Interactive Users (IU) gets read *and* write so unelevated desktop
+  // sessions can publish even if the file was created elevated; Authenticated
+  // Users (AU) stays read-only (`GR`).
+  return ApplySddlAcl(path, kBufferSddl, "frame buffer", true);
 }
+
+std::wstring ParentDirectory(const std::wstring& path) {
+  const size_t slash = path.find_last_of(L"\\/");
+  if (slash == std::wstring::npos || slash == 0) return L"";
+  return path.substr(0, slash);
+}
+
+bool EndsWithPhoneCamDir(const std::wstring& dir) {
+  const size_t slash = dir.find_last_of(L"\\/");
+  const wchar_t* name = slash == std::wstring::npos ? dir.c_str() : dir.c_str() + slash + 1;
+  return _wcsicmp(name, L"PhoneCam") == 0;
+}
+
+HANDLE OpenOrRecoverWritableFile(const std::wstring& path) {
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file != INVALID_HANDLE_VALUE) {
+    return file;
+  }
+  const DWORD firstErr = GetLastError();
+  if (firstErr == ERROR_ACCESS_DENIED &&
+      GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    if (DeleteFileW(path.c_str())) {
+      file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (file != INVALID_HANDLE_VALUE) {
+        return file;
+      }
+    } else if (GetLastError() == ERROR_SHARING_VIOLATION) {
+      LastError() = "Access is denied (the frame buffer file is held open by a camera consumer)";
+      return INVALID_HANDLE_VALUE;
+    }
+  }
+  if (firstErr == ERROR_ACCESS_DENIED) {
+    LastError() = "the frame buffer file could not be opened: Access is denied (error 5)";
+  } else {
+    LastError() = "the frame buffer file could not be opened (error " +
+                  std::to_string(firstErr) + ")";
+  }
+  return INVALID_HANDLE_VALUE;
+}
+
+}  // namespace
 
 FrameWriter::~FrameWriter() { Close(); }
 
 std::string LastWriterError() { return LastError(); }
+
+bool EnsureFrameBufferPermissions() {
+  LastError().clear();
+  const std::wstring dir = L"C:\\ProgramData\\PhoneCam";
+  const std::wstring path = SectionName();
+
+  if (!CreateDirectoryW(dir.c_str(), nullptr)) {
+    const DWORD err = GetLastError();
+    if (err != ERROR_ALREADY_EXISTS) {
+      LastError() = (err == ERROR_ACCESS_DENIED)
+          ? "Access is denied creating C:\\ProgramData\\PhoneCam"
+          : "could not create C:\\ProgramData\\PhoneCam (error " + std::to_string(err) + ")";
+      return false;
+    }
+  }
+
+  DWORD dirAclErr = 0;
+  (void)ApplySddlAcl(dir, kBufferDirSddl, "framebuffer directory", true, &dirAclErr);
+
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  const bool exists = attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+  if (exists) {
+    DWORD fileAclErr = 0;
+    if (ApplySddlAcl(path, kBufferSddl, "frame buffer", false, &fileAclErr)) {
+      return true;
+    }
+    if (fileAclErr == ERROR_ACCESS_DENIED) {
+      HANDLE testRw = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (testRw != INVALID_HANDLE_VALUE) {
+        CloseHandle(testRw);
+        return true;
+      }
+      if (GetLastError() == ERROR_ACCESS_DENIED && DeleteFileW(path.c_str())) {
+        HANDLE recreated = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (recreated != INVALID_HANDLE_VALUE) {
+          const uint64_t prealloc = kHeaderBytes + Nv12Size64(3840, 2160);
+          LARGE_INTEGER size{};
+          size.QuadPart = static_cast<LONGLONG>(prealloc);
+          (void)SetFilePointerEx(recreated, size, nullptr, FILE_BEGIN);
+          (void)SetEndOfFile(recreated);
+          CloseHandle(recreated);
+          return ApplySddlAcl(path, kBufferSddl, "frame buffer", false);
+        }
+      }
+      LastError() = "Access is denied updating frame buffer permissions";
+    }
+    return false;
+  }
+
+  HANDLE created = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (created == INVALID_HANDLE_VALUE) {
+    const DWORD err = GetLastError();
+    LastError() = (err == ERROR_ACCESS_DENIED)
+        ? "Access is denied creating the frame buffer file"
+        : "could not create the frame buffer file (error " + std::to_string(err) + ")";
+    return false;
+  }
+
+  LARGE_INTEGER existing{};
+  if (GetFileSizeEx(created, &existing) && existing.QuadPart == 0) {
+    const uint64_t prealloc = kHeaderBytes + Nv12Size64(3840, 2160);
+    LARGE_INTEGER size{};
+    size.QuadPart = static_cast<LONGLONG>(prealloc);
+    (void)SetFilePointerEx(created, size, nullptr, FILE_BEGIN);
+    (void)SetEndOfFile(created);
+  }
+  CloseHandle(created);
+  return ApplySddlAcl(path, kBufferSddl, "frame buffer", true);
+}
 
 bool FrameWriter::Open(const std::wstring& path, uint32_t width, uint32_t height) {
   Close();
@@ -71,13 +195,20 @@ bool FrameWriter::Open(const std::wstring& path, uint32_t width, uint32_t height
     LastError() = "the frame size is zero";
     return false;
   }
-  CreateDirectoryW(L"C:\\ProgramData\\PhoneCam", nullptr);
+  const std::wstring parentDir = ParentDirectory(path);
+  if (!parentDir.empty()) {
+    CreateDirectoryW(parentDir.c_str(), nullptr);
+    if (EndsWithPhoneCamDir(parentDir)) {
+      if (!ApplySddlAcl(parentDir, kBufferDirSddl, "framebuffer directory", true)) {
+        return false;
+      }
+    }
+  }
   const size_t bytes = SectionBytes(width, height);
-  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  const size_t prealloc = static_cast<size_t>(kHeaderBytes + Nv12Size64(3840, 2160));
+  const size_t needed = bytes > prealloc ? bytes : prealloc;
+  HANDLE file = OpenOrRecoverWritableFile(path);
   if (file == INVALID_HANDLE_VALUE) {
-    LastError() = "the frame buffer file could not be opened (error " +
-                  std::to_string(GetLastError()) + ")";
     return false;
   }
 
@@ -99,14 +230,14 @@ bool FrameWriter::Open(const std::wstring& path, uint32_t width, uint32_t height
     CloseHandle(file);
     return false;
   }
-  if (static_cast<uint64_t>(existing.QuadPart) < bytes) {
+  if (static_cast<uint64_t>(existing.QuadPart) < needed) {
     LARGE_INTEGER size{};
-    size.QuadPart = static_cast<LONGLONG>(bytes);
+    size.QuadPart = static_cast<LONGLONG>(needed);
     if (!SetFilePointerEx(file, size, nullptr, FILE_BEGIN) || !SetEndOfFile(file)) {
       // ERROR_USER_MAPPED_FILE lands here: another process still has a view of
       // this file, so it cannot be extended. Worth naming, because the fix is
       // to stop the consumer that holds it, not to retry.
-      LastError() = "the frame buffer could not be grown to " + std::to_string(bytes) +
+      LastError() = "the frame buffer could not be grown to " + std::to_string(needed) +
                     " bytes (error " + std::to_string(GetLastError()) + ")";
       CloseHandle(file);
       return false;

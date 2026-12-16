@@ -128,13 +128,13 @@ pub fn stage_content(state: &AppState, pairing_selected: usize) -> StageContent 
     };
 
     let body = if !connected {
-        "The service starts with the app. This usually takes a moment."
+        "Starting local PhoneCam service. This usually takes a moment."
     } else if state.phase() == "reconnecting" {
-        "The last frame stays on the virtual camera while PhoneCam retries."
+        "Your virtual camera holds the last frame while PhoneCam reconnects."
     } else if has_device {
-        "Your phone is connected and its camera is idle."
+        "Your phone is connected and ready to stream."
     } else {
-        "Your phone scans one code, and this PC remembers it from then on."
+        "Scan the QR code with PhoneCam on your phone, or plug in a USB cable."
     };
 
     let action = if !connected {
@@ -712,7 +712,7 @@ fn empty_body(content: &StageContent, mut focus: Option<&mut FocusContext<'_>>) 
                     .child(if *remembered {
                         "This PC remembers your phone. Open PhoneCam on it to reconnect automatically."
                     } else {
-                        "Once connected, pick 'PhoneCam Camera' in OBS, Zoom, Meet, or Discord."
+                        "Once connected, pick \"PhoneCam Camera\" in OBS, Zoom, Meet, or Discord."
                     }),
             )
             .into_any_element(),
@@ -849,7 +849,7 @@ pub fn stage_gesture_feedback(state: &AppState) -> AnyElement {
                             .text_size(px(Type::TWO_XS))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(Text::PRIMARY)
-                            .child(format!("Hold {candidate} — {held_secs:.1}s / 0.5s")),
+                            .child(format!("Hold {candidate}: {held_secs:.1}s / 0.5s")),
                     )
                     .child(
                         div()

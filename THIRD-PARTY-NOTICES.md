@@ -30,6 +30,7 @@ When staged alongside the Windows distribution (`dist/unpacked/models/`):
 - **Microsoft ONNX Runtime DirectML (`onnxruntime.dll` v1.20.1)**: **MIT License** — https://github.com/microsoft/onnxruntime
 - **OpenCV Zoo YuNet Face Detection (`yunet.onnx`)**: **MIT License** — https://github.com/opencv/opencv_zoo
 - **MediaPipe Selfie Segmentation Landscape (`selfie_segmenter.onnx`)**: **Apache License 2.0** — https://github.com/google-ai-edge/mediapipe
+- **OpenCV Zoo MediaPipe Palm Detection & Hand Pose (`palm_detection_mediapipe_2023feb.onnx`, `handpose_estimation_mediapipe_2023feb.onnx`)**: **Apache License 2.0** — https://github.com/opencv/opencv_zoo
 
 ---
 

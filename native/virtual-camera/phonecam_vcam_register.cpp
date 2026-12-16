@@ -19,6 +19,7 @@
  */
 
 #include <windows.h>
+#include "phonecam/frame_shm.hpp"
 #include <dshow.h>
 #include <mfapi.h>
 #include <mferror.h>
@@ -440,17 +441,26 @@ int DoRegister(bool forceDirectShow) {
   MfVirtualCameraApi mfApi;
   const bool mfSupported = !forceDirectShow && mfApi.IsSoftwareCameraSupported();
 
-  if (mfSupported) {
-    return RegisterMediaFoundation(mfApi);
+  const int regResult = mfSupported ? RegisterMediaFoundation(mfApi) : [&]() {
+    if (forceDirectShow) {
+      std::wcout << L"DirectShow backend explicitly requested (--directshow).\n";
+    } else {
+      std::wcout << L"Windows 11 Media Foundation virtual camera API not available on this OS; "
+                    L"using Windows 10 DirectShow backend.\n";
+    }
+    return RegisterDirectShow();
+  }();
+
+  if (regResult != 0) {
+    return regResult;
   }
 
-  if (forceDirectShow) {
-    std::wcout << L"DirectShow backend explicitly requested (--directshow).\n";
-  } else {
-    std::wcout << L"Windows 11 Media Foundation virtual camera API not available on this OS; "
-                  L"using Windows 10 DirectShow backend.\n";
+  if (!phonecam::shm::EnsureFrameBufferPermissions()) {
+    const std::string err = phonecam::shm::LastWriterError();
+    std::cerr << "ERROR: could not configure frame buffer permissions: " << err << "\n";
+    return 1;
   }
-  return RegisterDirectShow();
+  return 0;
 }
 
 int DoUnregister() {

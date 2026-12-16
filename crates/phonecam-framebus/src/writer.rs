@@ -368,23 +368,7 @@ mod imp {
                 }
             }
 
-            // SAFETY: `path_w` is a NUL-terminated UTF-16 file path.
-            let file = unsafe {
-                CreateFileW(
-                    PCWSTR(path_w.as_ptr()),
-                    FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    None,
-                    OPEN_ALWAYS,
-                    FILE_ATTRIBUTE_NORMAL,
-                    None,
-                )
-            }
-            .map_err(|e| WriterError::Open(e.message().to_string()))?;
-
-            if file == INVALID_HANDLE_VALUE {
-                return Err(WriterError::Open("invalid handle".into()));
-            }
+            let file = open_or_recover_file(path, &path_w)?;
 
             // Grow only: truncation fails while the Frame Server holds a view.
             let current = file_size(file)?;
@@ -709,6 +693,65 @@ mod imp {
         }
     }
 
+    /// Opens the backing file read-write. If an existing file has stale
+    /// read-only ACLs (e.g., created elevated under `BUILTIN\Administrators`
+    /// before `IU:(GRGW)`), attempts unelevated recovery by deleting and
+    /// recreating it when no active `FrameReader` holds it open and the parent
+    /// directory grants delete permission.
+    fn open_or_recover_file(path: &str, path_w: &[u16]) -> Result<HANDLE, WriterError> {
+        let open_rw = || {
+            // SAFETY: `path_w` is a NUL-terminated UTF-16 file path.
+            unsafe {
+                CreateFileW(
+                    PCWSTR(path_w.as_ptr()),
+                    FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            }
+        };
+
+        let file = match open_rw() {
+            Ok(h) => h,
+            Err(first_err) => {
+                let first_code = first_err.code();
+                if first_code == ERROR_ACCESS_DENIED.to_hresult()
+                    && std::path::Path::new(path).exists()
+                {
+                    match std::fs::remove_file(path) {
+                        Ok(()) => {
+                            tracing::info!(
+                                "removed stale read-only frame buffer at {path} and recreating it"
+                            );
+                            open_rw().map_err(|e| WriterError::Open(e.message().to_string()))?
+                        }
+                        Err(rm_err) => {
+                            // ERROR_SHARING_VIOLATION (32): a virtual camera consumer holds the file
+                            // without FILE_SHARE_DELETE, so we must not break it; surface a clear hint.
+                            if rm_err.raw_os_error() == Some(32) {
+                                return Err(WriterError::Open(format!(
+                                    "{} (existing file is held open by a camera consumer)",
+                                    first_err.message()
+                                )));
+                            }
+                            return Err(WriterError::Open(first_err.message().to_string()));
+                        }
+                    }
+                } else {
+                    return Err(WriterError::Open(first_err.message().to_string()));
+                }
+            }
+        };
+
+        if file == INVALID_HANDLE_VALUE {
+            return Err(WriterError::Open("invalid handle".into()));
+        }
+        Ok(file)
+    }
+
     fn file_size(file: HANDLE) -> Result<u64, WriterError> {
         let mut size = 0i64;
         // SAFETY: `file` is a valid open Win32 file handle and `size` is a valid out-pointer.
@@ -762,10 +805,11 @@ mod imp {
         };
         if !res.as_bool() {
             let err = std::io::Error::last_os_error();
-            // BUFFER_SDDL grants Authenticated Users read-only access without WRITE_DAC. If another session
-            // already created the backing file/dir with valid access, tolerate ERROR_ACCESS_DENIED gracefully.
+            // BUFFER_SDDL grants Interactive Users GRGW and Authenticated Users GR without WRITE_DAC.
+            // If an elevated session created the backing file/dir with valid access, tolerate
+            // ERROR_ACCESS_DENIED on SetFileSecurityW gracefully.
             if err.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) {
-                tracing::warn!("skipping {target_label} DACL update (WRITE_DAC denied): {err}");
+                tracing::debug!("skipping {target_label} DACL update (WRITE_DAC denied): {err}");
                 return Ok(());
             }
             return Err(WriterError::Acl(format!("{err}")));
@@ -1354,5 +1398,74 @@ mod tests {
         drop(reader);
         drop(writer);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_at_recovers_from_stale_readonly_dacl_when_parent_allows_delete() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{
+            SetFileSecurityW, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "phonecam-acl-recover-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("framebuffer-v2.bin");
+        let path_str = path.to_string_lossy().to_string();
+        std::fs::write(&path, b"stale").unwrap();
+
+        // Lock the file down to Everyone Read-only (no BA/SY/OW/IU write) so even an
+        // elevated test runner gets ERROR_ACCESS_DENIED on CreateFileW(..., GENERIC_WRITE).
+        let sddl: Vec<u16> = "D:P(A;;GR;;;WD)\0".encode_utf16().collect();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl` is NUL-terminated UTF-16 and `sd` is freed below with `LocalFree`.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .unwrap();
+        }
+        let path_w: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `path_w` is NUL-terminated UTF-16 and `sd` is valid.
+        let ok =
+            unsafe { SetFileSecurityW(PCWSTR(path_w.as_ptr()), DACL_SECURITY_INFORMATION, sd) };
+        // SAFETY: `sd` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        assert!(
+            ok.as_bool(),
+            "SetFileSecurityW must apply test read-only DACL"
+        );
+
+        // Recovery should delete the stale read-only file and recreate it writable.
+        let mut writer = FrameWriter::open_at(&path_str, 64, 48).expect("recover read-only file");
+        let cap = crate::nv12_size(64, 48) as usize;
+        writer
+            .publish(&vec![88u8; cap], 1_000, FrameState::Live)
+            .expect("publish after recovery");
+
+        let mut reader = crate::FrameReader::open(&path_str).expect("open reader after recovery");
+        let mut out = Vec::new();
+        let snap = reader.read(&mut out).expect("read recovered frame");
+        assert_eq!(snap.state, FrameState::Live);
+        assert_eq!(out.len(), cap);
+
+        drop(reader);
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -613,6 +613,8 @@ pub struct Runtime {
     /// Latched while the subprocess fallback is in use, so the fallback is
     /// logged once per episode instead of on every 2s poll.
     pub(crate) track_fallback_logged: AtomicBool,
+    /// Rate-limits and deduplicates `ensure_writer` framebus open failures across 60 FPS frames.
+    framebus_open_state: Mutex<FramebusOpenState>,
     /// Last reverse-tunnel check, keyed by (serial, device list): `poll_usb`
     /// reuses it while the list is unchanged instead of spawning
     /// `adb reverse --list` on every poll. Invalidated by connect/disconnect.
@@ -781,6 +783,7 @@ impl Runtime {
             track_devices_started: AtomicBool::new(false),
             track_devices_handle: Mutex::new(None),
             track_fallback_logged: AtomicBool::new(false),
+            framebus_open_state: Mutex::new(FramebusOpenState::default()),
             forwarding_cache: Mutex::new(None),
         })
     }
@@ -2445,28 +2448,63 @@ impl Runtime {
         };
         if needs_open {
             *writer = None;
-            // Prefix of the vcam_error messages mapped below; registrar errors
-            // (format_vcam_error) never carry it, which identifies our messages.
-            const FRAMEBUS_OPEN_ERROR_PREFIX: &str =
-                "Could not open the virtual camera frame bus: ";
+            let now = now_ms();
+            let should_try = self
+                .framebus_open_state
+                .lock()
+                .should_attempt(now, target_w, target_h);
+            if !should_try {
+                return None;
+            }
             match FrameWriter::open(target_w, target_h) {
                 Ok(mut w) => {
                     w.set_transform(mirror, rotation);
-                    tracing::info!("frame bus opened at {}x{}", w.width(), w.height());
+                    let recovered = self.framebus_open_state.lock().record_success();
+                    match recovered {
+                        Some(suppressed) if suppressed > 0 => tracing::info!(
+                            "frame bus opened at {}x{} (recovered after {suppressed} suppressed retries)",
+                            w.width(),
+                            w.height()
+                        ),
+                        _ => tracing::info!("frame bus opened at {}x{}", w.width(), w.height()),
+                    }
                     *writer = Some(w);
                     // Clear only a framebus-open error mapped here, never a
                     // registration error that happens to share the slot.
-                    let mut slot = self.vcam_error.lock();
-                    if slot
-                        .as_deref()
-                        .is_some_and(|msg| msg.starts_with(FRAMEBUS_OPEN_ERROR_PREFIX))
-                    {
-                        *slot = None;
+                    let changed = {
+                        let mut slot = self.vcam_error.lock();
+                        if slot
+                            .as_deref()
+                            .is_some_and(|msg| msg.starts_with(FRAMEBUS_OPEN_ERROR_PREFIX))
+                        {
+                            *slot = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        self.bump_state_version();
                     }
                 }
                 Err(error) => {
-                    tracing::warn!("could not open the frame bus: {error}");
-                    let msg = format!("{FRAMEBUS_OPEN_ERROR_PREFIX}{error}");
+                    let err_str = error.to_string();
+                    let decision = self
+                        .framebus_open_state
+                        .lock()
+                        .record_failure(now, target_w, target_h, &err_str);
+                    match decision {
+                        FramebusLogDecision::LogImmediate => {
+                            tracing::warn!("could not open the frame bus: {err_str}");
+                        }
+                        FramebusLogDecision::LogRepeatedSummary { suppressed } => {
+                            tracing::warn!(
+                                "could not open the frame bus (repeated; {suppressed} attempts suppressed): {err_str}"
+                            );
+                        }
+                        FramebusLogDecision::Suppress => {}
+                    }
+                    let msg = format_framebus_open_error(&err_str);
                     let changed = {
                         let mut slot = self.vcam_error.lock();
                         if slot.as_deref() == Some(msg.as_str()) {
@@ -5210,6 +5248,7 @@ impl Runtime {
         };
         let _ = crate::settings::save(&settings_snapshot);
         *self.vcam_error.lock() = None;
+        self.framebus_open_state.lock().reset_retry();
         self.vcam_starting.store(true, Ordering::Relaxed);
         self.broadcast_state();
 
@@ -5289,6 +5328,7 @@ impl Runtime {
             Ok(()) => {
                 self.vcam_registered.store(enabled, Ordering::Relaxed);
                 *self.vcam_error.lock() = None;
+                self.framebus_open_state.lock().reset_retry();
                 self.state.lock().dismiss_notice("vcam");
                 crate::logging::append_file_line(
                     LogLevel::Info,
@@ -5846,6 +5886,93 @@ fn effective_max_rung(
 
     camera_ceiling.map_or(settings_ceiling, |cam| settings_ceiling.min(cam))
 }
+// Prefix of the vcam_error messages mapped in Runtime::ensure_writer; registrar
+// errors (format_vcam_error) never carry it, which identifies framebus errors.
+const FRAMEBUS_OPEN_ERROR_PREFIX: &str = "Could not open the virtual camera frame bus: ";
+const FRAMEBUS_RETRY_INTERVAL_MS: i64 = 2_000;
+const FRAMEBUS_WARN_REPEAT_INTERVAL_MS: i64 = 60_000;
+
+#[derive(Debug, Default)]
+struct FramebusOpenState {
+    last_attempt_ms: i64,
+    last_warn_ms: i64,
+    last_dims: Option<(u32, u32)>,
+    last_error: Option<String>,
+    suppressed_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FramebusLogDecision {
+    LogImmediate,
+    LogRepeatedSummary { suppressed: u64 },
+    Suppress,
+}
+
+impl FramebusOpenState {
+    fn should_attempt(&self, now_ms: i64, target_w: u32, target_h: u32) -> bool {
+        if self.last_error.is_none() || self.last_attempt_ms == 0 {
+            return true;
+        }
+        if self.last_dims != Some((target_w, target_h)) {
+            return true;
+        }
+        now_ms.saturating_sub(self.last_attempt_ms) >= FRAMEBUS_RETRY_INTERVAL_MS
+    }
+
+    fn record_failure(
+        &mut self,
+        now_ms: i64,
+        target_w: u32,
+        target_h: u32,
+        err: &str,
+    ) -> FramebusLogDecision {
+        self.last_attempt_ms = now_ms;
+        self.last_dims = Some((target_w, target_h));
+        if self.last_error.as_deref() != Some(err) {
+            self.last_error = Some(err.to_string());
+            self.last_warn_ms = now_ms;
+            self.suppressed_count = 0;
+            return FramebusLogDecision::LogImmediate;
+        }
+        if now_ms.saturating_sub(self.last_warn_ms) >= FRAMEBUS_WARN_REPEAT_INTERVAL_MS {
+            let suppressed = self.suppressed_count;
+            self.last_warn_ms = now_ms;
+            self.suppressed_count = 0;
+            return FramebusLogDecision::LogRepeatedSummary { suppressed };
+        }
+        self.suppressed_count = self.suppressed_count.saturating_add(1);
+        FramebusLogDecision::Suppress
+    }
+
+    fn record_success(&mut self) -> Option<u64> {
+        let recovered_after = self.last_error.take().map(|_| self.suppressed_count);
+        self.last_attempt_ms = 0;
+        self.last_warn_ms = 0;
+        self.last_dims = None;
+        self.suppressed_count = 0;
+        recovered_after
+    }
+
+    fn reset_retry(&mut self) {
+        self.last_attempt_ms = 0;
+    }
+}
+
+fn format_framebus_open_error(err: &str) -> String {
+    let trimmed = err.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("access is denied")
+        || lower.contains("0x80070005")
+        || lower.contains("permission denied")
+    {
+        format!(
+            "{FRAMEBUS_OPEN_ERROR_PREFIX}{trimmed} Click Re-register Virtual Camera below (or run PhoneCam as administrator once) to repair frame buffer permissions."
+        )
+    } else {
+        format!("{FRAMEBUS_OPEN_ERROR_PREFIX}{trimmed}")
+    }
+}
+
 fn format_vcam_error(action: &str, err: &str) -> String {
     let trimmed = err.trim();
     if trimmed.is_empty() {
@@ -6706,6 +6833,102 @@ mod tests {
         assert!(
             runtime.writer.lock().is_none(),
             "publish must not open FrameWriter when vcam_enabled is false"
+        );
+    }
+
+    #[test]
+    fn framebus_open_state_throttles_and_deduplicates_without_hiding_transitions() {
+        let mut tracker = FramebusOpenState::default();
+        assert!(tracker.should_attempt(1_000, 1920, 1080));
+
+        // First failure logs immediately and backs off retries for FRAMEBUS_RETRY_INTERVAL_MS.
+        assert_eq!(
+            tracker.record_failure(
+                1_000,
+                1920,
+                1080,
+                "could not open the frame buffer file: Access is denied."
+            ),
+            FramebusLogDecision::LogImmediate
+        );
+        assert!(!tracker.should_attempt(1_035, 1920, 1080));
+        assert!(!tracker.should_attempt(2_999, 1920, 1080));
+        assert!(tracker.should_attempt(3_000, 1920, 1080));
+
+        // Same error within 60s is suppressed and counted.
+        assert_eq!(
+            tracker.record_failure(
+                3_000,
+                1920,
+                1080,
+                "could not open the frame buffer file: Access is denied."
+            ),
+            FramebusLogDecision::Suppress
+        );
+        assert_eq!(
+            tracker.record_failure(
+                5_000,
+                1920,
+                1080,
+                "could not open the frame buffer file: Access is denied."
+            ),
+            FramebusLogDecision::Suppress
+        );
+
+        // Periodic reminder after 60s reports suppressed count and resets counter.
+        assert_eq!(
+            tracker.record_failure(
+                61_000,
+                1920,
+                1080,
+                "could not open the frame buffer file: Access is denied."
+            ),
+            FramebusLogDecision::LogRepeatedSummary { suppressed: 2 }
+        );
+
+        // Transition to a different error message logs immediately (never hidden).
+        assert_eq!(
+            tracker.record_failure(
+                63_000,
+                1920,
+                1080,
+                "could not map the frame buffer: out of memory"
+            ),
+            FramebusLogDecision::LogImmediate
+        );
+
+        // Changing target resolution or resetting retry allows immediate retry.
+        assert!(tracker.should_attempt(63_010, 1280, 720));
+        assert!(!tracker.should_attempt(63_010, 1920, 1080));
+        tracker.reset_retry();
+        assert!(tracker.should_attempt(63_010, 1920, 1080));
+
+        // Recovery clears failure state and reports prior failure transition.
+        assert_eq!(
+            tracker.record_failure(63_020, 1920, 1080, "other"),
+            FramebusLogDecision::LogImmediate
+        );
+        assert_eq!(
+            tracker.record_failure(65_020, 1920, 1080, "other"),
+            FramebusLogDecision::Suppress
+        );
+        assert_eq!(tracker.record_success(), Some(1));
+        assert!(tracker.should_attempt(65_030, 1920, 1080));
+        assert_eq!(tracker.record_success(), None);
+    }
+
+    #[test]
+    fn format_framebus_open_error_gives_actionable_hint_on_access_denied() {
+        let denied =
+            format_framebus_open_error("could not open the frame buffer file: Access is denied.");
+        assert!(denied.starts_with(FRAMEBUS_OPEN_ERROR_PREFIX));
+        assert!(denied.contains("Access is denied."));
+        assert!(denied.contains("Re-register Virtual Camera"));
+
+        let other = format_framebus_open_error("could not map the frame buffer: disk full");
+        assert_eq!(
+            other,
+            "Could not open the virtual camera frame bus: could not map the frame buffer: disk full"
         );
     }
 

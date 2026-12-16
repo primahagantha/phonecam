@@ -75,7 +75,8 @@ bool TestFrameReaderSeqlockAndSddl() {
     FrameWriter writer;
     CHECK(writer.Open(path, kWidth, kHeight));
 
-    // Verify SDDL gives Authenticated Users (AU) read-only (GR/FR), not write (GW/FW).
+    // Verify SDDL gives Authenticated Users (AU) read-only (GR/FR), not write (GW/FW),
+    // and grants Interactive Users (IU) read+write (GRGW) without GENERIC_ALL.
     PSECURITY_DESCRIPTOR sd = nullptr;
     PACL dacl = nullptr;
     const DWORD secErr = GetNamedSecurityInfoW(
@@ -85,9 +86,13 @@ bool TestFrameReaderSeqlockAndSddl() {
     BYTE auSidBuf[SECURITY_MAX_SID_SIZE] = {0};
     DWORD auSidLen = sizeof(auSidBuf);
     CHECK(CreateWellKnownSid(WinAuthenticatedUserSid, nullptr, auSidBuf, &auSidLen));
+    BYTE iuSidBuf[SECURITY_MAX_SID_SIZE] = {0};
+    DWORD iuSidLen = sizeof(iuSidBuf);
+    CHECK(CreateWellKnownSid(WinInteractiveSid, nullptr, iuSidBuf, &iuSidLen));
     ACL_SIZE_INFORMATION aclInfo{};
     CHECK(GetAclInformation(dacl, &aclInfo, sizeof(aclInfo), AclSizeInformation));
     bool foundAuAce = false;
+    bool foundIuAce = false;
     for (DWORD i = 0; i < aclInfo.AceCount; ++i) {
       LPVOID aceRaw = nullptr;
       if (GetAce(dacl, i, &aceRaw)) {
@@ -98,12 +103,17 @@ bool TestFrameReaderSeqlockAndSddl() {
             foundAuAce = true;
             CHECK((allowed->Mask & FILE_GENERIC_READ) == FILE_GENERIC_READ);
             CHECK((allowed->Mask & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL)) == 0);
+          } else if (EqualSid(&allowed->SidStart, iuSidBuf)) {
+            foundIuAce = true;
+            CHECK((allowed->Mask & (FILE_GENERIC_READ | FILE_GENERIC_WRITE)) ==
+                  (FILE_GENERIC_READ | FILE_GENERIC_WRITE));
           }
         }
       }
     }
     LocalFree(sd);
     CHECK(foundAuAce);
+    CHECK(foundIuAce);
 
     std::vector<uint8_t> payload(nv12Bytes);
     for (size_t i = 0; i < payload.size(); ++i) {

@@ -94,10 +94,18 @@ pub const BUFFER_PATH: &str = r"C:\ProgramData\PhoneCam\framebuffer-v2.bin";
 /// as well as read: it interlocked-updates the four-byte `readers` counter
 /// through its own mapping, and a read-only view made that an access violation
 /// that killed the Frame Server on the first live frame. Frame pixels are still
-/// written only by the core. `AU` (Authenticated Users) gets read-only (`GR`)
-/// so cross-session readers can map the buffer, but cannot write frames or the
-/// `readers` counter.
-pub const BUFFER_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GR;;;AU)(A;;GRGW;;;LS)";
+/// written only by the core.
+///
+/// `IU` (Interactive Users, `S-1-5-4`) gets `GRGW` so the interactive desktop
+/// user running `phonecam.exe` unelevated can write frames even when the file
+/// was created by an elevated installer, registrar, or admin session (where
+/// Windows sets the file owner to `BUILTIN\Administrators`, so neither `BA` nor
+/// `OW` matches an unelevated UAC split token or standard user). `AU`
+/// (Authenticated Users) remains strictly read-only (`GR`) so non-interactive
+/// authenticated processes and background logons can map the buffer to read
+/// frames without modifying pixels or the `readers` counter.
+pub const BUFFER_SDDL: &str =
+    "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GR;;;AU)(A;;GRGW;;;LS)";
 
 /// Restrictive DACL for the `C:\ProgramData\PhoneCam` directory itself so
 /// unprivileged users can read `framebuffer-v2.bin` without planting DLLs or
@@ -181,8 +189,9 @@ mod tests {
         assert_eq!(BUFFER_PATH, r"C:\ProgramData\PhoneCam\framebuffer-v2.bin");
         assert_eq!(
             BUFFER_SDDL,
-            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GR;;;AU)(A;;GRGW;;;LS)"
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GR;;;AU)(A;;GRGW;;;LS)"
         );
+        assert!(BUFFER_SDDL.contains("(A;;GRGW;;;IU)"));
         assert!(BUFFER_SDDL.contains("(A;;GR;;;AU)"));
         assert!(!BUFFER_SDDL.contains("(A;;GRGW;;;AU)"));
     }

@@ -63,6 +63,7 @@
     const modeButtons = document.querySelectorAll("[data-hero-media]");
     const heroImg = document.getElementById("hero-showcase-img");
     const statusLabel = document.getElementById("hero-media-status-label");
+    const tallyDot = document.getElementById("hero-tally-dot");
 
     modeButtons.forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -79,13 +80,15 @@
             heroImg.width = 960;
             heroImg.height = 600;
             heroImg.alt = "PhoneCam desktop window streaming live 60 FPS video capture";
-            statusLabel.textContent = "Live Motion Capture (GIF)";
+            statusLabel.textContent = "Live Capture (GIF)";
+            if (tallyDot) tallyDot.hidden = false;
           } else {
             heroImg.src = "assets/hero-showcase.png";
             heroImg.width = 1600;
             heroImg.height = 900;
             heroImg.alt = "PhoneCam Studio desktop GPUI interface streaming live video alongside the Android Camera2 companion app";
-            statusLabel.textContent = "Studio Showcase";
+            statusLabel.textContent = "Desktop + Android";
+            if (tallyDot) tallyDot.hidden = true;
           }
         }
       });
@@ -214,7 +217,7 @@
       if (framingReticle && framingLabel) {
         const showReticle = state.autoFrame || state.zoom > 1.0 || state.trackingLocked;
         framingReticle.hidden = !showReticle;
-        const lockText = state.trackingLocked ? "LOCKED" : "ONE-EURO PTZ";
+        const lockText = state.trackingLocked ? "LOCKED" : "AUTO-FRAME";
         framingLabel.textContent = `${lockText} · ${effectiveZoom.toFixed(2)}x`;
       }
 
@@ -225,9 +228,9 @@
       if (capNoticeBar && capNoticeText) {
         capNoticeBar.classList.toggle("is-capped", state.cappedNotice);
         if (state.cappedNotice) {
-          capNoticeText.textContent = "Sensor cap: 4K locks to 30 fps max. Switch to 1080p or 720p to run 60 fps.";
+          capNoticeText.textContent = "Sensor cap: 4K locks to 30 fps max. Switch to 1080p or 720p for 60 fps.";
         } else {
-          capNoticeText.textContent = `${state.res} at ${state.fps} fps active. GPUI preview and Virtual Camera share one openh264 decode.`;
+          capNoticeText.textContent = `${state.res} at ${state.fps} fps active. Window preview and Virtual Camera share one openh264 decode.`;
         }
       }
     }
@@ -307,16 +310,16 @@
       activeCard.classList.add("is-running");
 
       const labels = {
-        palm: { pending: "Hold Open Palm...", done: "Tracking Lock Toggled", sub: "500ms hold confirmed" },
-        peace: { pending: "Hold Peace / V-Sign...", done: "Zoom Toggled", sub: "2.0x <-> 1.0x PTZ step" },
-        shaka: { pending: "Hold Shaka...", done: "Framing Reset (1.0x)", sub: "Centered (0.50, 0.50)" }
+        palm: { pending: "Hold Open Palm...", done: "Tracking Lock Toggled", sub: "0.5s hold confirmed" },
+        peace: { pending: "Hold Peace / V-Sign...", done: "Zoom Toggled", sub: "2.0x / 1.0x zoom" },
+        shaka: { pending: "Hold Shaka...", done: "Framing Reset (1.0x)", sub: "Centered in frame" }
       };
       const meta = labels[gestureKey];
       if (!meta) return;
 
       gestureHud.hidden = false;
       gestureChipTitle.textContent = meta.pending;
-      gestureChipSub.textContent = "Holding 0.5s debounce ring";
+      gestureChipSub.textContent = "Hold pose for 0.5s";
 
       holdRingCircle.style.transition = "none";
       holdRingCircle.style.strokeDashoffset = "113.1";
@@ -337,7 +340,7 @@
           state.zoom = state.zoom >= 1.9 ? 1.0 : 2.0;
           state.autoFrame = state.zoom > 1.0;
           gestureChipTitle.textContent = state.zoom > 1.0 ? "2.0x Zoom Active" : "1.0x Wide Active";
-          gestureChipSub.textContent = "Peace / V-Sign · One-Euro PTZ";
+          gestureChipSub.textContent = "Peace / V-Sign · Auto-frame zoom";
         } else if (gestureKey === "shaka") {
           state.zoom = 1.0;
           state.autoFrame = false;

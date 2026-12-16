@@ -27,9 +27,9 @@ use ort::session::Session;
 use ort::value::{TensorRef, ValueType};
 use serde::{Deserialize, Serialize};
 
-use crate::face_detect::{FaceDetector, FaceRect};
+use crate::face_detect::{is_skin_ycbcr, FaceDetector, FaceRect};
 use crate::gesture::{
-    GestureDetector, GestureEvent, GestureMode, GesturePrototypeBank, HandGesture,
+    GestureDetector, GestureEvent, GestureMode, GesturePrototypeBank, HandGesture, HandKeypoints,
 };
 
 /// Five YuNet facial landmarks `[right_eye, left_eye, nose_tip, right_mouth, left_mouth]`
@@ -1720,6 +1720,401 @@ pub(crate) fn downscale_upright_bgra(
 }
 
 /* ------------------------------------------------------------------ */
+/* MediaPipe Palm Detection & 21-Keypoint HandPose ONNX Wrappers      */
+/* ------------------------------------------------------------------ */
+
+const PALM_INPUT_SIZE: usize = 192;
+const HANDPOSE_INPUT_SIZE: usize = 224;
+const PALM_ANCHOR_COUNT: usize = 2016;
+const PALM_SCORE_THRESHOLD: f32 = 0.45;
+const PALM_NMS_IOU_THRESHOLD: f32 = 0.30;
+const HANDPOSE_CONF_THRESHOLD: f32 = 0.55;
+const PALM_TRACK_REFRESH_FRAMES: u8 = 5;
+
+#[derive(Debug, Clone, Copy)]
+struct PalmDetection {
+    /// `[x0, y0, x1, y1]` in upright pixel coordinates.
+    bbox: [f32; 4],
+    /// Wrist (`0`) and middle-finger MCP (`2`) in upright pixel coordinates.
+    wrist: [f32; 2],
+    middle_mcp: [f32; 2],
+    score: f32,
+}
+
+fn build_palm_anchors() -> [[f32; 2]; PALM_ANCHOR_COUNT] {
+    let mut anchors = [[0.0f32; 2]; PALM_ANCHOR_COUNT];
+    let mut idx = 0usize;
+    for (grid, n_anc) in [(24usize, 2usize), (12usize, 6usize)] {
+        let g = grid as f32;
+        for y in 0..grid {
+            let cy = (y as f32 + 0.5) / g;
+            for x in 0..grid {
+                let cx = (x as f32 + 0.5) / g;
+                for _ in 0..n_anc {
+                    anchors[idx] = [cx, cy];
+                    idx += 1;
+                }
+            }
+        }
+    }
+    anchors
+}
+
+fn palm_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let ix0 = a[0].max(b[0]);
+    let iy0 = a[1].max(b[1]);
+    let ix1 = a[2].min(b[2]);
+    let iy1 = a[3].min(b[3]);
+    let iw = (ix1 - ix0).max(0.0);
+    let ih = (iy1 - iy0).max(0.0);
+    let inter = iw * ih;
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let area_a = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+    let area_b = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+    inter / (area_a + area_b - inter).max(1e-6)
+}
+
+struct PalmDetModel {
+    session: Session,
+    input_buf: Vec<f32>,
+    anchors: [[f32; 2]; PALM_ANCHOR_COUNT],
+    candidates: Vec<PalmDetection>,
+}
+
+impl PalmDetModel {
+    fn new(session: Session) -> Self {
+        Self {
+            session,
+            input_buf: vec![0.0f32; PALM_INPUT_SIZE * PALM_INPUT_SIZE * 3],
+            anchors: build_palm_anchors(),
+            candidates: Vec::with_capacity(32),
+        }
+    }
+
+    fn detect(&mut self, bgra: &[u8], width: usize, height: usize, out: &mut Vec<PalmDetection>) {
+        out.clear();
+        if width == 0 || height == 0 || bgra.len() < width * height * 4 {
+            return;
+        }
+        fill_nhwc_rgb_01(
+            bgra,
+            width,
+            height,
+            PALM_INPUT_SIZE,
+            PALM_INPUT_SIZE,
+            &mut self.input_buf,
+        );
+        let Ok(tensor) = TensorRef::from_array_view((
+            [1usize, PALM_INPUT_SIZE, PALM_INPUT_SIZE, 3],
+            self.input_buf.as_slice(),
+        )) else {
+            return;
+        };
+        let Ok(outputs) = self.session.run(ort::inputs![tensor]) else {
+            return;
+        };
+        if outputs.len() < 2 {
+            return;
+        }
+
+        // Match outputs by last-dimension size (18-col box/landmark deltas vs 1-col score logits).
+        let (o0_shape, o0_data) = match outputs[0].try_extract_tensor::<f32>() {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let (o1_shape, o1_data) = match outputs[1].try_extract_tensor::<f32>() {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let (preds, logits) =
+            if o0_shape.last().copied() == Some(18) && o1_shape.last().copied() == Some(1) {
+                (o0_data, o1_data)
+            } else if o1_shape.last().copied() == Some(18) && o0_shape.last().copied() == Some(1) {
+                (o1_data, o0_data)
+            } else {
+                return;
+            };
+
+        if logits.len() < PALM_ANCHOR_COUNT || preds.len() < PALM_ANCHOR_COUNT * 18 {
+            return;
+        }
+
+        let rect = fit_letterbox(width, height, PALM_INPUT_SIZE, PALM_INPUT_SIZE);
+        let inv_sx = width as f32 / rect.w.max(1) as f32;
+        let inv_sy = height as f32 / rect.h.max(1) as f32;
+        let off_x = rect.off_x as f32;
+        let off_y = rect.off_y as f32;
+        let input_f = PALM_INPUT_SIZE as f32;
+
+        self.candidates.clear();
+        for i in 0..PALM_ANCHOR_COUNT {
+            let score = sigmoid(logits[i].clamp(-40.0, 40.0));
+            if score < PALM_SCORE_THRESHOLD {
+                continue;
+            }
+            let base = i * 18;
+            let cx_m = preds[base] + self.anchors[i][0] * input_f;
+            let cy_m = preds[base + 1] + self.anchors[i][1] * input_f;
+            let bw_m = preds[base + 2];
+            let bh_m = preds[base + 3];
+
+            let x0 = ((cx_m - bw_m * 0.5) - off_x) * inv_sx;
+            let y0 = ((cy_m - bh_m * 0.5) - off_y) * inv_sy;
+            let x1 = ((cx_m + bw_m * 0.5) - off_x) * inv_sx;
+            let y1 = ((cy_m + bh_m * 0.5) - off_y) * inv_sy;
+
+            // Palm landmarks: 0 = wrist, 2 = middle-finger MCP (pairs at offsets 4 + 2*k).
+            let wx_m = preds[base + 4] + self.anchors[i][0] * input_f;
+            let wy_m = preds[base + 5] + self.anchors[i][1] * input_f;
+            let mx_m = preds[base + 8] + self.anchors[i][0] * input_f;
+            let my_m = preds[base + 9] + self.anchors[i][1] * input_f;
+
+            self.candidates.push(PalmDetection {
+                bbox: [x0, y0, x1, y1],
+                wrist: [(wx_m - off_x) * inv_sx, (wy_m - off_y) * inv_sy],
+                middle_mcp: [(mx_m - off_x) * inv_sx, (my_m - off_y) * inv_sy],
+                score,
+            });
+        }
+
+        self.candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+        for cand in &self.candidates {
+            if out.len() >= 2 {
+                break;
+            }
+            let overlaps = out
+                .iter()
+                .any(|kept| palm_iou(kept.bbox, cand.bbox) > PALM_NMS_IOU_THRESHOLD);
+            if !overlaps {
+                out.push(*cand);
+            }
+        }
+    }
+}
+
+struct HandPoseModel {
+    session: Session,
+    input_buf: Vec<f32>,
+}
+
+impl HandPoseModel {
+    fn new(session: Session) -> Self {
+        Self {
+            session,
+            input_buf: vec![0.0f32; HANDPOSE_INPUT_SIZE * HANDPOSE_INPUT_SIZE * 3],
+        }
+    }
+
+    fn infer(
+        &mut self,
+        bgra: &[u8],
+        width: usize,
+        height: usize,
+        palm: &PalmDetection,
+    ) -> Option<HandKeypoints> {
+        if width == 0 || height == 0 || bgra.len() < width * height * 4 {
+            return None;
+        }
+
+        let dx_axis = palm.middle_mcp[0] - palm.wrist[0];
+        let dy_axis = palm.middle_mcp[1] - palm.wrist[1];
+        let mut radians = std::f32::consts::FRAC_PI_2 - (-dy_axis).atan2(dx_axis);
+        radians -= 2.0
+            * std::f32::consts::PI
+            * ((radians + std::f32::consts::PI) / (2.0 * std::f32::consts::PI)).floor();
+
+        let bw = (palm.bbox[2] - palm.bbox[0]).max(1.0);
+        let bh = (palm.bbox[3] - palm.bbox[1]).max(1.0);
+        let cx = 0.5 * (palm.bbox[0] + palm.bbox[2]) + 0.5 * bh * radians.sin();
+        let cy = 0.5 * (palm.bbox[1] + palm.bbox[3]) - 0.5 * bh * radians.cos();
+        let box_size = bw.max(bh) * 2.6;
+        let scale = HANDPOSE_INPUT_SIZE as f32 / box_size.max(1.0);
+        let inv_scale = 1.0 / scale;
+        let cos_a = radians.cos();
+        let sin_a = radians.sin();
+        let half_in = HANDPOSE_INPUT_SIZE as f32 * 0.5;
+        let inv_255 = 1.0f32 / 255.0;
+        let max_sx = (width - 1) as f32;
+        let max_sy = (height - 1) as f32;
+
+        // Zero-allocation upright bilinear affine crop into `[1, 224, 224, 3]` RGB [0, 1].
+        for dy in 0..HANDPOSE_INPUT_SIZE {
+            let v = (dy as f32 - half_in) * inv_scale;
+            let row_off = dy * HANDPOSE_INPUT_SIZE * 3;
+            for dx in 0..HANDPOSE_INPUT_SIZE {
+                let u = (dx as f32 - half_in) * inv_scale;
+                let sx = cx + cos_a * u - sin_a * v;
+                let sy = cy + sin_a * u + cos_a * v;
+                let di = row_off + dx * 3;
+                if sx < 0.0 || sy < 0.0 || sx > max_sx || sy > max_sy {
+                    self.input_buf[di] = 0.0;
+                    self.input_buf[di + 1] = 0.0;
+                    self.input_buf[di + 2] = 0.0;
+                    continue;
+                }
+                let x0 = sx.floor() as usize;
+                let y0 = sy.floor() as usize;
+                let x1 = (x0 + 1).min(width - 1);
+                let y1 = (y0 + 1).min(height - 1);
+                let wx = sx - x0 as f32;
+                let wy = sy - y0 as f32;
+                let i00 = (y0 * width + x0) * 4;
+                let i10 = (y0 * width + x1) * 4;
+                let i01 = (y1 * width + x0) * 4;
+                let i11 = (y1 * width + x1) * 4;
+
+                let w00 = (1.0 - wx) * (1.0 - wy);
+                let w10 = wx * (1.0 - wy);
+                let w01 = (1.0 - wx) * wy;
+                let w11 = wx * wy;
+
+                let r = bgra[i00 + 2] as f32 * w00
+                    + bgra[i10 + 2] as f32 * w10
+                    + bgra[i01 + 2] as f32 * w01
+                    + bgra[i11 + 2] as f32 * w11;
+                let g = bgra[i00 + 1] as f32 * w00
+                    + bgra[i10 + 1] as f32 * w10
+                    + bgra[i01 + 1] as f32 * w01
+                    + bgra[i11 + 1] as f32 * w11;
+                let b = bgra[i00] as f32 * w00
+                    + bgra[i10] as f32 * w10
+                    + bgra[i01] as f32 * w01
+                    + bgra[i11] as f32 * w11;
+
+                self.input_buf[di] = r * inv_255;
+                self.input_buf[di + 1] = g * inv_255;
+                self.input_buf[di + 2] = b * inv_255;
+            }
+        }
+
+        let tensor = TensorRef::from_array_view((
+            [1usize, HANDPOSE_INPUT_SIZE, HANDPOSE_INPUT_SIZE, 3],
+            self.input_buf.as_slice(),
+        ))
+        .ok()?;
+        let outputs = self.session.run(ort::inputs![tensor]).ok()?;
+        if outputs.len() < 4 {
+            return None;
+        }
+
+        let conf_out = outputs.get("Identity_1").unwrap_or(&outputs[1]);
+        let (_, conf_data) = conf_out.try_extract_tensor::<f32>().ok()?;
+        let confidence = *conf_data.first()?;
+        if !confidence.is_finite() || confidence < HANDPOSE_CONF_THRESHOLD {
+            return None;
+        }
+
+        let crop_out = outputs.get("Identity").unwrap_or(&outputs[0]);
+        let (_, crop_data) = crop_out.try_extract_tensor::<f32>().ok()?;
+        let world_out = outputs.get("Identity_3").unwrap_or(&outputs[3]);
+        let (_, world_data) = world_out.try_extract_tensor::<f32>().ok()?;
+        if crop_data.len() < 63 || world_data.len() < 63 {
+            return None;
+        }
+
+        let mut lm_crop = [[0.0f32; 3]; 21];
+        let mut lm_img_norm = [[0.0f32; 2]; 21];
+        let mut lm_world = [[0.0f32; 3]; 21];
+        let inv_w = 1.0 / width as f32;
+        let inv_h = 1.0 / height as f32;
+
+        for k in 0..21 {
+            let b = k * 3;
+            let lx = crop_data[b];
+            let ly = crop_data[b + 1];
+            let lz = crop_data[b + 2];
+            lm_crop[k] = [lx, ly, lz];
+
+            let u = (lx - half_in) * inv_scale;
+            let v = (ly - half_in) * inv_scale;
+            let ix = cx + cos_a * u - sin_a * v;
+            let iy = cy + sin_a * u + cos_a * v;
+            lm_img_norm[k] = [ix * inv_w, iy * inv_h];
+            lm_world[k] = [world_data[b], world_data[b + 1], world_data[b + 2]];
+        }
+
+        Some(HandKeypoints {
+            lm_crop,
+            lm_img_norm,
+            img_aspect: width as f32 * inv_h,
+            lm_world,
+            confidence,
+        })
+    }
+}
+
+fn palm_from_keypoints(kp: &HandKeypoints, width: usize, height: usize) -> PalmDetection {
+    const PALM_IDS: [usize; 7] = [0, 1, 2, 5, 9, 13, 17];
+    let w = width as f32;
+    let h = height as f32;
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for &id in &PALM_IDS {
+        let px = kp.lm_img_norm[id][0] * w;
+        let py = kp.lm_img_norm[id][1] * h;
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    PalmDetection {
+        bbox: [min_x, min_y, max_x, max_y],
+        wrist: [kp.lm_img_norm[0][0] * w, kp.lm_img_norm[0][1] * h],
+        middle_mcp: [kp.lm_img_norm[9][0] * w, kp.lm_img_norm[9][1] * h],
+        score: kp.confidence,
+    }
+}
+
+fn compute_face_skin_prior(
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+    face: FaceRect,
+) -> Option<(f32, f32)> {
+    if width == 0 || height == 0 || bgra.len() < width * height * 4 {
+        return None;
+    }
+    let x0 = ((face.x + face.width * 0.25).clamp(0.0, 1.0) * width as f32) as usize;
+    let x1 = ((face.x + face.width * 0.75).clamp(0.0, 1.0) * width as f32) as usize;
+    let y0 = ((face.y + face.height * 0.25).clamp(0.0, 1.0) * height as f32) as usize;
+    let y1 = ((face.y + face.height * 0.75).clamp(0.0, 1.0) * height as f32) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let step_x = ((x1 - x0) / 16).max(1);
+    let step_y = ((y1 - y0) / 16).max(1);
+    let mut sum_cb = 0.0f32;
+    let mut sum_cr = 0.0f32;
+    let mut count = 0usize;
+    let mut y = y0;
+    while y < y1 {
+        let row = y * width * 4;
+        let mut x = x0;
+        while x < x1 {
+            let i = row + x * 4;
+            let (is_skin, _, cb, cr) = is_skin_ycbcr(bgra[i + 2], bgra[i + 1], bgra[i]);
+            if is_skin {
+                sum_cb += cb as f32;
+                sum_cr += cr as f32;
+                count += 1;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if count >= 8 {
+        Some((sum_cb / count as f32, sum_cr / count as f32))
+    } else {
+        None
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* LocalVisionEngine (Synchronous Local AI + Graceful CPU Fallback)   */
 /* ------------------------------------------------------------------ */
 
@@ -1730,11 +2125,17 @@ pub struct LocalVisionEngine {
     backend: MlBackendStatus,
     yunet: Option<YunetModel>,
     segmenter: Option<SelfieSegmenterModel>,
+    palm_det: Option<PalmDetModel>,
+    hand_pose: Option<HandPoseModel>,
     fallback_face: FaceDetector,
     gesture: GestureDetector,
     last_face: Option<FaceRect>,
     last_landmarks: Option<FaceLandmarks5>,
     frames_without_face: usize,
+    tracked_palms: Vec<PalmDetection>,
+    palm_scratch: Vec<PalmDetection>,
+    hand_kp_scratch: Vec<HandKeypoints>,
+    palm_refresh_countdown: u8,
     /// Pre-allocated upright scratch used by `detect_face_rotated` when YuNet is active.
     rotated_scratch: Vec<u8>,
     /// Retained so each ONNX session can be built lazily on first need (PM-3 = B).
@@ -1743,6 +2144,7 @@ pub struct LocalVisionEngine {
     ort_env_attempted: bool,
     yunet_attempted: bool,
     segmenter_attempted: bool,
+    hand_models_attempted: bool,
 }
 
 /// Backend precedence when models load one at a time: DirectML wins over CPU,
@@ -1769,17 +2171,24 @@ impl LocalVisionEngine {
             backend: MlBackendStatus::FastCpuFallback,
             yunet: None,
             segmenter: None,
+            palm_det: None,
+            hand_pose: None,
             fallback_face: FaceDetector::new(),
             gesture: GestureDetector::with_mode(config.gesture_mode),
             last_face: None,
             last_landmarks: None,
             frames_without_face: 100,
+            tracked_palms: Vec::with_capacity(2),
+            palm_scratch: Vec::with_capacity(2),
+            hand_kp_scratch: Vec::with_capacity(2),
+            palm_refresh_countdown: 0,
             rotated_scratch: vec![0u8; MAILBOX_MAX_BYTES],
             config: config.clone(),
             ort_env: None,
             ort_env_attempted: false,
             yunet_attempted: false,
             segmenter_attempted: false,
+            hand_models_attempted: false,
         }
     }
 
@@ -1795,8 +2204,13 @@ impl LocalVisionEngine {
         self.config.compute_mode = mode;
         self.yunet = None;
         self.segmenter = None;
+        self.palm_det = None;
+        self.hand_pose = None;
         self.yunet_attempted = false;
         self.segmenter_attempted = false;
+        self.hand_models_attempted = false;
+        self.tracked_palms.clear();
+        self.palm_refresh_countdown = 0;
         self.backend = MlBackendStatus::FastCpuFallback;
     }
 
@@ -1943,6 +2357,58 @@ impl LocalVisionEngine {
         }
     }
 
+    /// Builds the MediaPipe Palm Detection + 21-Keypoint HandPose sessions on first gesture
+    /// need (`want_gesture == true` and `compute_mode != PureRustOnly`); no-op afterwards.
+    fn ensure_hand_models(&mut self) {
+        if (self.palm_det.is_some() && self.hand_pose.is_some()) || self.hand_models_attempted {
+            return;
+        }
+        self.hand_models_attempted = true;
+        if self.onnx_disabled() {
+            return;
+        }
+        let Some(palm_path) = discover_model_file(
+            self.config.model_dir.as_deref(),
+            &[
+                "palm_detection_mediapipe_2023feb.onnx",
+                "palm_detection_mediapipe.onnx",
+            ],
+        ) else {
+            return;
+        };
+        let Some(pose_path) = discover_model_file(
+            self.config.model_dir.as_deref(),
+            &[
+                "handpose_estimation_mediapipe_2023feb.onnx",
+                "handpose_estimation_mediapipe.onnx",
+            ],
+        ) else {
+            return;
+        };
+        let Some(env) = self.ort_environment() else {
+            return;
+        };
+        let palm_res = build_session_with_best_ep(&env, &palm_path, self.config.compute_mode);
+        let pose_res = build_session_with_best_ep(&env, &pose_path, self.config.compute_mode);
+        match (palm_res, pose_res) {
+            (Ok((palm_sess, b_palm)), Ok((pose_sess, b_pose))) => {
+                tracing::info!(
+                    palm = %palm_path.display(),
+                    pose = %pose_path.display(),
+                    backend = b_pose.status_label(),
+                    "Loaded local MediaPipe PalmDet + HandPose ONNX models"
+                );
+                self.backend = promote_backend(self.backend, b_palm);
+                self.backend = promote_backend(self.backend, b_pose);
+                self.palm_det = Some(PalmDetModel::new(palm_sess));
+                self.hand_pose = Some(HandPoseModel::new(pose_sess));
+            }
+            (Err(err), _) | (_, Err(err)) => {
+                tracing::warn!("{err}; hand gestures will use PureRust fallback");
+            }
+        }
+    }
+
     /// Returns the active inference backend status.
     pub fn backend_status(&self) -> MlBackendStatus {
         self.backend
@@ -1962,6 +2428,11 @@ impl LocalVisionEngine {
     /// True if the local MediaPipe Selfie Segmentation ONNX model is loaded and active.
     pub fn has_segmentation_model(&self) -> bool {
         self.segmenter.is_some()
+    }
+
+    /// True if both MediaPipe Palm Detection and 21-Keypoint HandPose ONNX models are loaded.
+    pub fn has_hand_models(&self) -> bool {
+        self.palm_det.is_some() && self.hand_pose.is_some()
     }
 
     /// Honest Portrait Bokeh status: a loaded segmenter produces real mattes;
@@ -1986,6 +2457,8 @@ impl LocalVisionEngine {
         self.last_face = None;
         self.last_landmarks = None;
         self.frames_without_face = 100;
+        self.tracked_palms.clear();
+        self.palm_refresh_countdown = 0;
     }
 
     fn smooth_landmarks(&mut self, raw: Option<FaceLandmarks5>) -> Option<FaceLandmarks5> {
@@ -2165,7 +2638,88 @@ impl LocalVisionEngine {
         face: Option<FaceRect>,
         dt_ms: u32,
     ) -> GestureResult {
-        let chroma_prior = self.fallback_face.skin_chroma_prior();
+        let landmarks = self.last_landmarks;
+        self.detect_gesture_upright_with_landmarks(
+            upright_bgra,
+            width,
+            height,
+            face,
+            landmarks.as_ref(),
+            dt_ms,
+        )
+    }
+
+    /// Detects hand gestures using MediaPipe PalmDet + 21-Keypoint HandPose ONNX when staged
+    /// (and `compute_mode != PureRustOnly`), or falls back cleanly to `GestureDetector` PureRust.
+    pub fn detect_gesture_upright_with_landmarks(
+        &mut self,
+        upright_bgra: &[u8],
+        width: usize,
+        height: usize,
+        face: Option<FaceRect>,
+        face_landmarks: Option<&FaceLandmarks5>,
+        dt_ms: u32,
+    ) -> GestureResult {
+        self.ensure_hand_models();
+        if let (Some(palm_det), Some(hand_pose)) = (self.palm_det.as_mut(), self.hand_pose.as_mut())
+        {
+            let run_full_palm = self.tracked_palms.is_empty() || self.palm_refresh_countdown == 0;
+            if run_full_palm {
+                palm_det.detect(upright_bgra, width, height, &mut self.palm_scratch);
+            } else {
+                self.palm_scratch.clear();
+                self.palm_scratch.extend_from_slice(&self.tracked_palms);
+            }
+
+            self.hand_kp_scratch.clear();
+            for palm in &self.palm_scratch {
+                if let Some(kp) = hand_pose.infer(upright_bgra, width, height, palm) {
+                    self.hand_kp_scratch.push(kp);
+                }
+            }
+
+            // If tracked ROI lost the hand mid-stream, immediately fall back to full palm sweep.
+            if !run_full_palm && self.hand_kp_scratch.is_empty() {
+                palm_det.detect(upright_bgra, width, height, &mut self.palm_scratch);
+                for palm in &self.palm_scratch {
+                    if let Some(kp) = hand_pose.infer(upright_bgra, width, height, palm) {
+                        self.hand_kp_scratch.push(kp);
+                    }
+                }
+            }
+
+            self.tracked_palms.clear();
+            if !self.hand_kp_scratch.is_empty() {
+                for kp in &self.hand_kp_scratch {
+                    self.tracked_palms
+                        .push(palm_from_keypoints(kp, width, height));
+                }
+                self.palm_refresh_countdown = if run_full_palm {
+                    PALM_TRACK_REFRESH_FRAMES
+                } else {
+                    self.palm_refresh_countdown.saturating_sub(1)
+                };
+            } else {
+                self.palm_refresh_countdown = 0;
+            }
+
+            let event = self.gesture.detect_from_keypoints_dt(
+                &self.hand_kp_scratch,
+                face,
+                face_landmarks,
+                dt_ms,
+            );
+            return GestureResult {
+                event,
+                hold_progress: self.gesture.hold_progress(),
+                mode: self.gesture.mode(),
+            };
+        }
+
+        let chroma_prior = self
+            .fallback_face
+            .skin_chroma_prior()
+            .or_else(|| face.and_then(|f| compute_face_skin_prior(upright_bgra, width, height, f)));
         let event = self.gesture.detect_with_chroma_dt(
             upright_bgra,
             width,
@@ -2753,11 +3307,12 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
         };
 
         let (gesture, active_candidate, hold_progress) = if consumer.want_gesture {
-            let res = engine.detect_gesture_upright(
+            let res = engine.detect_gesture_upright_with_landmarks(
                 frame_slice,
                 consumer.width,
                 consumer.height,
                 face,
+                landmarks.as_ref(),
                 dt_ms,
             );
             (
@@ -3287,5 +3842,34 @@ mod tests {
         assert!((pts[0].0 - (0.6 * 8.0 / 32.0)).abs() < 1e-4);
         assert!((pts[1].0 - (1.4 * 8.0 / 32.0)).abs() < 1e-4);
         assert!(pts[1].0 > pts[0].0);
+    }
+
+    #[test]
+    fn local_vision_engine_lazy_loads_hand_models_only_on_gesture_request() {
+        let cfg = VisionConfig {
+            disable_onnx: true,
+            ..VisionConfig::default()
+        };
+        let mut engine = LocalVisionEngine::new(&cfg);
+        assert!(!engine.hand_models_attempted);
+        assert!(!engine.has_hand_models());
+
+        let bgra = make_synthetic_face_bgra(320, 180);
+        let _ = engine.detect_face_upright(&bgra, 320, 180);
+        assert!(!engine.hand_models_attempted);
+
+        let _ = engine.detect_gesture_upright(&bgra, 320, 180, None, 33);
+        assert!(engine.hand_models_attempted);
+        assert!(!engine.has_hand_models());
+    }
+
+    #[test]
+    fn palm_anchor_count_and_iou_match_mediapipe_grid() {
+        let anchors = build_palm_anchors();
+        assert_eq!(anchors.len(), PALM_ANCHOR_COUNT);
+        assert!((anchors[0][0] - (0.5 / 24.0)).abs() < 1e-6);
+        assert!((anchors[2015][0] - (11.5 / 12.0)).abs() < 1e-6);
+        assert!((palm_iou([0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 10.0, 10.0]) - 1.0).abs() < 1e-6);
+        assert!(palm_iou([0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]) < 1e-6);
     }
 }

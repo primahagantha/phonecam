@@ -31,10 +31,12 @@ set_target_properties(PhoneCamVirtualCamera PROPERTIES
 
 add_executable(phonecam-vcam-register
     phonecam_vcam_register.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/src/frame_shm.cpp
 )
 
 target_include_directories(phonecam-vcam-register PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared/include
 )
 
 # Note: Do NOT link mfsensorgroup.lib statically! mfsensorgroup.dll is Windows 11+

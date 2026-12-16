@@ -96,28 +96,39 @@ impl FailureCode {
                 "The last frame stays on the virtual camera while PhoneCam retries.".into()
             }
             Self::NoDevice => {
-                "Your phone scans one code, and this PC remembers it from then on.".into()
+                "Scan the pairing QR code with PhoneCam on your phone, or plug in a USB cable.".into()
             }
             Self::Denied => "Approve the next request on this PC to connect.".into(),
-            Self::TokenExpired => "Codes work once and last five minutes.".into(),
+            Self::TokenExpired => "Each pairing code works once and expires after 5 minutes. Show a new code to pair.".into(),
             Self::Busy => "Stop the stream on the other phone, then try again.".into(),
             Self::VersionMismatch => {
                 "Update the PhoneCam app on your phone to match this PC.".into()
             }
-            Self::BadRequest => "Try connecting again from your phone.".into(),
-            Self::ApprovalPending => "A prompt is open on this PC.".into(),
-            Self::StreamEnded => "The phone stopped sending. You can start it again.".into(),
+            Self::BadRequest => "Could not read the message from your phone. Make sure both apps are up to date and reconnect.".into(),
+            Self::ApprovalPending => "Check the pairing prompt on this PC to allow or deny your phone.".into(),
+            Self::StreamEnded => "The phone stopped sending. Click Start Streaming to try again.".into(),
             Self::Generic => get("message"),
             Self::UsbMissing => {
-                "PhoneCam ships Google's Android platform tools, but they are missing from this copy. Reinstall PhoneCam, or install them yourself and check again.".into()
+                "Android platform tools (adb.exe) are missing from this install. Reinstall PhoneCam or download platform-tools.".into()
             }
             Self::UsbUnauthorized => {
-                "USB connected. Approve \"USB debugging\" on your phone.".into()
+                "USB cable detected. Unlock your phone and tap Allow on the USB debugging prompt.".into()
             }
             Self::AdbOffline => {
-                "An ADB device went offline. Reconnect your USB cable, or reconnect or remove stale wireless ADB entries.".into()
+                "Your phone went offline in ADB. Replug the USB cable, or disconnect stale wireless ADB devices.".into()
             }
-            Self::VcamUnavailable => get("message"),
+            Self::VcamUnavailable => {
+                let msg = get("message");
+                if msg.is_empty() {
+                    "Virtual camera could not start. Click Re-register camera or restart PhoneCam as administrator.".into()
+                } else if msg.to_ascii_lowercase().contains("access is denied") {
+                    format!(
+                        "Windows denied write access to the shared camera buffer. Click Re-register camera or restart PhoneCam as administrator. ({msg})"
+                    )
+                } else {
+                    msg
+                }
+            }
             Self::ResolutionDowngraded => format!(
                 "{} is not available on this phone. Using {} instead.",
                 get("requested"),
@@ -125,10 +136,10 @@ impl FailureCode {
             ),
             Self::QualityChanged => format!("Now streaming at {}.", get("rung")),
             Self::DecoderFailed => {
-                "The virtual camera is unaffected; this window cannot show the picture.".into()
+                "The preview in this window hit a decode error, but your Virtual Camera feed is unaffected.".into()
             }
             Self::DecoderUnsupported => {
-                "The virtual camera is unaffected by this.".into()
+                "Preview decoding is unavailable in this build, but your Virtual Camera still works normally.".into()
             }
             Self::PairOk => format!("{} is connected.", get("name")),
             Self::PhoneAppMissing => {
@@ -1362,5 +1373,18 @@ mod tests {
         assert!(!is_wireless_adb_serial("USB_TEST_DEVICE_01"));
         assert!(!is_wireless_adb_serial("emulator-5554"));
         assert!(!is_wireless_adb_serial(""));
+    }
+
+    #[test]
+    fn vcam_unavailable_explains_access_denied_clearly() {
+        let body = FailureCode::VcamUnavailable.body(&[(
+            "message".into(),
+            "Could not open the virtual camera frame bus: Access is denied.".into(),
+        )]);
+        assert!(body.contains("Re-register camera"));
+        assert!(body.contains("Access is denied."));
+
+        let empty_body = FailureCode::VcamUnavailable.body(&[]);
+        assert!(empty_body.contains("Re-register camera"));
     }
 }

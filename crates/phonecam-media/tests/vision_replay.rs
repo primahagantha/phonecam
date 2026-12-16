@@ -354,3 +354,40 @@ fn gate4_personal_calibration_background_modes_and_2d_ar_smoke() {
     apply_studio_vignette(&mut ar_frame, 320, 180, 0.85);
     assert!(ar_frame[0] < 160);
 }
+
+#[test]
+fn gate5_staged_hand_models_and_keypoint_pipeline_smoke() {
+    use phonecam_media::{compute_keypoint_mlp_probs, extract_keypoint_features, HandKeypoints};
+
+    let cfg = VisionConfig {
+        gesture_mode: GestureMode::CoreThree,
+        ..VisionConfig::default()
+    };
+    let mut engine = LocalVisionEngine::new(&cfg);
+    let blank = solid_bgra(320, 180, 40, 40, 40);
+    let res = engine.detect_gesture_upright(&blank, 320, 180, None, 33);
+    assert_eq!(res.event.gesture, HandGesture::None);
+    assert!(!res.event.triggered);
+
+    // If `dist/unpacked/models` + `onnxruntime.dll` are present, verify hand models load cleanly.
+    if std::path::Path::new("dist/unpacked/models/palm_detection_mediapipe_2023feb.onnx").is_file()
+        && std::path::Path::new(r"C:\Program Files\PhoneCam\models\onnxruntime.dll").is_file()
+    {
+        assert!(engine.has_hand_models());
+    }
+
+    // Verify 34-D feature extraction + 8 KB MLP executes cleanly on valid keypoints.
+    let mut world = [[0.0f32; 3]; 21];
+    world[9] = [0.0, -0.08, 0.0];
+    let kp = HandKeypoints {
+        lm_crop: [[112.0, 112.0, 0.0]; 21],
+        lm_img_norm: [[0.5, 0.5]; 21],
+        img_aspect: 16.0 / 9.0,
+        lm_world: world,
+        confidence: 0.9,
+    };
+    let feats = extract_keypoint_features(&kp).expect("valid palm scale");
+    let probs = compute_keypoint_mlp_probs(&feats);
+    let sum: f32 = probs.iter().sum();
+    assert!((sum - 1.0).abs() < 1e-4);
+}

@@ -603,7 +603,7 @@ fn action_button(
         NoticeAction::StartStream => "Start streaming",
         NoticeAction::ConnectUsb => "Use the cable",
         NoticeAction::ReconnectAdb => "Reconnect ADB",
-        NoticeAction::RestartVcam => "Turn the camera off and on",
+        NoticeAction::RestartVcam => "Re-register camera",
         NoticeAction::Dismiss => "Dismiss",
         NoticeAction::InstallPhoneApp => "Install app on phone",
     };
@@ -1092,7 +1092,7 @@ pub fn connect_panel_with_ui(
                 .text_size(px(Type::XS))
                 .line_height(px(Type::LINE_XS))
                 .text_color(Text::HEADING)
-                .child("A phone is connected. Pairing another device will not disturb the current session.")
+                .child("A phone is connected. You can pair another phone without interrupting this stream.")
                 .into_any_element()],
         ));
     }
@@ -1204,7 +1204,7 @@ pub fn connect_panel_with_ui(
                 )),
         )
         .child(prose(
-            "Works directly over Wi-Fi - no USB cable or ADB debugging needed.",
+            "Connects directly over your Wi-Fi network. No USB cable or developer settings needed.",
         ))
         .into_any_element();
 
@@ -1349,7 +1349,7 @@ pub fn connect_panel_with_ui(
                         .gap(px(6.0))
                         .child(checklist_row(
                             "1.",
-                            "Enable Virtual Camera in Output tab",
+                            "Turn on Virtual Camera in the Output tab",
                             vcam_running,
                             if vcam_running { "Running" } else { "Off" },
                             if vcam_running { Tone::Ok } else { Tone::Neutral },
@@ -1417,7 +1417,7 @@ pub fn connect_panel_with_ui(
                     ),
             )
             .child(prose(
-                "Need PhoneCam on your phone? Open GitHub Releases to download the latest Android APK.",
+                "Need the Android app? Download the latest APK from GitHub Releases.",
             ))
             .into_any_element(),
     );
@@ -1791,11 +1791,11 @@ fn wireless_adb_optional_drawer(
 pub fn usb_tethering_status_text(endpoint: Option<&UsbTetheringEndpoint>) -> String {
     match endpoint {
         Some(e) if e.reachable => format!(
-            "USB tethering detected: {} ({}) \u{2014} phone can connect without ADB",
+            "USB tethering detected: {} ({}). Phone can connect without ADB",
             e.interface_name, e.ip
         ),
         Some(e) => format!(
-            "USB tethering detected: {} ({}) \u{2014} phone can connect without ADB (service port not reachable yet)",
+            "USB tethering detected: {} ({}). Phone can connect without ADB (service port not reachable yet)",
             e.interface_name, e.ip
         ),
         None => "No USB tethering detected.".to_string(),
@@ -2547,12 +2547,12 @@ fn hand_gesture_guide_card_with_ui(
         .focus_with(focus.as_deref_mut(), "labs-hand-gestures")
         .detail(Some(if gestures_enabled {
             if is_all_six {
-                "Hold 0.5s · Re-arms on release · All 6 poses"
+                "Hold any of the 6 poses for 0.5s, then lower your hand to reset"
             } else {
-                "Hold 0.5s · Re-arms on release · Palm Lock | V-Sign 2.0x | Shaka Reset"
+                "Hold Palm (Lock), V-Sign (2.0x Zoom), or Shaka (Reset) for 0.5s"
             }
         } else {
-            "Off · Hold a clear pose for 0.5s when enabled"
+            "Off. Enable to trigger zoom or tracking lock with hand poses"
         }))
         .on_change(|enabled, _window, _cx| push_effect(SideEffect::SetHandGestures(enabled)))
         .into_element();
@@ -2635,7 +2635,7 @@ fn hand_gesture_guide_card_with_ui(
                 .gap(px(Space::XS))
                 .child(pill_button_compact(
                     "gesture-mode-core3",
-                    "Core 3 (Reliable)",
+                    "3 Core Gestures",
                     !is_all_six,
                     false,
                     focus.as_deref_mut(),
@@ -2647,7 +2647,7 @@ fn hand_gesture_guide_card_with_ui(
                 ))
                 .child(pill_button_compact(
                     "gesture-mode-all6",
-                    "All 6 (Pro)",
+                    "All 6 Gestures",
                     is_all_six,
                     false,
                     focus.as_deref_mut(),
@@ -2662,12 +2662,25 @@ fn hand_gesture_guide_card_with_ui(
             let counts = state.prototype_counts;
             let total_saved = counts.iter().copied().sum::<u16>();
             let calibrating = state.calibrating_gesture;
+            let calibrating_label = calibrating.map(|g| match g {
+                phonecam_media::HandGesture::OpenPalm => "Open Palm",
+                phonecam_media::HandGesture::PeaceV => "V-Sign",
+                phonecam_media::HandGesture::ShakaCall => "Shaka",
+                phonecam_media::HandGesture::IndexPoint => "Index Point",
+                phonecam_media::HandGesture::PinchOk => "Pinch",
+                phonecam_media::HandGesture::ThumbsUp => "Thumbs Up",
+                phonecam_media::HandGesture::None => "Pose",
+            });
             let mut row = div()
                 .w_full()
                 .min_w(px(0.0))
+                .mt(px(Space::XS))
+                .pt(px(Space::MD))
+                .border_t_1()
+                .border_color(SHELL.border.alpha(0.55))
                 .flex()
                 .flex_col()
-                .gap(px(Space::XS))
+                .gap(px(Space::SM))
                 .child(
                     div()
                         .w_full()
@@ -2685,14 +2698,17 @@ fn hand_gesture_guide_card_with_ui(
                                 .text_color(Text::BODY)
                                 .child("Personal Calibration"),
                         )
-                        .child(if let Some(cal_g) = calibrating {
-                            chip(format!("Recording {:?}...", cal_g), Tone::Accent)
+                        .child(if let Some(cal_name) = calibrating_label {
+                            chip(format!("Recording {cal_name}..."), Tone::Accent)
                         } else if total_saved > 0 {
                             chip(format!("{total_saved} samples saved"), Tone::Ok)
                         } else {
-                            chip("Default weights", Tone::Neutral)
+                            chip("Default", Tone::Neutral)
                         }),
                 )
+                .child(prose(
+                    "Optional: record a 1-second sample of your own hand in this lighting if default detection misses a pose.",
+                ))
                 .child(
                     div()
                         .w_full()
@@ -3957,7 +3973,7 @@ pub fn capture_panel_with_ui(
                         }),
                     )
                     .into_any_element(),
-                Some("OLED Pure-Black ambient mode turns off display pixels to save battery and prevent burn-in while streaming.".into()),
+                Some("Pure Black turns off OLED pixels on your phone to save battery and prevent burn-in during long calls.".into()),
             ),
         ],
     ));
@@ -4273,7 +4289,7 @@ pub fn capture_panel_with_ui(
                 }))
                 .child(
                     Toggle::new(
-                        "Privacy-safe slate on matte fail",
+                        "Hide background if cutout fails",
                         state.settings.seg_failure_policy
                             == phonecam_media::SegFailurePolicy::PrivacySafe,
                     )
@@ -4281,7 +4297,7 @@ pub fn capture_panel_with_ui(
                     .disabled(!blur_enabled)
                     .focus_with(focus.as_deref_mut(), "labs-seg-privacy")
                     .detail(Some(
-                        "Solid slate instead of camera fallback if AI matte is missing",
+                        "Show a solid dark backdrop instead of your real room when cutout is unavailable",
                     ))
                     .on_change(|privacy, _window, _cx| {
                         push_effect(SideEffect::SetSegFailurePolicy(if privacy {
@@ -4341,7 +4357,7 @@ pub fn capture_panel_with_ui(
                         )),
                 )
                 .into_any_element(),
-            Some("Applies local background blur to both Preview & Virtual Camera.".into()),
+            Some("Blurs or replaces your background locally on both Preview and Virtual Camera.".into()),
         );
 
         let auto_framing_enabled = state.settings.auto_framing;
@@ -4440,7 +4456,7 @@ pub fn capture_panel_with_ui(
                     Toggle::new("Rule-of-thirds grid", state.settings.show_thirds_grid)
                         .id("labs-thirds-grid")
                         .focus_with(focus.as_deref_mut(), "labs-thirds-grid")
-                        .detail(Some("Lines at the thirds over the preview"))
+                        .detail(Some("Shows a 3x3 framing grid on the preview window only"))
                         .on_change(|enabled, _window, _cx| {
                             push_effect(SideEffect::SetShowThirdsGrid(enabled))
                         })
@@ -4450,7 +4466,7 @@ pub fn capture_panel_with_ui(
                     Toggle::new("Zebra clipping", state.settings.show_zebra_clipping)
                         .id("labs-zebra-clipping")
                         .focus_with(focus.as_deref_mut(), "labs-zebra-clipping")
-                        .detail(Some("Clipping and crushed-black indicator"))
+                        .detail(Some("Warns when highlights blow out or shadows crush to black"))
                         .on_change(|enabled, _window, _cx| {
                             push_effect(SideEffect::SetShowZebraClipping(enabled))
                         })
@@ -4483,7 +4499,7 @@ pub fn capture_panel_with_ui(
                         )),
                 )
                 .child(prose(
-                    "A preset is a starting point for local crop and zoom. Adjust framing manually afterwards. Presets do not change the phone lens or the connection.",
+                    "Picks a starting crop and zoom for this PC only. Your phone lens stays untouched.",
                 ))
                 .into_any_element(),
             Some(
@@ -4503,7 +4519,7 @@ pub fn capture_panel_with_ui(
         let vision_fps = state.settings.vision_max_fps;
         let eco_preview = state.settings.preview_eco_mode;
         let perf_element = crate::views::widgets::field(
-            "Low-End & GPU Controls",
+            "Performance & AI Engine",
             Some(compute_mode.display_name().into()),
             div()
                 .w_full()
@@ -4582,17 +4598,17 @@ pub fn capture_panel_with_ui(
                         )),
                 )
                 .child(
-                    Toggle::new("Light GPU / Eco preview", eco_preview)
+                    Toggle::new("Eco Preview (lighter GPU)", eco_preview)
                         .id("labs-preview-eco")
                         .focus_with(focus.as_deref_mut(), "labs-preview-eco")
-                        .detail(Some("Caps window preview <=960p @ 30fps; Virtual Camera stays native"))
+                        .detail(Some("Limits window preview to 960p at 30 fps; Virtual Camera stays full res"))
                         .on_change(|enabled, _window, _cx| {
                             push_effect(SideEffect::SetPreviewEcoMode(enabled))
                         })
                         .into_element(),
                 )
                 .into_any_element(),
-            Some("Turn off DirectML GPU or scale down preview while keeping full-res Virtual Camera output.".into()),
+            Some("Run AI effects on CPU or GPU, or lower window preview quality to save GPU while keeping full-res camera output.".into()),
         );
 
         let ar_mode = state.settings.ar_overlay_mode;
@@ -4628,21 +4644,32 @@ pub fn capture_panel_with_ui(
                         })),
                 )
                 .into_any_element(),
-            Some("Anchored to 5 YuNet facial landmarks; hides automatically when landmarks are absent (ONNX CPU or DirectML recommended).".into()),
+            Some("Overlays lightweight graphics tracked to your face. Hides automatically when no face is detected (works best with ONNX AI enabled).".into()),
         );
 
+        let labs_block = |content: AnyElement| -> AnyElement {
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .pt(px(Space::PAD))
+                .border_t_1()
+                .border_color(SHELL.border.alpha(0.55))
+                .child(content)
+                .into_any_element()
+        };
+
         labs_children.push(prose(
-            "Applies to Preview & Virtual Camera (100% local processing).",
+            "All Labs effects run locally on this PC and apply to both Preview and Virtual Camera.",
         ));
-        labs_children.push(auto_framing_element);
-        labs_children.push(guides_element);
-        labs_children.push(blur_element);
-        labs_children.push(ar_element);
-        labs_children.push(hand_gestures_element);
-        labs_children.push(perf_element);
+        labs_children.push(labs_block(auto_framing_element));
+        labs_children.push(labs_block(guides_element));
+        labs_children.push(labs_block(blur_element));
+        labs_children.push(labs_block(ar_element));
+        labs_children.push(labs_block(hand_gestures_element));
+        labs_children.push(labs_block(perf_element));
     } else {
         labs_children.push(prose(
-            "Auto-Framing, Portrait Bokeh, and Hand Gestures (applies to Preview & Virtual Camera).",
+            "Auto-Framing, Virtual Background, 2D AR Overlays, and Hand Gestures (runs locally on your PC).",
         ));
     }
 
@@ -4911,7 +4938,83 @@ pub fn publish_panel_with_focus(
 
     let mut children: Vec<AnyElement> = Vec::new();
 
-    children.push(
+    let vcam_status_el = match vcam_error.as_deref() {
+        Some(error) => {
+            let lower = error.to_ascii_lowercase();
+            let (err_title, err_guidance) = if lower.contains("access is denied")
+                || lower.contains("permission")
+                || lower.contains("read-only")
+            {
+                (
+                    "Virtual camera cannot write frames",
+                    "Windows denied write access to the shared camera buffer (often left over from an administrator install). Click Re-register Virtual Camera below, or restart PhoneCam as administrator.",
+                )
+            } else if lower.contains("not registered") || lower.contains("register") {
+                (
+                    "Virtual camera driver is not registered",
+                    "Click Register Virtual Camera below and approve the Windows prompt so OBS, Zoom, and Meet can see PhoneCam Camera.",
+                )
+            } else {
+                (
+                    "Virtual camera needs attention",
+                    "Try clicking Re-register Virtual Camera below. If it persists, check the System tab logs.",
+                )
+            };
+            tinted_box(
+                Tone::Danger,
+                vec![
+                    div()
+                        .font(Fonts::sans())
+                        .text_size(px(Type::XS))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(Status::DANGER_TEXT)
+                        .child(err_title)
+                        .into_any_element(),
+                    div()
+                        .mt(px(4.0))
+                        .font(Fonts::sans())
+                        .text_size(px(Type::XS))
+                        .line_height(px(Type::LINE_XS))
+                        .text_color(Text::BODY)
+                        .child(err_guidance)
+                        .into_any_element(),
+                    div()
+                        .mt(px(6.0))
+                        .font(Fonts::mono())
+                        .text_size(px(Type::TWO_XS))
+                        .line_height(px(16.0))
+                        .text_color(Text::MUTED)
+                        .child(format!("Details: {error}"))
+                        .into_any_element(),
+                ],
+            )
+        }
+        None => prose(if running && streaming {
+            "Ready in OBS, Zoom, Meet, and Discord. Pick \"PhoneCam Camera\" as your webcam."
+        } else if running {
+            "Camera is active and ready. Apps see a stand-in screen until you start streaming from your phone."
+        } else {
+            "Turn this on to make your phone appear as a webcam in Zoom, Meet, OBS, and Discord."
+        }),
+    };
+
+    let vcam_btn_label = if vcam_error.is_some() && state.vcam_registered() {
+        "Re-register Virtual Camera"
+    } else if state.vcam_registered() {
+        "Restart Virtual Camera"
+    } else {
+        "Register Virtual Camera"
+    };
+    let vcam_btn = if vcam_error.is_some() || !state.vcam_registered() {
+        Button::primary(vcam_btn_label)
+    } else {
+        Button::new(vcam_btn_label)
+    }
+    .id("publish-restart-vcam")
+    .focus_with(focus.as_deref_mut(), "publish-restart-vcam")
+    .on_click(|_window, _cx| push_effect(SideEffect::RestartVcam));
+
+    children.push(well(vec![
         Toggle::new("PhoneCam Camera", running || starting)
             .id("publish-vcam-toggle")
             .focus_with(focus.as_deref_mut(), "publish-vcam-toggle")
@@ -4922,47 +5025,19 @@ pub fn publish_panel_with_focus(
             ))
             .on_change(|enabled, _window, _cx| push_effect(SideEffect::SetVcam(enabled)))
             .into_element(),
-    );
-
-    children.push(match vcam_error {
-        Some(error) => tinted_box(
-            Tone::Danger,
-            vec![div()
-                .font(Fonts::sans())
-                .text_size(px(Type::XS))
-                .line_height(px(Type::LINE_XS))
-                .text_color(Status::DANGER_TEXT)
-                .child(error)
-                .into_any_element()],
-        ),
-        None => prose(if running && streaming {
-            "Select 'PhoneCam Camera' in OBS, Zoom, Meet, or Discord. It is carrying your live phone video."
-        } else if running {
-            "Registered and ready. Apps see a stand-in slate until you start streaming."
-        } else {
-            "Enable this to expose your phone as a system webcam in other apps."
-        }),
-    });
-
-    // 1-click registration / troubleshoot bar
-    children.push(
         div()
+            .mt(px(Space::MD))
+            .child(vcam_status_el)
+            .into_any_element(),
+        div()
+            .mt(px(Space::PAD))
             .flex()
             .flex_row()
             .flex_wrap()
             .gap(px(10.0))
-            .child(
-                Button::new(if state.vcam_registered() {
-                    "Restart Virtual Camera"
-                } else {
-                    "Register Virtual Camera"
-                })
-                .id("publish-restart-vcam")
-                .focus_with(focus.as_deref_mut(), "publish-restart-vcam")
-                .on_click(|_window, _cx| push_effect(SideEffect::RestartVcam)),
-            )
+            .child(vcam_btn)
             .into_any_element(),
-    );
+    ]));
 
     let sideways = state.settings.output_rotation == 90 || state.settings.output_rotation == 270;
 
@@ -5027,7 +5102,7 @@ pub fn publish_panel_with_focus(
                     }))
                     .into_any_element(),
                 Some(
-                    "What apps receive. Pick a size to pin it, or follow the phone stream; sideways phones fit inside without stretching."
+                    "Choose a fixed size for other apps, or match your phone stream. Portrait video fits inside without stretching."
                         .into(),
                 ),
             ),
@@ -5049,7 +5124,7 @@ pub fn publish_panel_with_focus(
                         .line_height(px(Type::LINE_XS))
                         .text_color(Text::MUTED)
                         .child(format!(
-                            "A sideways picture is fitted inside the {} x {} frame at its own shape, so black bars appear on the sides. Nothing is cropped.",
+                            "Portrait video is fitted inside {} x {} with side bars so nothing is cropped or stretched.",
                             state.settings.output_width, state.settings.output_height
                         ))
                         .into_any_element()
@@ -5082,9 +5157,9 @@ pub fn publish_panel_with_focus(
             if streaming {
                 "Your phone, live"
             } else if running {
-                "A stand-in, until you start streaming"
+                "Stand-in screen (not streaming yet)"
             } else {
-                "Nothing"
+                "Off (not publishing)"
             },
             false,
         ),
@@ -5149,7 +5224,7 @@ pub fn publish_panel_with_focus(
         audio_content = audio_content.child(audio_vu_row(audio_level, true, "Input level"));
         let sync_label = match sync_offset_ms {
             Some(ms) => format!("{ms:+} ms"),
-            None => "— ms".to_string(),
+            None => format!("{} ms", crate::theme::EMPTY_VALUE),
         };
         audio_content = audio_content.child(
             div()
@@ -5199,11 +5274,7 @@ pub fn publish_panel_with_focus(
         );
     }
     audio_content = audio_content.child(prose(
-        "Use a virtual microphone in Zoom, Discord or OBS in three steps: \
-         1. Install a virtual audio cable (e.g. VB-CABLE or Voicemeeter). \
-         2. Point PhoneCam's audio output at that cable's input in the picker below. \
-         3. Select that cable's output as the microphone in Zoom/Discord/OBS. \
-         PhoneCam itself does not install any driver.",
+        "To use your phone as a mic in Zoom, Discord, or OBS: install VB-Audio Virtual Cable (or Voicemeeter), pick its Input below, then select its Output as your microphone in that app.",
     ));
 
     let mut device_rows = div()
@@ -5320,7 +5391,7 @@ pub fn publish_panel_with_focus(
             "Off".into()
         }),
         audio_content.into_any_element(),
-        Some("Routes phone audio to VB-Audio Virtual Cable or a Windows playback device, or stays Monitor only to prevent speaker feedback. Native kernel virtual mic driver is still Roadmap.".into()),
+        Some("Choose Monitor only to view levels without speaker echo, or route audio to a virtual cable for calls.".into()),
     );
     children.push(section("Audio & Virtual Mic", vec![audio_element]));
 
@@ -6541,20 +6612,20 @@ fn preferences_panel_with_focus(
             .id("prefs-preview-enabled")
             .focus_with(focus.as_deref_mut(), "prefs-preview-enabled")
             .detail(Some(if state.settings.preview_enabled {
-                "Preview On"
+                "Showing live preview in this window"
             } else {
-                "Off (Virtual Camera Only)"
+                "Window preview paused (Virtual Camera stays active)"
             }))
             .on_change(|enabled, _window, _cx| push_effect(SideEffect::SetPreviewEnabled(enabled)))
             .into_element(),
         )
         .child(
-            Toggle::new("Light GPU / Eco preview", state.settings.preview_eco_mode)
+            Toggle::new("Eco Preview (lighter GPU)", state.settings.preview_eco_mode)
                 .id("prefs-preview-eco")
                 .disabled(!state.settings.preview_enabled)
                 .focus_with(focus.as_deref_mut(), "prefs-preview-eco")
                 .detail(Some(
-                    "Caps preview <=960p @ 30fps on low-end GPUs (VCam stays native)",
+                    "Limits window preview to 960p at 30 fps; Virtual Camera stays full res",
                 ))
                 .on_change(|enabled, _window, _cx| {
                     push_effect(SideEffect::SetPreviewEcoMode(enabled))
@@ -6569,9 +6640,9 @@ fn preferences_panel_with_focus(
             .id("prefs-auto-start-stream")
             .focus_with(focus.as_deref_mut(), "prefs-auto-start-stream")
             .detail(Some(if state.settings.auto_start_stream {
-                "Starts camera automatically"
+                "Starts camera automatically when paired"
             } else {
-                "Manual"
+                "Wait for manual Start click"
             }))
             .on_change(|val, _window, _cx| push_effect(SideEffect::SetAutoStartStream(val)))
             .into_element(),
@@ -6584,9 +6655,9 @@ fn preferences_panel_with_focus(
             .id("prefs-minimize-to-tray")
             .focus_with(focus.as_deref_mut(), "prefs-minimize-to-tray")
             .detail(Some(if state.settings.minimize_to_tray {
-                "Keeps Virtual Camera in tray"
+                "Keeps Virtual Camera running in the system tray"
             } else {
-                "Tray background preference off"
+                "Closes PhoneCam when you close the window"
             }))
             .on_change(|val, _window, _cx| push_effect(SideEffect::SetMinimizeToTray(val)))
             .into_element(),
@@ -6599,7 +6670,7 @@ fn preferences_panel_with_focus(
             .id("prefs-debug-console")
             .focus_with(focus, "prefs-debug-console")
             .detail(Some(if state.settings.show_debug_console {
-                "Debug console window open (close via this toggle; logs also saved to desktop.log)"
+                "Console window open (logs also saved to desktop.log)"
             } else {
                 "Hidden by default (logs still saved to desktop.log)"
             }))
@@ -7185,7 +7256,7 @@ mod tests {
         };
         assert_eq!(
             usb_tethering_status_text(Some(&reachable)),
-            "USB tethering detected: Remote NDIS based Internet Sharing Device (192.168.42.2) \u{2014} phone can connect without ADB"
+            "USB tethering detected: Remote NDIS based Internet Sharing Device (192.168.42.2). Phone can connect without ADB"
         );
 
         let unreachable = UsbTetheringEndpoint {
@@ -8142,5 +8213,33 @@ mod tests {
         let handle = ScrollHandle::new();
         let _modal = updates_modal_with_scroll(&state, Some(&handle), None, None);
         let _prefs = preferences_panel(&state);
+    }
+
+    #[test]
+    fn publish_panel_and_calibration_states_render_cleanly() {
+        for err in [
+            "Could not open the virtual camera frame bus: could not open the frame buffer file: Access is denied.",
+            "Virtual camera driver is not registered.",
+            "Unexpected driver failure",
+        ] {
+            let mut state = AppState::default();
+            state.core = Some(phonecam_protocol::CoreState {
+                vcam: Some(phonecam_protocol::VcamStatus {
+                    state: phonecam_protocol::VcamState::Error,
+                    name: "PhoneCam Camera".into(),
+                    registered: true,
+                    consumers: 0,
+                    error: Some(err.into()),
+                }),
+                ..Default::default()
+            });
+            let _pub = publish_panel(&state);
+        }
+
+        let mut cal_state = AppState::default();
+        cal_state.settings.hand_gestures = true;
+        cal_state.calibrating_gesture = Some(phonecam_media::HandGesture::OpenPalm);
+        cal_state.prototype_counts = [2, 1, 0];
+        let _guide = hand_gesture_guide_card(&cal_state);
     }
 }

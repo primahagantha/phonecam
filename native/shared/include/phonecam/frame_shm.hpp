@@ -166,12 +166,26 @@ class FrameReader {
   bool writable_ = false;
 };
 
+inline constexpr const wchar_t* kBufferSddl =
+    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GR;;;AU)(A;;GRGW;;;LS)";
+inline constexpr const wchar_t* kBufferDirSddl =
+    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGX;;;AU)(A;;GRGX;;;LS)";
+
 inline std::wstring SectionName() {
   // The Windows Frame Server may run as LocalService in another session. A
   // file-backed mapping avoids session namespaces while keeping the frame
   // buffer local to this machine.
   return L"C:\\ProgramData\\PhoneCam\\framebuffer-v2.bin";
 }
+
+/**
+ * Ensures `C:\ProgramData\PhoneCam` and `framebuffer-v2.bin` exist with
+ * `kBufferDirSddl` and `kBufferSddl` (granting `IU` read/write so unelevated
+ * interactive desktop runs work even after elevated install/registration).
+ * Sets `LastWriterError()` (including "Access is denied" when elevation is
+ * needed) and returns false on failure.
+ */
+bool EnsureFrameBufferPermissions();
 
 /**
  * Why the last `FrameWriter::Open` failed.

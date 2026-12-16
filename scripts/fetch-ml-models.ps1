@@ -4,8 +4,9 @@
     and (optionally) the Windows x64 ONNX Runtime DirectML dynamic library.
 
 .DESCRIPTION
-    Stages open-source ONNX models locally so PhoneCam can run YuNet face detection and
-    MediaPipe Selfie Segmentation portrait bokeh 100% offline with zero telemetry:
+    Stages open-source ONNX models locally so PhoneCam can run YuNet face detection,
+    MediaPipe Selfie Segmentation portrait bokeh, and MediaPipe Palm + HandPose gesture
+    recognition 100% offline with zero telemetry:
 
     1. OpenCV Zoo YuNet Face Detection (`yunet.onnx`)
        - Source:  https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx
@@ -17,7 +18,17 @@
        - License: Apache License 2.0 (Google MediaPipe Selfie Segmenter)
        - SHA-256: 83F25AE6E3A0555E3E64A20D0650C5D96E7C9F0666226724E6B9AC65D6C960FE
 
-    3. ONNX Runtime DirectML Runtime (`onnxruntime.dll`, Windows x64, optional via -SkipOnnxRuntime)
+    3. OpenCV Zoo MediaPipe Palm Detection (`palm_detection_mediapipe_2023feb.onnx`, ~3.9 MB)
+       - Source:  https://huggingface.co/opencv/palm_detection_mediapipe/resolve/main/palm_detection_mediapipe_2023feb.onnx
+       - License: Apache License 2.0 (Google MediaPipe / OpenCV Zoo)
+       - SHA-256: 78FF51C38496B7FC8B8EBDB6CC8C1ABB02FA6C38427C6848254CDABA57FCCE7C
+
+    4. OpenCV Zoo MediaPipe HandPose Estimation (`handpose_estimation_mediapipe_2023feb.onnx`, ~4.1 MB)
+       - Source:  https://huggingface.co/opencv/handpose_estimation_mediapipe/resolve/main/handpose_estimation_mediapipe_2023feb.onnx
+       - License: Apache License 2.0 (Google MediaPipe / OpenCV Zoo)
+       - SHA-256: DB0898AE717B76B075D9BF563AF315B29562E11F8DF5027A1EF07B02BEF6D81C
+
+    5. ONNX Runtime DirectML Runtime (`onnxruntime.dll`, Windows x64, optional via -SkipOnnxRuntime)
        - Source:  https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.20.1
        - Entry:   runtimes/win-x64/native/onnxruntime.dll
        - License: MIT License (Microsoft ONNX Runtime)
@@ -69,6 +80,20 @@ $Artifacts = @(
         File    = "selfie_segmenter.onnx"
         Url     = "https://huggingface.co/webml/models-moved/resolve/main/selfie-segmentation-landscape.onnx"
         Sha256  = "83F25AE6E3A0555E3E64A20D0650C5D96E7C9F0666226724E6B9AC65D6C960FE"
+        License = "Apache-2.0"
+    },
+    @{
+        Name    = "MediaPipe Palm Detection (Apache-2.0)"
+        File    = "palm_detection_mediapipe_2023feb.onnx"
+        Url     = "https://huggingface.co/opencv/palm_detection_mediapipe/resolve/main/palm_detection_mediapipe_2023feb.onnx"
+        Sha256  = "78FF51C38496B7FC8B8EBDB6CC8C1ABB02FA6C38427C6848254CDABA57FCCE7C"
+        License = "Apache-2.0"
+    },
+    @{
+        Name    = "MediaPipe HandPose 21-Keypoint Estimation (Apache-2.0)"
+        File    = "handpose_estimation_mediapipe_2023feb.onnx"
+        Url     = "https://huggingface.co/opencv/handpose_estimation_mediapipe/resolve/main/handpose_estimation_mediapipe_2023feb.onnx"
+        Sha256  = "DB0898AE717B76B075D9BF563AF315B29562E11F8DF5027A1EF07B02BEF6D81C"
         License = "Apache-2.0"
     }
 )

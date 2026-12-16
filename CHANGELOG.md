@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.6.2] - 2026-12-16 — Framebus ACL Fix, Hand Gesture Overhaul & UI Polish
+
+### Fixed
+- **Virtual Camera Framebus `Access is denied` & Log Flood (`phonecam-framebus`, `phonecam-app`, `native/windows`, `scripts/installer.nsi`)**:
+  - Updated `BUFFER_SDDL` and `open_or_recover_file` / `apply_sddl_acl` so unelevated interactive desktop runs (`IU`) retain read/write access even when `C:\ProgramData\PhoneCam\framebuffer-v2.bin` was created by an elevated installer/registration session, while preserving `AU` read-only and `LS` reader count updates.
+  - Added `FramebusOpenState` retry/warning rate-limiting (`2_000 ms` retry interval, `60_000 ms` repeat warning interval) in `crates/phonecam-app/src/runtime.rs` to eliminate ~35 ms warning log floods and surface actionable recovery guidance.
+- **Hand Gesture Detection Reliability (`phonecam-media`, `scripts/fetch-ml-models.ps1`)**:
+  - Integrated lazy-loaded FP32 MediaPipe Palm Detection (`palm_detection_mediapipe_2023feb.onnx`) and 21-Keypoint Hand Pose (`handpose_estimation_mediapipe_2023feb.onnx`) ONNX models with an embedded 8 KB `34->48->7` Keypoint MLP (`CoreThree` / `AllSix` modes, YuNet mouth-landmark proximity guard, zero-alloc hot-path buffers, CPU-friendly `CpuOnly` execution).
+  - Fixed pure-Rust `GestureDetector` fallback `CLF_BIAS` dominance so bare faces, forearms, and walls no longer false-trigger `ThumbsUp`.
+
+### Changed
+- **Desktop UI & Website Copy Redesign (`crates/phonecam-ui`, `website/`)**:
+  - Rewrote Virtual Camera error/status cards, Labs/Gesture/Calibration descriptions, and Setup/Preferences copy in plain, actionable language without AI-slop phrasing or em-dash clutter.
+  - Redesigned `website/` (`index.html`, `styles.css`, `app.js`) with a cleaner 15-word hero, 2 distinct CTAs, and varied section layouts.
+
+---
+
 ## [1.6.1] - 2026-12-09 — "Big Score v1" Labs & Low-End Polish
 
 > **Status & Verification Summary:**

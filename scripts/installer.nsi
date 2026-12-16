@@ -4,7 +4,7 @@
 !include "FileFunc.nsh"
 
 Name "PhoneCam"
-OutFile "..\dist\installer\PhoneCam-Setup-1.6.1.exe"
+OutFile "..\dist\installer\PhoneCam-Setup-1.6.2.exe"
 InstallDir "$PROGRAMFILES64\PhoneCam"
 InstallDirRegKey HKLM "Software\PhoneCam" "Install_Dir"
 RequestExecutionLevel admin
@@ -34,7 +34,7 @@ Section "PhoneCam Core (required)" SecCore
   DetailPrint "Checking for running instances..."
   nsExec::Exec 'taskkill /F /IM phonecam.exe'
 
-  ; Remove any pre-v1.6.0 shared-memory file/ACL so v1.6.0 recreates it with OW:(GA)
+  ; Remove any pre-v1.6.1 shared-memory file/ACL so --register recreates it with IU:(GRGW) and OW:(GA)
   Delete "$COMMONPROGRAMDATA\PhoneCam\framebuffer-v2.bin"
 
   SetOutPath "$INSTDIR"
@@ -71,7 +71,7 @@ Section "PhoneCam Core (required)" SecCore
 
   ; Write uninstaller and Add/Remove Programs entry
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayName" "PhoneCam"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayVersion" "1.6.1"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayVersion" "1.6.2"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "Publisher" "PhoneCam"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "UninstallString" '"$INSTDIR\uninstall.exe"'
