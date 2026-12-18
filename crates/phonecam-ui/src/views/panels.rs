@@ -136,7 +136,7 @@ pub(crate) fn portrait_bokeh_badge_tone(text: &str) -> Tone {
 /// Labs badge showing the Portrait Bokeh status when the runtime reported one.
 pub fn portrait_bokeh_badge(state: &AppState) -> Option<AnyElement> {
     portrait_bokeh_status_text(state)
-        .map(|text| chip(text.to_string(), portrait_bokeh_badge_tone(text)))
+        .map(|text| chip_truncated(text.to_string(), portrait_bokeh_badge_tone(text), 180.0))
 }
 
 /// Effects queued when a framing preset pill is clicked.
@@ -4134,54 +4134,66 @@ pub fn capture_panel_with_ui(
             } else {
                 Tone::Neutral
             };
-            chip(label.to_string(), tone)
+            chip_truncated(label.to_string(), tone, 200.0)
         });
 
     let toggle_labs_cb = callbacks.on_toggle_labs.clone();
+    // Title and action on one line, badges on their own wrapping line: a long
+    // runtime status can no longer paint over the Expand/Collapse button.
     let labs_header = div()
         .w_full()
         .min_w(px(0.0))
         .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
+        .flex_col()
         .gap(px(Space::SM))
         .child(
             div()
-                .flex_1()
+                .w_full()
                 .min_w(px(0.0))
                 .flex()
                 .flex_row()
-                .flex_wrap()
                 .items_center()
+                .justify_between()
                 .gap(px(Space::SM))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .font(Fonts::sans())
                         .text_size(px(Type::TWO_SM))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(Text::HEADING)
                         .child("Experimental (Labs)"),
                 )
+                .child(
+                    div().flex_shrink_0().child(
+                        Button::ghost(if ui.labs_expanded {
+                            "Collapse"
+                        } else {
+                            "Expand"
+                        })
+                        .id("labs-expand-toggle")
+                        .focus_with(focus.as_deref_mut(), "labs-expand-toggle")
+                        .on_click(move |window, cx| {
+                            if let Some(ref cb) = toggle_labs_cb {
+                                cb(window, cx);
+                            }
+                        }),
+                    ),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(Space::SM))
                 .child(labs_badge)
                 .children(ml_status_badge)
                 .children(portrait_bokeh_badge(state)),
-        )
-        .child(
-            div().flex_shrink_0().child(
-                Button::ghost(if ui.labs_expanded {
-                    "Collapse"
-                } else {
-                    "Expand"
-                })
-                .id("labs-expand-toggle")
-                .focus_with(focus.as_deref_mut(), "labs-expand-toggle")
-                .on_click(move |window, cx| {
-                    if let Some(ref cb) = toggle_labs_cb {
-                        cb(window, cx);
-                    }
-                }),
-            ),
         );
 
     let mut labs_children: Vec<AnyElement> = vec![labs_header.into_any_element()];
@@ -4382,7 +4394,7 @@ pub fn capture_panel_with_ui(
                 .flex_col()
                 .gap(px(Space::SM))
                 .child(
-                    Toggle::new("Face Tracking Auto-Framing", auto_framing_enabled)
+                    Toggle::new("Face Tracking", auto_framing_enabled)
                         .id("labs-auto-framing")
                         .focus_with(focus.as_deref_mut(), "labs-auto-framing")
                         .detail(Some(if auto_framing_enabled {
@@ -4400,7 +4412,7 @@ pub fn capture_panel_with_ui(
                         .into_element(),
                 )
                 .child(
-                    Toggle::new("Multi-Face Group Framing", state.settings.group_framing)
+                    Toggle::new("Multi-Face", state.settings.group_framing)
                         .id("labs-group-framing")
                         .disabled(!auto_framing_enabled)
                         .focus_with(focus.as_deref_mut(), "labs-group-framing")
@@ -4651,6 +4663,8 @@ pub fn capture_panel_with_ui(
             div()
                 .w_full()
                 .min_w(px(0.0))
+                .flex()
+                .flex_col()
                 .pt(px(Space::PAD))
                 .border_t_1()
                 .border_color(SHELL.border.alpha(0.55))
@@ -4680,6 +4694,9 @@ pub fn capture_panel_with_ui(
         .min_w(px(0.0))
         .flex()
         .flex_col()
+        // The rail scroll container is a flex column: without this the whole
+        // panel is squeezed to the viewport and its rows paint over each other.
+        .flex_shrink_0()
         .child(panel.children(children))
         .into_any_element()
 }

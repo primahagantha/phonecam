@@ -159,6 +159,8 @@ impl IntoElement for Panel {
             .child(header)
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_col()
                     .flex_shrink_0()

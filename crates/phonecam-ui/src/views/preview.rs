@@ -467,6 +467,7 @@ pub fn pairing_stage_with_context(
         .w_full()
         .max_w(px(420.0))
         .my_auto()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .items_center()
