@@ -38,6 +38,40 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // Hero download split-button dropdown
+  const dlSplit = document.getElementById("hero-download-split");
+  const dlToggle = document.getElementById("hero-download-toggle");
+  const dlMenu = document.getElementById("hero-download-menu");
+
+  if (dlSplit && dlToggle && dlMenu) {
+    const closeMenu = () => {
+      dlToggle.setAttribute("aria-expanded", "false");
+      dlMenu.hidden = true;
+    };
+
+    dlToggle.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const expanded = dlToggle.getAttribute("aria-expanded") === "true";
+      dlToggle.setAttribute("aria-expanded", String(!expanded));
+      dlMenu.hidden = expanded;
+    });
+
+    dlMenu.querySelectorAll("a").forEach((link) => {
+      link.addEventListener("click", () => closeMenu());
+    });
+
+    document.addEventListener("click", (e) => {
+      if (!dlSplit.contains(e.target)) closeMenu();
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !dlMenu.hidden) {
+        closeMenu();
+        dlToggle.focus();
+      }
+    });
+  }
+
   // Fetch latest GitHub release version & direct Windows installer URL (graceful fallback to v1.6.4)
   fetch("https://api.github.com/repos/primahagantha/phonecam/releases/latest")
     .then((res) => (res.ok ? res.json() : null))
@@ -66,6 +100,15 @@ document.addEventListener("DOMContentLoaded", () => {
         setHref("dl-android-x86_64", (a) => a.name === "PhoneCam-x86_64.apk");
         setHref("dl-linux-tar", (a) => a.name && a.name.endsWith(".tar.gz"));
         setHref("dl-sha256", (a) => a.name === "SHA256SUMS.txt");
+
+        setHref("menu-win-exe", (a) => a.name && a.name.endsWith(".exe"));
+        setHref("menu-win-zip", (a) => a.name && a.name.endsWith("windows-x64.zip"));
+        setHref("menu-android-universal", (a) => a.name === "PhoneCam.apk" || a.name === "PhoneCam-universal.apk");
+        setHref("menu-android-arm64", (a) => a.name === "PhoneCam-arm64-v8a.apk");
+        setHref("menu-android-armv7", (a) => a.name === "PhoneCam-armeabi-v7a.apk");
+        setHref("menu-android-x86_64", (a) => a.name === "PhoneCam-x86_64.apk");
+        setHref("menu-linux-tar", (a) => a.name && a.name.endsWith(".tar.gz"));
+        setHref("menu-sha256", (a) => a.name === "SHA256SUMS.txt");
       }
     })
     .catch(() => {

@@ -619,6 +619,92 @@ pre code {
   color: var(--text-primary);
 }
 
+/* Hero Download Split Button & Dropdown */
+.download-split {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.download-split-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  padding-right: 16px;
+}
+
+.download-split-toggle {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 1px solid rgba(255, 255, 255, 0.22);
+  padding: 0 11px;
+  min-width: 40px;
+}
+
+.download-split-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.download-split-toggle svg {
+  transition: transform 0.15s ease;
+}
+
+.download-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 200;
+  min-width: 280px;
+  max-width: min(340px, 90vw);
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+  padding: 8px;
+}
+
+.download-menu-group + .download-menu-group {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.download-menu-label {
+  padding: 4px 10px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.download-menu a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  font-size: 0.9rem;
+  color: var(--text-primary);
+  transition: background-color 0.12s ease;
+}
+
+.download-menu a:hover,
+.download-menu a:focus-visible {
+  background: rgba(59, 130, 246, 0.18);
+  outline: none;
+}
+
+.download-menu-meta {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.download-menu-footer a {
+  color: var(--accent-cyan);
+}
+
 @media (max-width: 960px) {
   .hero-grid,
   .grid-3,
