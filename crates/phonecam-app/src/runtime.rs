@@ -4504,6 +4504,8 @@ impl Runtime {
                 tracing::warn!("discovery unavailable; pair by QR code instead");
                 return;
             };
+            let mut probe_buckets: std::collections::HashMap<std::net::IpAddr, (i64, u32)> =
+                std::collections::HashMap::new();
             while runtime.running.load(Ordering::Relaxed) {
                 let Some((data, addr)) = socket.recv() else {
                     continue;
@@ -4512,6 +4514,22 @@ impl Runtime {
                     continue;
                 };
                 if value.get("t").and_then(|t| t.as_str()) == Some("phonecam.probe") {
+                    let t_ms = now_ms();
+                    if probe_buckets.len() >= 256 {
+                        probe_buckets.retain(|_, (start, _)| t_ms.saturating_sub(*start) < 1_000);
+                        if probe_buckets.len() >= 256 {
+                            continue;
+                        }
+                    }
+                    let entry = probe_buckets.entry(addr.ip()).or_insert((t_ms, 0));
+                    if t_ms.saturating_sub(entry.0) >= 1_000 {
+                        *entry = (t_ms, 0);
+                    }
+                    if entry.1 >= 2 {
+                        continue;
+                    }
+                    entry.1 += 1;
+
                     let pairing = runtime.pairing.lock();
                     let open = pairing.is_open(now_ms());
                     let pairing_id = pairing.pairing_id().map(|s| s.to_string());
