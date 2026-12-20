@@ -1,6 +1,8 @@
 """Summarize exact Rust baseline GestureDetector results alongside Path A+ and Path B."""
 
 import json
+import os
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -8,7 +10,10 @@ CLASSES_ALL6 = ["open_palm", "peace_v", "index_point", "shaka_call", "pinch_ok",
 CLASSES_CORE3 = ["open_palm", "peace_v", "shaka_call"]
 
 SCRATCH = Path(
-    r"C:\Users\Prima\.gemini\antigravity\brain\7811c813-472c-4f0b-81db-47ca7fcfb20d\scratch\gesture_eval_data"
+    os.environ.get(
+        "PHONECAM_GESTURE_DATA_DIR",
+        os.path.join(tempfile.gettempdir(), "phonecam-gesture-eval"),
+    )
 )
 
 

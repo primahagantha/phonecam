@@ -136,10 +136,10 @@ impl FailureCode {
             ),
             Self::QualityChanged => format!("Now streaming at {}.", get("rung")),
             Self::DecoderFailed => {
-                "The preview in this window hit a decode error, but your Virtual Camera feed is unaffected.".into()
+                "Video decoding hit an error. Both this preview and the Virtual Camera share a single decode stream; waiting for the next keyframe.".into()
             }
             Self::DecoderUnsupported => {
-                "Preview decoding is unavailable in this build, but your Virtual Camera still works normally.".into()
+                "Video decoding is unavailable in this build, so preview and Virtual Camera output cannot start.".into()
             }
             Self::PairOk => format!("{} is connected.", get("name")),
             Self::PhoneAppMissing => {
@@ -707,7 +707,11 @@ impl AppState {
                     .and_then(|c| c.error.as_ref())
                     .map(|e| {
                         let lower = e.message.to_lowercase();
-                        let clean = if lower.contains("no service started") || lower.contains("not found") {
+                        let clean = if lower.contains("no service started")
+                            || lower.contains("component class") && lower.contains("not found")
+                            || lower.contains("phonecam app") && lower.contains("not found")
+                            || lower.contains("service") && lower.contains("not found")
+                        {
                             "Could not start PhoneCam on the phone. Please open the PhoneCam app on your phone and try again.".to_string()
                         } else if lower.contains("couldn't start video encoding") || lower.contains("encoder_failed") {
                             "The phone could not start video encoding. Try switching camera or lowering the resolution.".to_string()

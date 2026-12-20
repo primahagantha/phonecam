@@ -364,6 +364,12 @@ pub struct PublishScratch {
     pub last_published_hold_progress: f32,
     /// Last published gesture candidate label.
     pub last_published_candidate: Option<&'static str>,
+    /// Timestamp (`now_us()`) of the last remote `SetFocusRegion` sent to the phone.
+    pub last_af_sent_us: i64,
+    /// Timestamp (`now_us()`) when a face was last observed for remote AF/AE metering.
+    pub last_af_seen_us: i64,
+    /// Last normalized sensor-space `(cx, cy, w, h)` sent via `SetFocusRegion`.
+    pub last_af_rect: Option<(f32, f32, f32, f32)>,
 }
 
 impl Default for PublishScratch {
@@ -391,6 +397,9 @@ impl Default for PublishScratch {
             last_gesture_hud_sync_ms: 0,
             last_published_hold_progress: 0.0,
             last_published_candidate: None,
+            last_af_sent_us: 0,
+            last_af_seen_us: 0,
+            last_af_rect: None,
         }
     }
 }
@@ -2029,6 +2038,8 @@ impl Runtime {
                             .store(true, Ordering::Relaxed);
                         saw_keyframe = false;
                         decoder.reset();
+                        self.queue_command(DesktopToPhone::RequestKeyframe);
+                        consecutive_decode_errors = 0;
                     }
                 }
             }
@@ -2152,10 +2163,10 @@ impl Runtime {
                                 magic,
                                 &mut framed_payload,
                             ) else {
-                                if conn.is_closed() {
-                                    break;
-                                }
-                                continue;
+                                tracing::warn!(
+                                    "incomplete or invalid PCMA audio frame; closing audio channel"
+                                );
+                                break;
                             };
                             self.bytes_in.fetch_add(
                                 (AUDIO_HEADER_SIZE - 4 + hdr.payload_len as usize) as u64,
@@ -2183,10 +2194,8 @@ impl Runtime {
                                     first4,
                                     &mut framed_payload,
                                 ) else {
-                                    if conn.is_closed() {
-                                        break;
-                                    }
-                                    continue;
+                                    tracing::warn!("incomplete or invalid initial PCMA audio frame; closing audio channel");
+                                    break;
                                 };
                                 self.bytes_in.fetch_add(
                                     (AUDIO_HEADER_SIZE - 4 + hdr.payload_len as usize) as u64,
@@ -3064,6 +3073,51 @@ impl Runtime {
                     scratch
                         .tracker
                         .update_face_with_dt(snap_face, upright_face_h, dt_ms);
+                    // Smart Face AF/AE: forward unrotated sensor-space face ROI to Android
+                    // Camera2 (rate-limited <= ~2.8 Hz, deadband >= 4% move / 10% size,
+                    // auto-reset after 1.5 s face loss).
+                    if !scratch.tracker.tracking_locked {
+                        const AF_MIN_INTERVAL_US: i64 = 350_000;
+                        const AF_LOST_RESET_US: i64 = 1_500_000;
+                        if let Some(f) = snap_face {
+                            scratch.last_af_seen_us = now;
+                            let next = (f.center_x, f.center_y, f.width, f.height);
+                            let moved = match scratch.last_af_rect {
+                                None => true,
+                                Some((px, py, pw, ph)) => {
+                                    (next.0 - px).abs() >= 0.04
+                                        || (next.1 - py).abs() >= 0.04
+                                        || (next.2 - pw).abs() >= 0.10 * pw.max(0.05)
+                                        || (next.3 - ph).abs() >= 0.10 * ph.max(0.05)
+                                }
+                            };
+                            if moved
+                                && now.saturating_sub(scratch.last_af_sent_us) >= AF_MIN_INTERVAL_US
+                            {
+                                self.queue_command(DesktopToPhone::SetFocusRegion {
+                                    x: Some(next.0.clamp(0.0, 1.0)),
+                                    y: Some(next.1.clamp(0.0, 1.0)),
+                                    w: Some(next.2.clamp(0.05, 1.0)),
+                                    h: Some(next.3.clamp(0.05, 1.0)),
+                                    auto_ae: true,
+                                });
+                                scratch.last_af_sent_us = now;
+                                scratch.last_af_rect = Some(next);
+                            }
+                        } else if scratch.last_af_rect.is_some()
+                            && now.saturating_sub(scratch.last_af_seen_us) >= AF_LOST_RESET_US
+                        {
+                            self.queue_command(DesktopToPhone::SetFocusRegion {
+                                x: None,
+                                y: None,
+                                w: None,
+                                h: None,
+                                auto_ae: false,
+                            });
+                            scratch.last_af_sent_us = now;
+                            scratch.last_af_rect = None;
+                        }
+                    }
                 }
                 scratch.tracker.step_with_dt(None, dt_secs);
                 let crop = scratch
@@ -4317,6 +4371,12 @@ impl Runtime {
             DesktopToPhone::SetFocus { .. } => {
                 outbox.retain(|m| !matches!(m, DesktopToPhone::SetFocus { .. }));
             }
+            DesktopToPhone::SetFocusRegion { .. } => {
+                outbox.retain(|m| !matches!(m, DesktopToPhone::SetFocusRegion { .. }));
+            }
+            DesktopToPhone::RequestKeyframe => {
+                outbox.retain(|m| !matches!(m, DesktopToPhone::RequestKeyframe));
+            }
             DesktopToPhone::SetAntiFlicker { .. } => {
                 outbox.retain(|m| !matches!(m, DesktopToPhone::SetAntiFlicker { .. }));
             }
@@ -4393,7 +4453,6 @@ impl Runtime {
         let Ok(socket) = DiscoverySocket::bind(0) else {
             return;
         };
-        let state = self.state.lock();
         let pairing = self.pairing.lock();
         let open = pairing.is_open(now_ms());
         let pairing_id = pairing.pairing_id().map(|s| s.to_string());
@@ -4434,7 +4493,6 @@ impl Runtime {
                 socket.broadcast(&json, DISCOVERY_PORT, &directed);
             }
         }
-        drop(state);
     }
 
     /// Receives phone beacons, so the pairing screen can say whether any phone
@@ -4828,7 +4886,11 @@ impl Runtime {
 
     pub fn clean_user_error_message(raw: &str) -> String {
         let lower = raw.to_lowercase();
-        if lower.contains("no service started") || lower.contains("not found") {
+        if lower.contains("no service started")
+            || lower.contains("component class") && lower.contains("not found")
+            || lower.contains("phonecam app") && lower.contains("not found")
+            || lower.contains("service") && lower.contains("not found")
+        {
             "Could not start PhoneCam on the phone. Please open the PhoneCam app on your phone and try again.".to_string()
         } else if lower.contains("couldn't start video encoding")
             || lower.contains("encoder_failed")

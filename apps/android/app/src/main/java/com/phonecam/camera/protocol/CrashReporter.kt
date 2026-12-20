@@ -55,10 +55,10 @@ object CrashReporter {
             sb.appendLine("Android OS     : ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
             sb.appendLine("Thread         : ${thread.name} (id ${thread.id})")
             sb.appendLine("Exception      : ${error.javaClass.name}")
-            sb.appendLine("Message        : ${error.message ?: "No message"}")
+            sb.appendLine("Message        : ${Log.redact(error.message ?: "No message")}")
             sb.appendLine()
             sb.appendLine("=== STACK TRACE ===")
-            sb.appendLine(stack)
+            sb.appendLine(Log.redact(stack))
             sb.appendLine()
             sb.appendLine("=== RECENT DIAGNOSTICS LOGS ===")
             if (logs.isEmpty()) {

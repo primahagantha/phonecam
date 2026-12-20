@@ -214,6 +214,10 @@ class CameraController(private val context: Context) {
     @Volatile
     private var lastSensitivityIso: Int? = null
 
+    /** Latest active physical camera id reported by `CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID`. */
+    @Volatile
+    private var activePhysicalCameraId: String? = null
+
     /**
      * Records the HAL-reported 3A values every capture. These feed the two
      * places that need the camera's current truth instead of a guess: filling
@@ -230,6 +234,11 @@ class CameraController(private val context: Context) {
             result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { lastFocusDistance = it }
             result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExposureTimeNs = it }
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastSensitivityIso = it }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let {
+                    activePhysicalCameraId = it
+                }
+            }
         }
     }
 
@@ -258,24 +267,13 @@ class CameraController(private val context: Context) {
         get() = afLocked
 
     /**
-     * Physical camera id of the open device when the camera exposes physical
-     * ids, falling back to the logical id (and then the most recently started
-     * camera), or null before the first start. This is the id the session
-     * reports to the desktop as the active physical lens.
+     * Active physical camera id reported by [CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID],
+     * falling back to the logical device id (and then the most recently started
+     * camera), or null before the first start. This avoids picking an arbitrary
+     * entry from `physicalCameraIds`.
      */
     val currentCameraId: String?
-        get() {
-            val physical = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                try {
-                    activeCharacteristics?.physicalCameraIds?.firstOrNull()
-                } catch (e: IllegalArgumentException) {
-                    null // not a logical multi-camera device: logical id below is correct
-                }
-            } else {
-                null
-            }
-            return physical ?: device?.id ?: lastCameraId
-        }
+        get() = activePhysicalCameraId ?: device?.id ?: lastCameraId
 
     @Volatile
     private var activeConfig: ResolvedVideoConfig? = null
@@ -522,6 +520,7 @@ class CameraController(private val context: Context) {
         val generation = cameraGeneration
         startThread()
 
+        var inUseRetries = 0
         val callback = object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
                 if (generation != cameraGeneration) {
@@ -529,6 +528,7 @@ class CameraController(private val context: Context) {
                     camera.close()
                     return
                 }
+                inUseRetries = 0
                 closeLatch = CountDownLatch(1)
                 device = camera
                 createSession(
@@ -566,9 +566,14 @@ class CameraController(private val context: Context) {
                 }
                 device = null
                 closeLatch?.countDown()
-                if ((error == ERROR_CAMERA_IN_USE || error == ERROR_MAX_CAMERAS_IN_USE) && generation == cameraGeneration) {
+                if ((error == ERROR_CAMERA_IN_USE || error == ERROR_MAX_CAMERAS_IN_USE) &&
+                    generation == cameraGeneration &&
+                    inUseRetries < MAX_IN_USE_RETRIES
+                ) {
+                    inUseRetries++
+                    val backoffMs = minOf(200L * inUseRetries, MAX_IN_USE_BACKOFF_MS)
                     // Under rapid camera switching or start/stop toggles, Camera2 HAL may still be
-                    // completing the close of the previous camera instance. A brief retry avoids failing.
+                    // completing the close of the previous camera instance. Bounded retry with backoff.
                     handler?.postDelayed({
                         if (generation == cameraGeneration && device == null) {
                             try {
@@ -577,7 +582,7 @@ class CameraController(private val context: Context) {
                                 onError("Your camera is being used by another app. Close the other camera app and retry.")
                             }
                         }
-                    }, 200L)
+                    }, backoffMs)
                     return
                 }
                 val message = when (error) {
@@ -1197,16 +1202,20 @@ class CameraController(private val context: Context) {
         }.onFailure { Log.d(TAG, "torch not supported: ${it.javaClass.simpleName}") }
     }
 
-    private fun computeCropRect(characteristics: CameraCharacteristics, zoomFactor: Float): Rect? {
+    private fun computeCropRect(
+        characteristics: CameraCharacteristics,
+        zoomFactor: Float,
+        updateZoom: Boolean = true,
+    ): Rect? {
         val maxZoom = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
         if (maxZoom <= 1.0f) return null
         val clamped = zoomFactor.coerceIn(1f, maxZoom)
         val sensorRect = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
         if (clamped <= 1.001f) {
-            zoom = 1f
+            if (updateZoom) zoom = 1f
             return sensorRect
         }
-        zoom = clamped
+        if (updateZoom) zoom = clamped
         // Bayer CFA (Color Filter Array) and hardware scalers require coordinates aligned to 2 (even numbers)
         val rawWidth = (sensorRect.width() / clamped).toInt().coerceAtLeast(2)
         val rawHeight = (sensorRect.height() / clamped).toInt().coerceAtLeast(2)
@@ -1444,6 +1453,76 @@ class CameraController(private val context: Context) {
         return applied
     }
 
+    /**
+     * Sets (or clears, when [cx] or [cy] is null) a remote person-targeted
+     * AF/AE metering region from desktop auto-framing without triggering
+     * `CONTROL_AF_TRIGGER_START`, allowing `CONTINUOUS_VIDEO` to converge
+     * smoothly. Ignored for AF when [manualFocusDistance] is set.
+     */
+    fun setRemoteMeteringRegion(
+        cx: Float?,
+        cy: Float?,
+        w: Float?,
+        h: Float?,
+        autoAe: Boolean = true,
+        displayRotationDegrees: Int = 0,
+        mirror: Boolean = false,
+    ): Boolean {
+        val cameraId = device?.id ?: return false
+        val characteristics = getCharacteristics(cameraId) ?: return false
+        val active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return false
+        val maxAf = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        val maxAe = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        val builder = requestBuilder
+
+        if (cx == null || cy == null) {
+            tapAfRegion = null
+            tapAeRegion = null
+            if (builder == null) return false
+            return runCatching {
+                if (maxAf > 0) builder.set(CaptureRequest.CONTROL_AF_REGIONS, null)
+                if (maxAe > 0) builder.set(CaptureRequest.CONTROL_AE_REGIONS, null)
+                applyRequest(builder)
+            }.isSuccess
+        }
+
+        if (maxAf <= 0 && maxAe <= 0) return false
+        val fraction = maxOf(w ?: 0.2f, h ?: 0.2f).let {
+            if (it.isFinite()) it.coerceIn(0.05f, 1f) else 0.2f
+        }
+        val frame = effectiveMeteringFrame(characteristics, active)
+        val rect = tapNormalizedToSensorRect(
+            tapU = cx,
+            tapV = cy,
+            mirror = mirror,
+            displayRotationDegrees = displayRotationDegrees,
+            sensorOrientationDegrees = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
+            frameLeft = frame.left,
+            frameTop = frame.top,
+            frameRight = frame.right,
+            frameBottom = frame.bottom,
+            activeLeft = active.left,
+            activeTop = active.top,
+            activeRight = active.right,
+            activeBottom = active.bottom,
+            regionFraction = fraction,
+        )
+        val updateAf = maxAf > 0 && manualFocusDistance == null
+        val updateAe = autoAe && maxAe > 0
+        if (updateAf) tapAfRegion = rect
+        if (updateAe) tapAeRegion = rect
+        if (builder == null) return false
+        return runCatching {
+            if (updateAf) {
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect.toMeteringRectangle()))
+            }
+            if (updateAe) {
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect.toMeteringRectangle()))
+            }
+            applyRequest(builder)
+        }.isSuccess
+    }
+
     /** The rect of the active array the preview currently shows (see [focusAtPreviewTap]). */
     private fun effectiveMeteringFrame(
         characteristics: CameraCharacteristics,
@@ -1457,7 +1536,7 @@ class CameraController(private val context: Context) {
         val usesZoomRatio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
             characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null
         if (usesZoomRatio) return activeRect
-        return computeCropRect(characteristics, zoom)?.let { crop ->
+        return computeCropRect(characteristics, zoom, updateZoom = false)?.let { crop ->
             SensorMeteringRect(crop.left, crop.top, crop.right, crop.bottom)
         } ?: activeRect
     }
@@ -1728,6 +1807,7 @@ class CameraController(private val context: Context) {
         requestBuilder = null
         activeConfig = null
         sessionRequest = null
+        activePhysicalCameraId = null
         if (pendingLatch != null && awaitClosedMs > 0L && Looper.myLooper() != thread?.looper) {
             val closed = runCatching { pendingLatch.await(awaitClosedMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
             if (!closed) {
@@ -1785,6 +1865,8 @@ class CameraController(private val context: Context) {
         const val MAX_VIDEO_HEIGHT = 2160
         const val TAG = "CameraController"
         private const val CAMERA_CLOSE_TIMEOUT_MS = 1_500L
+        private const val MAX_IN_USE_RETRIES = 10
+        private const val MAX_IN_USE_BACKOFF_MS = 2_000L
 
         /**
          * Constrained high-speed CaptureRequest templates reject non-HS ISP keys on

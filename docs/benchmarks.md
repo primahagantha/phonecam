@@ -61,6 +61,31 @@ cargo run --release -p phonecam-media --example vision_bench
 | **`AutoFraming` crop (`1080p`, `1.5x`)** | **`p50 = 8.241 ms` · `p95 = 9.944 ms`** | Bilinear sub-pixel crop (`crop_bgra_with_scratch`) |
 | **Workspace & Live Hardware QA (Android 13 / `2201117TG`, USB ADB TLS 1.3)** | `clippy` 0 warnings · `phonecam-media` **99/99** + `vision_replay` **4/4** · `ui` **160/160** · `app` **145+4+19 E2E** · `live_device_test` **PASS (`54.38s`)** · live parity **`29.7 FPS`**, `decoded=221`, `Eco Preview (960×540)`, `Local AI (ONNX CPU)`, `48 kHz` audio (`sync_offset_ms = -37..-40 ms`) | Tested `LUT`, `Blur`/`Solid`/`ChromaKey` + `PrivacySafe`, `Auto-Framing` + `Group Framing`, `Hand Gestures`, `2D-AR`, `Vignette`, UDP `48720` beacon. *Not testable headlessly*: non-loopback LAN QR pair, physical 60fps AE (test phone normal AE caps at 30fps), interactive OBS/Zoom/Teams call, and physical camera visual accuracy of gestures/2D-AR. |
 
+### 1.5 Verified v1.6.4 ("Nice Score") `--release` Microbenchmarks
+Commands:
+```powershell
+cargo run --release --offline -p phonecam-media --example publish_bench
+cargo run --release --offline -p phonecam-media --example vision_bench
+```
+*(200 iterations, single-threaded CPU; `vision_bench` runs with v1.6.4's upgraded 2×2/4×4 box-filter matte extraction, chroma-gated `MatteSmoother`, and edge despill enabled.)*
+
+| Kernel / Path | Measured Value (`--release`) | Notes |
+| :--- | :--- | :--- |
+| **`720p→1080p allocate-every-frame`** | **`6.69 ms/frame`** | `publish_bench` |
+| **`720p→1080p reuse-buffers`** | **`5.79 ms/frame`** | `write_nv12` `0.10 ms`, `scale` `5.47 ms`, `write_bgra` `0.50 ms` |
+| **`1080p write_planes_nv12`** | **`0.20 ms/frame`** | Direct I420→NV12 (FX Off) |
+| **`1080p write_planes_bgra`** | **`1.12 ms/frame`** | Direct I420→BGRA |
+| **`1080p nv12+bgra (preview on)`** | **`1.60 ms/frame`** | Combined FX Off path |
+| **`1080p apply_lut_with_strength (1.0 / 0.5)`** | **`8.25 ms` / `8.09 ms`** | `publish_bench` |
+| **`1080p bgra_to_nv12`** | **`0.88 ms/frame`** | AVX2 fused 2×2 chroma |
+| **`FaceDetector 320×180`** | **`p50 = 0.315 ms` · `p95 = 0.425 ms`** | `vision_bench` pure-Rust fallback |
+| **`GestureDetector CoreThree 320×180`** | **`p50 = 0.302 ms` · `p95 = 0.409 ms`** | `vision_bench` pure-Rust fallback |
+| **`PortraitBokeh+Matte 1080p`** | **`p50 = 51.906 ms` · `p95 = 59.302 ms`** | 4×4 box-filter + chroma gate + despill (exceeds 16.67 ms 60 fps budget; use Eco Preview / 30 fps) |
+| **`LUT WarmStudio 1080p (1.0)`** | **`p50 = 6.440 ms` · `p95 = 8.908 ms`** | Q6 tetrahedral `17×17×17` LUT |
+| **`AutoFraming crop 1080p (1.5×)`** | **`p50 = 9.176 ms` · `p95 = 11.406 ms`** | Bilinear sub-pixel crop |
+
+Visual chart: [`assets/benchmarks-v1.6.4.svg`](../assets/benchmarks-v1.6.4.svg).
+
 ---
 
 ## 2. Reproducible End-to-End Methodology

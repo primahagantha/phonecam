@@ -43,7 +43,7 @@ class BugReportTest {
         Log.clear()
         Log.i("paired with fingerprint $secret")
         val report = BugReport.build("0.1.0", "android-12345678", "Pixel", device(), session())
-        assertFalse("a 64-character secret must not survive", report.contains(secret))
+        assertFalse("a device secret must not survive", report.contains(secret))
         assertTrue("the redaction must be visible", report.contains("[redacted]"))
     }
 
@@ -56,6 +56,17 @@ class BugReportTest {
         val report = BugReport.build("0.1.0", "android-9c84583b", "Pixel", device(), session())
         assertFalse(report.contains("deadbeefdeadbeefdeadbeefdeadbeef"))
         assertTrue(report.contains("android-9c84583b"))
+    }
+
+    @Test
+    fun `uppercase 32 and 64 char hex credentials are redacted`() {
+        val hex32 = "DEADBEEF0123456789ABCDEF01234567"
+        val hex64 = "A1B2C3D4".repeat(8)
+        val redacted = Log.redact("token=$hex32 secret=$hex64")
+        assertFalse(redacted.contains(hex32))
+        assertFalse(redacted.contains(hex64))
+        assertTrue(redacted.contains("DEAD…[redacted]"))
+        assertTrue(redacted.contains("A1B2…[redacted]"))
     }
 
     @Test

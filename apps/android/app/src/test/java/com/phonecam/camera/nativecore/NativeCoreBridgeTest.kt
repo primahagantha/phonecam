@@ -191,7 +191,7 @@ class NativeCoreBridgeTest {
     @Test
     fun `validateQrPayload normalizes valid payloads and rejects malformed input`() {
         val token = "0123456789abcdef0123456789abcdef"
-        val validMinimal = """{"protocol":"phonecam","version":1,"host":"192.168.1.50","port":48721,"token":"$token","name":"   "}"""
+        val validMinimal = """{"protocol":"phonecam","version":1,"host":"192.168.1.50","port":48721,"token":"$token","tlsCertSha256":"${"ab".repeat(32)}","name":"   "}"""
         val normalized = NativeCore.validateQrPayload(validMinimal)
         assertNotNull(normalized)
 
@@ -251,7 +251,7 @@ class NativeCoreBridgeTest {
         assertEquals("192.168.1.10", server.host)
         assertEquals(48721, server.port)
         assertTrue(server.pairingOpen)
-        assertTrue(server.knowsThisDevice)
+        assertFalse(server.knowsThisDevice)
         assertFalse(server.busy)
         assertEquals(42_000L, server.lastSeenMs)
         assertEquals("cd".repeat(32), server.tlsCertSha256)

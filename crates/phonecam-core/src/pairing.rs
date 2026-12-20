@@ -14,8 +14,8 @@
 use std::collections::HashMap;
 
 use phonecam_protocol::{
-    secret_fingerprint, to_hex, QrPayload, DEVICE_SECRET_BYTES, PAIRING_TOKEN_BYTES,
-    PROTOCOL_VERSION,
+    compare_constant_time, secret_fingerprint, to_hex, QrPayload, DEVICE_SECRET_BYTES,
+    PAIRING_TOKEN_BYTES, PROTOCOL_VERSION,
 };
 
 /// Builds a [`QrPayload`] with optional TLS 1.3 certificate SHA-256 fingerprint pinning.
@@ -194,14 +194,19 @@ impl PairingManager {
     /// because a peek must not mutate state.
     pub fn peek(&self, token: &str, now_ms: i64) -> Option<PeekedToken> {
         for (device_id, armed) in &self.device_tokens {
-            if armed.token == token && armed.expires_at_ms > now_ms {
+            if compare_constant_time(armed.token.as_bytes(), token.as_bytes())
+                && armed.expires_at_ms > now_ms
+            {
                 return Some(PeekedToken {
                     device_id: Some(device_id.clone()),
                 });
             }
         }
         match &self.qr_token {
-            Some(armed) if armed.token == token && armed.expires_at_ms > now_ms => {
+            Some(armed)
+                if compare_constant_time(armed.token.as_bytes(), token.as_bytes())
+                    && armed.expires_at_ms > now_ms =>
+            {
                 Some(PeekedToken { device_id: None })
             }
             _ => None,
@@ -218,7 +223,7 @@ impl PairingManager {
         let bound = self
             .device_tokens
             .iter()
-            .find(|(_, armed)| armed.token == token)
+            .find(|(_, armed)| compare_constant_time(armed.token.as_bytes(), token.as_bytes()))
             .map(|(id, _)| id.clone());
 
         if let Some(device_id) = bound {
@@ -238,7 +243,10 @@ impl PairingManager {
         }
 
         match self.qr_token.take() {
-            Some(armed) if armed.token == token && armed.expires_at_ms > now_ms => {
+            Some(armed)
+                if compare_constant_time(armed.token.as_bytes(), token.as_bytes())
+                    && armed.expires_at_ms > now_ms =>
+            {
                 self.pairing_id = None;
                 Some(PeekedToken { device_id: None })
             }

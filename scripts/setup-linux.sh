@@ -11,8 +11,8 @@ BLUE='\033[0;34m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
-echo -e "${BLUE}=== PhoneCam Linux Experimental Setup ===${NC}"
-echo -e "${YELLOW}Note: Linux v4l2loopback virtual camera output in phonecam-framebus is currently experimental / in progress.${NC}"
+echo -e "${BLUE}=== PhoneCam Linux Setup (Experimental) ===${NC}"
+echo -e "${YELLOW}Note: phonecam-framebus implements NV12 v4l2loopback output; live hardware validation and audio/tray parity on Linux are still experimental.${NC}"
 echo "Detecting Linux distribution..."
 
 if [ -f /etc/os-release ]; then
@@ -125,9 +125,9 @@ if getent group plugdev >/dev/null; then
     sudo usermod -aG plugdev "$USER" || true
 fi
 
-# Udev rule for /dev/video10
+# Udev rule for /dev/video10 (video group read/write, not world-writable)
 cat << 'EOF' | sudo tee /etc/udev/rules.d/99-phonecam-vcam.rules > /dev/null
-KERNEL=="video10*", SUBSYSTEM=="video4linux", ATTR{name}=="PhoneCam*", MODE="0666", GROUP="video"
+KERNEL=="video10*", SUBSYSTEM=="video4linux", ATTR{name}=="PhoneCam*", MODE="0660", GROUP="video"
 EOF
 
 sudo udevadm control --reload-rules && sudo udevadm trigger

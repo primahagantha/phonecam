@@ -14,8 +14,9 @@
 
 <p align="center">
   <a href="https://primahagantha.github.io/phonecam/"><img src="https://img.shields.io/badge/Website-primahagantha.github.io-3B82F6.svg" alt="Website" /></a>
+  <a href="https://primahagantha.github.io/phonecam/docs.html"><img src="https://img.shields.io/badge/Docs-Complete%20Guide-06B6D4.svg" alt="Documentation" /></a>
   <a href="https://github.com/primahagantha/phonecam/actions/workflows/ci.yml"><img src="https://github.com/primahagantha/phonecam/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/primahagantha/phonecam/releases"><img src="https://img.shields.io/badge/release-v1.6.1-blue.svg" alt="Release v1.6.1" /></a>
+  <a href="https://github.com/primahagantha/phonecam/releases"><img src="https://img.shields.io/badge/release-v1.6.4-blue.svg" alt="Release v1.6.4" /></a>
   <a href="packaging/obtainium.json"><img src="https://img.shields.io/badge/Android-Obtainium-3DDC84.svg?logo=android&logoColor=white" alt="Get Android APK via Obtainium" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License" /></a>
   <img src="https://img.shields.io/badge/transport-TLS%201.3%20%2B%20DPAPI-0EA5E9.svg" alt="TLS 1.3 + DPAPI" />
@@ -25,11 +26,11 @@
 </p>
 
 <p align="center">
-  <img src="assets/demo.gif" alt="PhoneCam Live Desktop Webcam Streaming Demo" width="900" />
+  <img src="assets/hero-showcase.png" alt="PhoneCam Studio — Android phone connected over USB feeding a clean 16:9 desktop webcam preview" width="900" />
 </p>
 
 <p align="center">
-  <img src="assets/hero-showcase.png" alt="PhoneCam Studio Desktop and Android Companion App Showcase" width="900" />
+  <img src="assets/optics-compare.png" alt="PhoneCam Studio 3D LUT and Portrait Bokeh split comparison (Raw vs Warm Studio + Bokeh)" width="900" />
 </p>
 
 ---
@@ -86,6 +87,10 @@ Download from [GitHub Releases](https://github.com/primahagantha/phonecam/releas
 
 ## Benchmarks & Comparison
 
+<p align="center">
+  <img src="assets/benchmarks-v1.6.4.svg" alt="PhoneCam v1.6.4 measured single-threaded CPU benchmarks against the 16.67 ms 60 fps frame budget" width="900" />
+</p>
+
 ### Architecture & Feature Comparison
 
 | Capability | **PhoneCam** | DroidCam | Iriun | Camo | scrcpy |
@@ -122,7 +127,7 @@ Windows 11 includes a built-in camera bridge inside **Microsoft Phone Link** (vi
 | **Shared Memory Framebus Header** | **68 bytes packed** | Verified `#[repr(C, packed)]` lock-free seqlock (`framebuffer-v2.bin`); MF probe delivered 5 NV12 frames (`3,110,400` B each) |
 | **Transport Buffer Tuning** | **`TCP_NODELAY` · 1 MiB `SO_RCVBUF`** | Verified in `phonecam-core`; 3-packet bounded ingest queue with drop-to-latest-IDR catch-up |
 | **Live Host CPU &amp; HUD Latency (720p30)** | **`~2.48%`** of 16-thread CPU (`1.984s` / `5s`) · **`29.8 fps`** · **`3 ms` HUD latency** | Measured on live USB ADB TLS 1.3 stream; physical dual-clock stopwatch glass-to-glass photo rig not yet run |
-| **Unreleased v1.6.1 Working Tree** | `phonecam.exe` **`13,629,440` B (`13.00 MiB`)** · APKs **`3,993,658` B** (universal) / **`2,676,038` B** (`arm64-v8a`) · `vision_bench`: `FaceDetector` `0.303ms`, `Gesture` `0.283ms`, `LUT` `6.457ms`, `PortraitBokeh+Matte` `46.946ms` (`p50`) | Synthetic single-threaded `--release` (`vision_bench`) + Android Gradle (`220/220` PASS, `0` lint errors) + live USB ADB parity (`29.7 FPS`, `Eco Preview 960×540`, `OnnxCpu`, `live_device_test` `54.38s` PASS on Android 13) — see [docs/benchmarks.md](docs/benchmarks.md) |
+| **v1.6.4 Measured `--release` Microbenches** | `publish_bench`: 1080p NV12 `0.20 ms` · NV12+BGRA `1.60 ms` · `bgra_to_nv12` `0.88 ms` · `LUT (1.0)` `8.25 ms` · `720p→1080p reuse` `5.79 ms` · `vision_bench`: `FaceDetector` `0.315 ms` · `Gesture CoreThree` `0.302 ms` · `LUT WarmStudio` `6.440 ms` · `AutoFraming 1.5×` `9.176 ms` · `PortraitBokeh+Matte` `51.906 ms` (`p50`) | Single-threaded CPU release run (200 iters); 4×4 box-filter matte + chroma gate + despill enabled. Physical dual-clock glass-to-glass stopwatch rig not yet run. |
 
 ---
 

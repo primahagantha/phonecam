@@ -292,12 +292,15 @@ mod imp {
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows::Win32::Security::{
-        SetFileSecurityW, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        SetKernelObjectSecurity, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateDirectoryW, CreateFileW, GetFileSizeEx, SetEndOfFile, SetFilePointerEx,
-        FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_ALWAYS,
+        CreateDirectoryW, CreateFileW, GetFileAttributesW, GetFileInformationByHandle,
+        GetFileSizeEx, SetEndOfFile, SetFilePointerEx, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES,
+        OPEN_ALWAYS, OPEN_EXISTING, WRITE_DAC,
     };
     use windows::Win32::System::Memory::{
         CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
@@ -321,6 +324,52 @@ mod imp {
     const OFF_PAYLOAD_BYTES: usize = 60;
     const OFF_READERS: usize = 64;
 
+    struct HandleGuard(HANDLE);
+
+    impl HandleGuard {
+        fn new(h: HANDLE) -> Option<Self> {
+            if h.is_invalid() || h == INVALID_HANDLE_VALUE || h.0.is_null() {
+                None
+            } else {
+                Some(Self(h))
+            }
+        }
+        fn get(&self) -> HANDLE {
+            self.0
+        }
+        fn into_raw(self) -> HANDLE {
+            let h = self.0;
+            std::mem::forget(self);
+            h
+        }
+    }
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE && !self.0 .0.is_null() {
+                // SAFETY: `HandleGuard` owns this valid Win32 handle exclusively.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn is_reparse_point_path(path_w: &[u16]) -> bool {
+        // SAFETY: `path_w` is NUL-terminated UTF-16.
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(path_w.as_ptr())) };
+        attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    }
+
+    fn is_reparse_point_handle(handle: HANDLE) -> bool {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `handle` is a valid open Win32 handle and `info` is aligned/writable.
+        if unsafe { GetFileInformationByHandle(handle, &mut info) }.is_err() {
+            return false;
+        }
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    }
+
     pub struct Inner {
         file: HANDLE,
         mapping: HANDLE,
@@ -338,7 +387,9 @@ mod imp {
         }
 
         pub fn open(path: &str, width: u32, height: u32) -> Result<Self, WriterError> {
-            let capacity = crate::nv12_size(width, height) as u64;
+            let capacity = crate::checked_nv12_size(width, height)
+                .ok_or(WriterError::BadDimensions { width, height })?
+                as u64;
             let needed = HEADER_SIZE as u64 + capacity;
             // Pre-allocate to the maximum 4K NV12 frame on first open, so a
             // later resolution step-up never has to grow the file while the
@@ -354,41 +405,41 @@ mod imp {
                     let dir = wide(&parent_str);
                     // SAFETY: `dir` is a NUL-terminated UTF-16 directory path.
                     let _ = unsafe { CreateDirectoryW(PCWSTR(dir.as_ptr()), None) };
+                    if is_reparse_point_path(&dir) {
+                        return Err(WriterError::Open(
+                            "refusing to use reparse point as framebuffer directory".into(),
+                        ));
+                    }
                     if parent
                         .file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| n.eq_ignore_ascii_case("PhoneCam"))
                     {
-                        apply_sddl_acl(
-                            &parent_str,
-                            crate::BUFFER_DIR_SDDL,
-                            "framebuffer directory",
-                        )?;
+                        apply_dir_acl(&dir)?;
                     }
                 }
             }
 
-            let file = open_or_recover_file(path, &path_w)?;
+            let (file, is_fresh) = open_or_recover_file(path, &path_w)?;
 
             // Grow only: truncation fails while the Frame Server holds a view.
-            let current = file_size(file)?;
+            let current = file_size(file.get())?;
             if current < needed {
                 // SAFETY: `file` is a valid open handle with write access; extending to `needed` bytes.
                 unsafe {
-                    SetFilePointerEx(file, needed as i64, None, FILE_BEGIN)
+                    SetFilePointerEx(file.get(), needed as i64, None, FILE_BEGIN)
                         .map_err(|e| WriterError::Resize(e.message().to_string()))?;
-                    SetEndOfFile(file).map_err(|e| WriterError::Resize(e.message().to_string()))?;
+                    SetEndOfFile(file.get())
+                        .map_err(|e| WriterError::Resize(e.message().to_string()))?;
                 }
             }
 
-            apply_acl(path)?;
+            // Apply DACL directly on the opened handle (no path TOCTOU).
+            // Never silently swallow ERROR_ACCESS_DENIED when creating a fresh file.
+            apply_sddl_acl_handle(file.get(), crate::BUFFER_SDDL, "framebuffer", !is_fresh)?;
 
-            let file_size_now = file_size(file)?;
+            let file_size_now = file_size(file.get())?;
             if file_size_now < needed {
-                // SAFETY: `file` is a valid open handle being closed on error.
-                unsafe {
-                    let _ = CloseHandle(file);
-                }
                 return Err(WriterError::Resize(format!(
                     "file is {file_size_now} bytes, need {needed}"
                 )));
@@ -397,20 +448,25 @@ mod imp {
             // Created at the file's size, not at `needed`: a view can never
             // exceed its mapping object.
             // SAFETY: `file` is valid and sized to `file_size_now >= needed`.
-            let mapping =
-                unsafe { CreateFileMappingW(file, None, PAGE_READWRITE, 0, 0, PCWSTR::null()) }
-                    .map_err(|e| WriterError::Map(e.message().to_string()))?;
+            let mapping = HandleGuard::new(
+                unsafe {
+                    CreateFileMappingW(file.get(), None, PAGE_READWRITE, 0, 0, PCWSTR::null())
+                }
+                .map_err(|e| WriterError::Map(e.message().to_string()))?,
+            )
+            .ok_or_else(|| WriterError::Map("invalid mapping handle".into()))?;
 
             // SAFETY: `mapping` is a valid read-write file mapping of size `file_size_now`.
             let view: MEMORY_MAPPED_VIEW_ADDRESS = unsafe {
-                MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, file_size_now as usize)
+                MapViewOfFile(
+                    mapping.get(),
+                    FILE_MAP_ALL_ACCESS,
+                    0,
+                    0,
+                    file_size_now as usize,
+                )
             };
             if view.Value.is_null() {
-                // SAFETY: `mapping` and `file` are valid handles cleaned up on map failure.
-                unsafe {
-                    let _ = CloseHandle(mapping);
-                    let _ = CloseHandle(file);
-                }
                 return Err(WriterError::Map(format!(
                     "{}",
                     std::io::Error::last_os_error()
@@ -418,8 +474,8 @@ mod imp {
             }
 
             let mut inner = Self {
-                file,
-                mapping,
+                file: file.into_raw(),
+                mapping: mapping.into_raw(),
                 base: view.Value as *mut u8,
                 mapped_bytes: file_size_now as usize,
                 initial_frame_index: 0,
@@ -693,63 +749,88 @@ mod imp {
         }
     }
 
-    /// Opens the backing file read-write. If an existing file has stale
-    /// read-only ACLs (e.g., created elevated under `BUILTIN\Administrators`
-    /// before `IU:(GRGW)`), attempts unelevated recovery by deleting and
-    /// recreating it when no active `FrameReader` holds it open and the parent
-    /// directory grants delete permission.
-    fn open_or_recover_file(path: &str, path_w: &[u16]) -> Result<HANDLE, WriterError> {
-        let open_rw = || {
+    /// Opens the backing file read-write (rejecting reparse points). If an
+    /// existing file has stale read-only ACLs (e.g., created elevated under
+    /// `BUILTIN\Administrators` before `IU:(GRGW)`), attempts unelevated
+    /// recovery by deleting and recreating it when no active `FrameReader` holds
+    /// it open and the parent directory grants delete permission.
+    ///
+    /// Returns `(HandleGuard, is_freshly_created)`.
+    fn open_or_recover_file(
+        path: &str,
+        path_w: &[u16],
+    ) -> Result<(HandleGuard, bool), WriterError> {
+        if is_reparse_point_path(path_w) {
+            return Err(WriterError::Open(
+                "refusing to open reparse point as frame buffer".into(),
+            ));
+        }
+        let existed = std::path::Path::new(path).exists();
+        let open_flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT;
+        let open_rw = |access: u32| {
             // SAFETY: `path_w` is a NUL-terminated UTF-16 file path.
             unsafe {
                 CreateFileW(
                     PCWSTR(path_w.as_ptr()),
-                    FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                    access,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     None,
                     OPEN_ALWAYS,
-                    FILE_ATTRIBUTE_NORMAL,
+                    open_flags,
                     None,
                 )
             }
         };
 
-        let file = match open_rw() {
-            Ok(h) => h,
-            Err(first_err) => {
-                let first_code = first_err.code();
-                if first_code == ERROR_ACCESS_DENIED.to_hresult()
-                    && std::path::Path::new(path).exists()
-                {
-                    match std::fs::remove_file(path) {
-                        Ok(()) => {
-                            tracing::info!(
-                                "removed stale read-only frame buffer at {path} and recreating it"
-                            );
-                            open_rw().map_err(|e| WriterError::Open(e.message().to_string()))?
-                        }
-                        Err(rm_err) => {
-                            // ERROR_SHARING_VIOLATION (32): a virtual camera consumer holds the file
-                            // without FILE_SHARE_DELETE, so we must not break it; surface a clear hint.
-                            if rm_err.raw_os_error() == Some(32) {
-                                return Err(WriterError::Open(format!(
-                                    "{} (existing file is held open by a camera consumer)",
-                                    first_err.message()
-                                )));
+        let rw_dac = FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0 | WRITE_DAC.0;
+        let rw_only = FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0;
+
+        let (file, mut is_fresh) = match open_rw(rw_dac) {
+            Ok(h) => (h, !existed),
+            Err(first_err) if first_err.code() == ERROR_ACCESS_DENIED.to_hresult() && existed => {
+                // On an existing file owned by another principal (e.g. elevated install),
+                // retry without WRITE_DAC before attempting delete-and-recreate recovery.
+                match open_rw(rw_only) {
+                    Ok(h) => (h, false),
+                    Err(second_err) => {
+                        match std::fs::remove_file(path) {
+                            Ok(()) => {
+                                tracing::info!(
+                                    "removed stale read-only frame buffer at {path} and recreating it"
+                                );
+                                let h = open_rw(rw_dac)
+                                    .map_err(|e| WriterError::Open(e.message().to_string()))?;
+                                (h, true)
                             }
-                            return Err(WriterError::Open(first_err.message().to_string()));
+                            Err(rm_err) => {
+                                // ERROR_SHARING_VIOLATION (32): a virtual camera consumer holds the file
+                                // without FILE_SHARE_DELETE, so we must not break it; surface a clear hint.
+                                if rm_err.raw_os_error() == Some(32) {
+                                    return Err(WriterError::Open(format!(
+                                        "{} (existing file is held open by a camera consumer)",
+                                        second_err.message()
+                                    )));
+                                }
+                                return Err(WriterError::Open(second_err.message().to_string()));
+                            }
                         }
                     }
-                } else {
-                    return Err(WriterError::Open(first_err.message().to_string()));
                 }
             }
+            Err(e) => return Err(WriterError::Open(e.message().to_string())),
         };
 
-        if file == INVALID_HANDLE_VALUE {
-            return Err(WriterError::Open("invalid handle".into()));
+        let guard =
+            HandleGuard::new(file).ok_or_else(|| WriterError::Open("invalid handle".into()))?;
+        if is_reparse_point_handle(guard.get()) {
+            return Err(WriterError::Open(
+                "refusing to open reparse point as frame buffer".into(),
+            ));
         }
-        Ok(file)
+        if !is_fresh && file_size(guard.get())? == 0 {
+            is_fresh = true;
+        }
+        Ok((guard, is_fresh))
     }
 
     fn file_size(file: HANDLE) -> Result<u64, WriterError> {
@@ -774,11 +855,51 @@ mod imp {
         }
     }
 
-    fn apply_acl(path: &str) -> Result<(), WriterError> {
-        apply_sddl_acl(path, crate::BUFFER_SDDL, "framebuffer")
+    fn apply_dir_acl(dir_w: &[u16]) -> Result<(), WriterError> {
+        // SAFETY: `dir_w` is NUL-terminated UTF-16. `FILE_FLAG_BACKUP_SEMANTICS` is required to open directories.
+        let dir_handle = unsafe {
+            CreateFileW(
+                PCWSTR(dir_w.as_ptr()),
+                WRITE_DAC.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        };
+        let Ok(h) = dir_handle else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) {
+                tracing::debug!(
+                    "skipping framebuffer directory DACL update (WRITE_DAC denied): {err}"
+                );
+                return Ok(());
+            }
+            return Err(WriterError::Acl(format!("{err}")));
+        };
+        let Some(guard) = HandleGuard::new(h) else {
+            return Ok(());
+        };
+        if is_reparse_point_handle(guard.get()) {
+            return Err(WriterError::Open(
+                "refusing to use reparse point as framebuffer directory".into(),
+            ));
+        }
+        apply_sddl_acl_handle(
+            guard.get(),
+            crate::BUFFER_DIR_SDDL,
+            "framebuffer directory",
+            true,
+        )
     }
 
-    fn apply_sddl_acl(path: &str, sddl_str: &str, target_label: &str) -> Result<(), WriterError> {
+    fn apply_sddl_acl_handle(
+        handle: HANDLE,
+        sddl_str: &str,
+        target_label: &str,
+        tolerate_access_denied: bool,
+    ) -> Result<(), WriterError> {
         let sddl = wide(sddl_str);
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `sddl` is a null-terminated UTF-16 string and `descriptor` receives an allocated
@@ -794,21 +915,10 @@ mod imp {
         }
         let _guard = SecurityDescriptorGuard(descriptor);
 
-        let path_w = wide(path);
-        // SAFETY: `path_w` is null-terminated UTF-16 and `descriptor` is valid for the duration of `_guard`.
-        let res = unsafe {
-            SetFileSecurityW(
-                PCWSTR(path_w.as_ptr()),
-                DACL_SECURITY_INFORMATION,
-                descriptor,
-            )
-        };
-        if !res.as_bool() {
-            let err = std::io::Error::last_os_error();
-            // BUFFER_SDDL grants Interactive Users GRGW and Authenticated Users GR without WRITE_DAC.
-            // If an elevated session created the backing file/dir with valid access, tolerate
-            // ERROR_ACCESS_DENIED on SetFileSecurityW gracefully.
-            if err.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) {
+        // SAFETY: `handle` is an open Win32 kernel object handle and `descriptor` is valid for `_guard`.
+        let res = unsafe { SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, descriptor) };
+        if let Err(err) = res {
+            if tolerate_access_denied && err.code() == ERROR_ACCESS_DENIED.to_hresult() {
                 tracing::debug!("skipping {target_label} DACL update (WRITE_DAC denied): {err}");
                 return Ok(());
             }
@@ -898,8 +1008,10 @@ mod imp {
             fd: libc::c_int,
             width: u32,
             height: u32,
-        ) -> Result<(), std::io::Error> {
-            let capacity = crate::nv12_size(width, height);
+        ) -> Result<(u32, u32, u32), std::io::Error> {
+            let capacity = crate::checked_nv12_size(width, height).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame size overflow")
+            })?;
             let mut fmt = V4l2Format {
                 r#type: V4L2_BUF_TYPE_VIDEO_OUTPUT,
                 fmt: V4l2FormatData {
@@ -927,10 +1039,49 @@ mod imp {
             // SAFETY: `fd` is an open V4L2 device descriptor and `fmt` matches `struct v4l2_format`.
             let rc = unsafe { libc::ioctl(fd, VIDIOC_S_FMT as _, &mut fmt) };
             if rc < 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
+                return Err(std::io::Error::last_os_error());
             }
+            // SAFETY: reading back the negotiated `pix` fields populated by the driver.
+            let neg = unsafe { fmt.fmt.pix };
+            Ok((neg.width, neg.height, neg.bytesperline))
+        }
+
+        fn discover_v4l2_device() -> String {
+            if let Ok(entries) = std::fs::read_dir("/sys/class/video4linux") {
+                let mut names: Vec<String> = entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| n.starts_with("video"))
+                    .collect();
+                names.sort();
+                let mut fallback = None;
+                for name in names {
+                    let dev = format!("/dev/{name}");
+                    if !std::path::Path::new(&dev).exists() {
+                        continue;
+                    }
+                    let label =
+                        std::fs::read_to_string(format!("/sys/class/video4linux/{name}/name"))
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                    if label.contains("phonecam")
+                        || label.contains("v4l2loopback")
+                        || label.contains("dummy")
+                    {
+                        return dev;
+                    }
+                    if fallback.is_none()
+                        && std::path::Path::new(&format!("/sys/devices/virtual/video4linux/{name}"))
+                            .exists()
+                    {
+                        fallback = Some(dev);
+                    }
+                }
+                if let Some(dev) = fallback {
+                    return dev;
+                }
+            }
+            "/dev/video10".to_string()
         }
 
         pub fn open(path: &str, width: u32, height: u32) -> Result<Self, WriterError> {
@@ -940,14 +1091,19 @@ mod imp {
                 std::env::var("PHONECAM_V4L2_DEVICE")
                     .ok()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "/dev/video10".to_string())
+                    .unwrap_or_else(Self::discover_v4l2_device)
             };
 
             let c_path = CString::new(dev_path.as_str())
                 .map_err(|e| WriterError::Open(format!("invalid v4l2 device path: {e}")))?;
 
             // SAFETY: `c_path` is a valid NUL-terminated string.
-            let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR) };
+            let fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDWR | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
             if fd < 0 {
                 return Err(WriterError::Open(format!(
                     "failed to open {dev_path}: {}",
@@ -955,23 +1111,32 @@ mod imp {
                 )));
             }
 
-            let capacity = crate::nv12_size(width, height) as usize;
-            if let Err(err) = Self::configure_v4l2_format(fd, width, height) {
-                // SAFETY: `fd` is valid and owned by this function on error path.
-                unsafe {
-                    libc::close(fd);
-                }
-                return Err(WriterError::Resize(format!(
-                    "VIDIOC_S_FMT failed on {dev_path} ({width}x{height} NV12): {err}"
-                )));
-            }
+            let capacity = crate::checked_nv12_size(width, height)
+                .ok_or(WriterError::BadDimensions { width, height })?
+                as usize;
+            let (out_width, out_height, stride) =
+                match Self::configure_v4l2_format(fd, width, height) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        // SAFETY: `fd` is valid and owned by this function on error path.
+                        unsafe {
+                            libc::close(fd);
+                        }
+                        return Err(WriterError::Resize(format!(
+                            "VIDIOC_S_FMT failed on {dev_path} ({width}x{height} NV12): {err}"
+                        )));
+                    }
+                };
+            tracing::debug!(
+                "v4l2loopback negotiated {out_width}x{out_height} (stride={stride}) on {dev_path}"
+            );
 
             Ok(Self {
                 fd,
                 width,
                 height,
-                out_width: width,
-                out_height: height,
+                out_width,
+                out_height,
                 capacity,
                 mirror: false,
                 rotation: 0,
@@ -1124,9 +1289,9 @@ mod imp {
             };
             if desired_w != self.out_width || desired_h != self.out_height {
                 match Self::configure_v4l2_format(self.fd, desired_w, desired_h) {
-                    Ok(()) => {
-                        self.out_width = desired_w;
-                        self.out_height = desired_h;
+                    Ok((neg_w, neg_h, _stride)) => {
+                        self.out_width = neg_w;
+                        self.out_height = neg_h;
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -1158,16 +1323,9 @@ mod imp {
     }
 
     fn write_all_fd(fd: libc::c_int, buf: &[u8]) -> Result<(), PublishRejection> {
-        let mut written = 0usize;
-        while written < buf.len() {
-            // SAFETY: `fd` is open and `buf[written..]` is a valid slice for `buf.len() - written` bytes.
-            let n = unsafe {
-                libc::write(
-                    fd,
-                    buf[written..].as_ptr() as *const libc::c_void,
-                    buf.len() - written,
-                )
-            };
+        loop {
+            // SAFETY: `fd` is open and `buf` is a valid slice for `buf.len()` bytes.
+            let n = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
@@ -1176,12 +1334,15 @@ mod imp {
                 tracing::warn!("v4l2loopback write failed: {err}");
                 return Err(PublishRejection::NoBuffer);
             }
-            if n == 0 {
+            if n as usize != buf.len() {
+                tracing::warn!(
+                    "v4l2loopback short frame write: wrote {n} of {} bytes",
+                    buf.len()
+                );
                 return Err(PublishRejection::NoBuffer);
             }
-            written += n as usize;
+            return Ok(());
         }
-        Ok(())
     }
 }
 

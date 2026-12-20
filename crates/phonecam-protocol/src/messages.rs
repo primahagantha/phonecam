@@ -158,6 +158,7 @@ pub struct DesktopBeacon {
     pub port: u16,
     pub pairing_open: bool,
     pub pairing_id: Option<String>,
+    #[serde(default, skip_serializing)]
     pub paired_device_ids: Vec<String>,
     /// A control channel is up, so the PC is taken. Advisory for auto-connect;
     /// the handshake's `busy` (§5.3) is the strict rule.
@@ -289,10 +290,7 @@ impl QrPayload {
     }
 
     pub fn is_well_formed(&self) -> bool {
-        let cert_ok = match &self.tls_cert_sha256 {
-            Some(fp) => is_sha256_hex(fp),
-            None => true,
-        };
+        let cert_ok = matches!(&self.tls_cert_sha256, Some(fp) if is_sha256_hex(fp));
         self.protocol == "phonecam"
             && self.version == 1
             && !self.host.is_empty()
@@ -653,6 +651,17 @@ pub enum DesktopToPhone {
     SetWhiteBalance { kelvin: Option<u32> },
     #[serde(rename = "set_focus")]
     SetFocus { distance: Option<f32> },
+    #[serde(rename = "set_focus_region")]
+    SetFocusRegion {
+        x: Option<f32>,
+        y: Option<f32>,
+        w: Option<f32>,
+        h: Option<f32>,
+        #[serde(default)]
+        auto_ae: bool,
+    },
+    #[serde(rename = "request_keyframe")]
+    RequestKeyframe,
     #[serde(rename = "set_audio_stream")]
     SetAudioStream { enabled: bool },
     #[serde(rename = "set_anti_flicker")]
@@ -1117,15 +1126,15 @@ mod tests {
             server_id: "pc-7f3c1a9e".into(),
             tls_cert_sha256: None,
         };
-        assert!(good.is_well_formed());
+        assert!(!good.is_well_formed(), "tlsCertSha256 is required");
         let good_tls = good.clone().with_tls_cert_sha256(Some("a".repeat(64)));
         assert!(good_tls.is_well_formed());
         let bad_tls = good.clone().with_tls_cert_sha256(Some("NOT_HEX".into()));
         assert!(!bad_tls.is_well_formed());
-        let mut bad = good.clone();
+        let mut bad = good_tls.clone();
         bad.token = "SHORT".into();
         assert!(!bad.is_well_formed());
-        let mut bad = good.clone();
+        let mut bad = good_tls.clone();
         bad.token = "9F2AB4C71DE8036F5A1C9E2D4B7F0A63".into(); // uppercase
         assert!(!bad.is_well_formed());
     }
@@ -1150,7 +1159,10 @@ mod tests {
         assert_eq!(v["serverId"], "pc-1");
         assert_eq!(v["pairingOpen"], true);
         assert_eq!(v["pairingId"], "b41c");
-        assert_eq!(v["pairedDeviceIds"][0], "android-a");
+        assert!(
+            v.get("pairedDeviceIds").is_none(),
+            "pairedDeviceIds must not be exposed on UDP beacons"
+        );
         assert_eq!(v["tlsCertSha256"], "f".repeat(64));
         assert_eq!(v["capabilities"][0], crate::CAPABILITY_TLS13);
         assert_eq!(v["capabilities"][1], crate::CAPABILITY_AUDIO_PTS_V1);
@@ -1194,6 +1206,37 @@ mod tests {
         let v = serde_json::to_value(&audio).unwrap();
         assert_eq!(v["t"], "set_audio_stream");
         assert_eq!(v["enabled"], true);
+
+        let region = DesktopToPhone::SetFocusRegion {
+            x: Some(0.5),
+            y: Some(0.4),
+            w: Some(0.2),
+            h: Some(0.2),
+            auto_ae: true,
+        };
+        let v = serde_json::to_value(&region).unwrap();
+        assert_eq!(v["t"], "set_focus_region");
+        assert_eq!(v["auto_ae"], true);
+        let rt: DesktopToPhone = serde_json::from_value(v).unwrap();
+        assert_eq!(rt, region);
+
+        let reset_region = DesktopToPhone::SetFocusRegion {
+            x: None,
+            y: None,
+            w: None,
+            h: None,
+            auto_ae: false,
+        };
+        let v = serde_json::to_value(&reset_region).unwrap();
+        assert_eq!(v["t"], "set_focus_region");
+        let rt: DesktopToPhone = serde_json::from_value(v).unwrap();
+        assert_eq!(rt, reset_region);
+
+        let kf = DesktopToPhone::RequestKeyframe;
+        let v = serde_json::to_value(&kf).unwrap();
+        assert_eq!(v["t"], "request_keyframe");
+        let rt: DesktopToPhone = serde_json::from_value(v).unwrap();
+        assert_eq!(rt, kf);
     }
 
     #[test]

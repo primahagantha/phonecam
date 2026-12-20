@@ -73,10 +73,16 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DynamicConsoleWriter {
     }
 }
 
+fn redact_console_bytes(buf: &[u8]) -> String {
+    let text = String::from_utf8_lossy(buf);
+    phonecam_protocol::redact(&text)
+}
+
 impl Write for ConsoleLineGuard {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if crate::console::is_visible() {
-            crate::console::write_line(buf);
+            let redacted = redact_console_bytes(buf);
+            crate::console::write_line(redacted.as_bytes());
         }
         Ok(buf.len())
     }
@@ -407,5 +413,16 @@ mod tests {
         assert!(active_text.contains("second line"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn console_writer_redacts_secrets_and_uppercase_hex() {
+        let secret = "AB".repeat(32);
+        let token = "deadbeef".repeat(4);
+        let input = format!("secret={secret} token={token}\n");
+        let output = redact_console_bytes(input.as_bytes());
+        assert!(!output.contains(&secret));
+        assert!(!output.contains(&token));
+        assert_eq!(output, "secret=[redacted] token=[redacted]\n");
     }
 }

@@ -409,6 +409,9 @@ impl Lut3D {
                             "line {line_no}: LUT_3D_SIZE {parsed} out of supported range 2..=65"
                         ));
                     }
+                    if cube_size.is_some() {
+                        return Err(format!("line {line_no}: duplicate LUT_3D_SIZE header"));
+                    }
                     cube_size = Some(parsed);
                     raw_entries.reserve(parsed * parsed * parsed);
                 }
@@ -450,6 +453,13 @@ impl Lut3D {
                     if !r.is_finite() || !g.is_finite() || !b.is_finite() {
                         return Err(format!("line {line_no}: non-finite LUT entry"));
                     }
+                    const MAX_CUBE_ENTRIES: usize = 65 * 65 * 65;
+                    let limit = cube_size.map(|s| s * s * s).unwrap_or(MAX_CUBE_ENTRIES);
+                    if raw_entries.len() >= limit {
+                        return Err(format!(
+                            "line {line_no}: too many RGB entries (exceeds limit {limit})"
+                        ));
+                    }
                     raw_entries.push([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]);
                 }
             }
@@ -465,6 +475,17 @@ impl Lut3D {
             ));
         }
 
+        for c in 0..3 {
+            if !domain_min[c].is_finite() || !domain_max[c].is_finite() {
+                return Err("non-finite DOMAIN_MIN/DOMAIN_MAX in .cube file".to_string());
+            }
+            if domain_max[c] < domain_min[c] {
+                return Err(format!(
+                    "inverted domain in .cube file: DOMAIN_MAX[{c}] ({}) < DOMAIN_MIN[{c}] ({})",
+                    domain_max[c], domain_min[c]
+                ));
+            }
+        }
         let span = [
             (domain_max[0] - domain_min[0]).max(1e-6),
             (domain_max[1] - domain_min[1]).max(1e-6),
@@ -512,8 +533,21 @@ impl Lut3D {
         })
     }
 
-    /// Loads a `.cube` 3D LUT file from disk.
+    /// Maximum `.cube` file size accepted from disk (8 MiB).
+    pub const MAX_CUBE_BYTES: u64 = 8 * 1024 * 1024;
+
+    /// Loads a `.cube` 3D LUT file from disk (capped at 8 MiB).
     pub fn from_cube_file(path: &Path) -> Result<Self, String> {
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("failed to stat .cube LUT '{}': {e}", path.display()))?;
+        if meta.len() > Self::MAX_CUBE_BYTES {
+            return Err(format!(
+                ".cube LUT '{}' is {} bytes, exceeding max {} bytes",
+                path.display(),
+                meta.len(),
+                Self::MAX_CUBE_BYTES
+            ));
+        }
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read .cube LUT '{}': {e}", path.display()))?;
         Self::from_cube_str(&content)
@@ -1064,6 +1098,7 @@ pub enum SegFailurePolicy {
 pub struct MatteSmoother {
     prev_matte: Vec<u8>,
     prev_luma: Vec<u8>,
+    prev_chroma: Vec<u16>,
     width: usize,
     height: usize,
     last_rotation_deg: u32,
@@ -1089,6 +1124,7 @@ impl MatteSmoother {
         Self {
             prev_matte: Vec::new(),
             prev_luma: Vec::new(),
+            prev_chroma: Vec::new(),
             width: 0,
             height: 0,
             last_rotation_deg: 0,
@@ -1123,10 +1159,27 @@ impl MatteSmoother {
         rotation_deg: u32,
         is_new_matte: bool,
     ) -> &[u8] {
+        self.smooth_with_chroma_gate(raw_matte, luma, None, w, h, rotation_deg, is_new_matte)
+    }
+
+    /// Rotation-, freshness-, luma-, and chroma-aware temporal smoothing.
+    /// Checking chroma differences alongside luma prevents isoluminant moving hands from ghosting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn smooth_with_chroma_gate(
+        &mut self,
+        raw_matte: &[u8],
+        luma: &[u8],
+        chroma: Option<&[u16]>,
+        w: usize,
+        h: usize,
+        rotation_deg: u32,
+        is_new_matte: bool,
+    ) -> &[u8] {
         let len = w.saturating_mul(h);
         if len == 0 || raw_matte.len() < len || luma.len() < len {
             return &[];
         }
+        let chroma_slice = chroma.filter(|c| c.len() >= len);
         let rot = rotation_deg % 360;
 
         if !self.initialized || self.width != w || self.height != h || self.last_rotation_deg != rot
@@ -1135,6 +1188,12 @@ impl MatteSmoother {
             self.prev_luma.resize(len, 0);
             self.prev_matte[..len].copy_from_slice(&raw_matte[..len]);
             self.prev_luma[..len].copy_from_slice(&luma[..len]);
+            if let Some(c) = chroma_slice {
+                self.prev_chroma.resize(len, 0);
+                self.prev_chroma[..len].copy_from_slice(&c[..len]);
+            } else {
+                self.prev_chroma.clear();
+            }
             self.width = w;
             self.height = h;
             self.last_rotation_deg = rot;
@@ -1156,21 +1215,54 @@ impl MatteSmoother {
         let raw_m = &raw_matte[..len];
         let cur_y = &luma[..len];
 
-        for i in 0..len {
-            let ldiff = cur_y[i].abs_diff(prev_y[i]) as u32;
-            let alpha_q8 = if ldiff >= gate {
-                mot_q8
-            } else if ldiff <= 2 {
-                stat_q8
-            } else {
-                stat_q8 + (span_q8 * ldiff) / gate
-            };
-            let inv_q8 = 256 - alpha_q8;
+        if let Some(cur_c) = chroma_slice {
+            if self.prev_chroma.len() < len {
+                self.prev_chroma.resize(len, 0);
+                self.prev_chroma[..len].copy_from_slice(&cur_c[..len]);
+            }
+            let prev_c = &mut self.prev_chroma[..len];
+            for i in 0..len {
+                let ldiff = cur_y[i].abs_diff(prev_y[i]) as u32;
+                let pc = prev_c[i];
+                let cc = cur_c[i];
+                let drg = ((cc & 0xFF) as i32 - (pc & 0xFF) as i32).unsigned_abs();
+                let dbg = ((cc >> 8) as i32 - (pc >> 8) as i32).unsigned_abs();
+                // Scale chroma diff (packed in 0..=255) so isoluminant motion triggers fast alpha.
+                let cdiff = (drg.max(dbg) * 3) >> 1;
+                let diff = ldiff.max(cdiff);
+                let alpha_q8 = if diff >= gate {
+                    mot_q8
+                } else if diff <= 2 {
+                    stat_q8
+                } else {
+                    stat_q8 + (span_q8 * diff) / gate
+                };
+                let inv_q8 = 256 - alpha_q8;
 
-            let m = ((prev_m[i] as u32 * inv_q8 + raw_m[i] as u32 * alpha_q8 + 128) >> 8) as u8;
-            prev_m[i] = m;
-            // Track luma with a responsive 50/50 blend so sustained brightness changes settle fast.
-            prev_y[i] = ((prev_y[i] as u16 + cur_y[i] as u16 + 1) >> 1) as u8;
+                let m = ((prev_m[i] as u32 * inv_q8 + raw_m[i] as u32 * alpha_q8 + 128) >> 8) as u8;
+                prev_m[i] = m;
+                prev_y[i] = ((prev_y[i] as u16 + cur_y[i] as u16 + 1) >> 1) as u8;
+                let avg_rg = (((pc & 0xFF) + (cc & 0xFF) + 1) >> 1) & 0xFF;
+                let avg_bg = (((pc >> 8) + (cc >> 8) + 1) >> 1) & 0xFF;
+                prev_c[i] = (avg_bg << 8) | avg_rg;
+            }
+        } else {
+            for i in 0..len {
+                let ldiff = cur_y[i].abs_diff(prev_y[i]) as u32;
+                let alpha_q8 = if ldiff >= gate {
+                    mot_q8
+                } else if ldiff <= 2 {
+                    stat_q8
+                } else {
+                    stat_q8 + (span_q8 * ldiff) / gate
+                };
+                let inv_q8 = 256 - alpha_q8;
+
+                let m = ((prev_m[i] as u32 * inv_q8 + raw_m[i] as u32 * alpha_q8 + 128) >> 8) as u8;
+                prev_m[i] = m;
+                // Track luma with a responsive 50/50 blend so sustained brightness changes settle fast.
+                prev_y[i] = ((prev_y[i] as u16 + cur_y[i] as u16 + 1) >> 1) as u8;
+            }
         }
 
         &self.prev_matte[..len]
@@ -1856,26 +1948,48 @@ pub fn apply_background_effect_with_matte(
     let row_bytes = w * 4;
     let range_lut = bilateral_range_lut();
 
-    // 1. Extract co-located BGRA luma + chroma at matte resolution (`mw x mh`) and smooth with gate.
+    // 1. Extract co-located BGRA luma + chroma at matte resolution (`mw x mh`) via 2x2 box average
+    //    and smooth with luma + chroma motion gating.
     scratch.matte_luma_ds.resize(matte_len, 0);
     scratch.matte_chroma_ds.resize(matte_len, 0);
     for my in 0..mh {
-        let sy = (((my * h) + (mh / 2)) / mh).min(h - 1);
-        let src_row = &bgra[sy * row_bytes..(sy + 1) * row_bytes];
+        let sy0 = (my * h / mh).min(h - 1);
+        let sy1 = ((my + 1) * h / mh).saturating_sub(1).max(sy0).min(h - 1);
+        let r0 = &bgra[sy0 * row_bytes..(sy0 + 1) * row_bytes];
+        let r1 = &bgra[sy1 * row_bytes..(sy1 + 1) * row_bytes];
         let dst_row = &mut scratch.matte_luma_ds[my * mw..(my + 1) * mw];
         let dst_c_row = &mut scratch.matte_chroma_ds[my * mw..(my + 1) * mw];
         for mx in 0..mw {
-            let sx = (((mx * w) + (mw / 2)) / mw).min(w - 1) * 4;
-            let (b, g, r) = (src_row[sx], src_row[sx + 1], src_row[sx + 2]);
+            let sx0 = (mx * w / mw).min(w - 1) * 4;
+            let sx1 = ((mx + 1) * w / mw)
+                .saturating_sub(1)
+                .max(sx0 / 4)
+                .min(w - 1)
+                * 4;
+            let b = ((r0[sx0] as u32 + r0[sx1] as u32 + r1[sx0] as u32 + r1[sx1] as u32 + 2) >> 2)
+                as u8;
+            let g = ((r0[sx0 + 1] as u32
+                + r0[sx1 + 1] as u32
+                + r1[sx0 + 1] as u32
+                + r1[sx1 + 1] as u32
+                + 2)
+                >> 2) as u8;
+            let r = ((r0[sx0 + 2] as u32
+                + r0[sx1 + 2] as u32
+                + r1[sx0 + 2] as u32
+                + r1[sx1 + 2] as u32
+                + 2)
+                >> 2) as u8;
             dst_row[mx] = bgra_luma_u8(b, g, r);
             dst_c_row[mx] = pack_chroma_u16(b, g, r);
         }
     }
     let smoothed_len = scratch
         .matte_smoother
-        .smooth_with_gate(
+        .smooth_with_chroma_gate(
             &matte[..matte_len],
             &scratch.matte_luma_ds[..matte_len],
+            Some(&scratch.matte_chroma_ds[..matte_len]),
             mw,
             mh,
             rotation_deg,
@@ -1900,34 +2014,80 @@ pub fn apply_background_effect_with_matte(
     scratch.bg_ds4_a.resize(ds4_bg_elems, 0);
     scratch.bg_ds4_b.resize(ds4_bg_elems, 0);
 
+    // Full 4x4 box-average downsample to eliminate shimmering on hair & fine edges.
     for dy in 0..ds4_h {
         let sy0 = (dy * 4).min(h - 1);
-        let sy1 = (dy * 4 + 3).min(h - 1);
+        let sy1 = (dy * 4 + 1).min(h - 1);
+        let sy2 = (dy * 4 + 2).min(h - 1);
+        let sy3 = (dy * 4 + 3).min(h - 1);
         let r0 = &bgra[sy0 * row_bytes..(sy0 + 1) * row_bytes];
         let r1 = &bgra[sy1 * row_bytes..(sy1 + 1) * row_bytes];
+        let r2 = &bgra[sy2 * row_bytes..(sy2 + 1) * row_bytes];
+        let r3 = &bgra[sy3 * row_bytes..(sy3 + 1) * row_bytes];
         let dst_rgb = &mut scratch.blur_ds4_a[dy * ds4_row_bytes..(dy + 1) * ds4_row_bytes];
         let dst_luma = &mut scratch.luma_ds4[dy * ds4_w..(dy + 1) * ds4_w];
         let dst_chroma = &mut scratch.chroma_ds4[dy * ds4_w..(dy + 1) * ds4_w];
 
         for dx in 0..ds4_w {
-            let sx0 = (dx * 4).min(w - 1) * 4;
-            let sx1 = (dx * 4 + 3).min(w - 1) * 4;
+            let bx = dx * 4;
+            let sx0 = bx.min(w - 1) * 4;
+            let sx1 = (bx + 1).min(w - 1) * 4;
+            let sx2 = (bx + 2).min(w - 1) * 4;
+            let sx3 = (bx + 3).min(w - 1) * 4;
             let di = dx * 3;
 
-            let b = ((r0[sx0] as u32 + r0[sx1] as u32 + r1[sx0] as u32 + r1[sx1] as u32 + 2) >> 2)
-                as u8;
-            let g = ((r0[sx0 + 1] as u32
+            let sb = r0[sx0] as u32
+                + r0[sx1] as u32
+                + r0[sx2] as u32
+                + r0[sx3] as u32
+                + r1[sx0] as u32
+                + r1[sx1] as u32
+                + r1[sx2] as u32
+                + r1[sx3] as u32
+                + r2[sx0] as u32
+                + r2[sx1] as u32
+                + r2[sx2] as u32
+                + r2[sx3] as u32
+                + r3[sx0] as u32
+                + r3[sx1] as u32
+                + r3[sx2] as u32
+                + r3[sx3] as u32;
+            let sg = r0[sx0 + 1] as u32
                 + r0[sx1 + 1] as u32
+                + r0[sx2 + 1] as u32
+                + r0[sx3 + 1] as u32
                 + r1[sx0 + 1] as u32
                 + r1[sx1 + 1] as u32
-                + 2)
-                >> 2) as u8;
-            let r = ((r0[sx0 + 2] as u32
+                + r1[sx2 + 1] as u32
+                + r1[sx3 + 1] as u32
+                + r2[sx0 + 1] as u32
+                + r2[sx1 + 1] as u32
+                + r2[sx2 + 1] as u32
+                + r2[sx3 + 1] as u32
+                + r3[sx0 + 1] as u32
+                + r3[sx1 + 1] as u32
+                + r3[sx2 + 1] as u32
+                + r3[sx3 + 1] as u32;
+            let sr = r0[sx0 + 2] as u32
                 + r0[sx1 + 2] as u32
+                + r0[sx2 + 2] as u32
+                + r0[sx3 + 2] as u32
                 + r1[sx0 + 2] as u32
                 + r1[sx1 + 2] as u32
-                + 2)
-                >> 2) as u8;
+                + r1[sx2 + 2] as u32
+                + r1[sx3 + 2] as u32
+                + r2[sx0 + 2] as u32
+                + r2[sx1 + 2] as u32
+                + r2[sx2 + 2] as u32
+                + r2[sx3 + 2] as u32
+                + r3[sx0 + 2] as u32
+                + r3[sx1 + 2] as u32
+                + r3[sx2 + 2] as u32
+                + r3[sx3 + 2] as u32;
+
+            let b = ((sb + 8) >> 4) as u8;
+            let g = ((sg + 8) >> 4) as u8;
+            let r = ((sr + 8) >> 4) as u8;
 
             dst_rgb[di] = b;
             dst_rgb[di + 1] = g;
@@ -1990,9 +2150,11 @@ pub fn apply_background_effect_with_matte(
         scratch.blur_wx.resize(w, 0);
         let max_ds_x_fp = ((ds4_w - 1) as i64) * 256;
         let max_ds_y_fp = ((ds4_h - 1) as i64) * 256;
+        let ds4_w_step_q24 = ((ds4_w as u64) << 24) / (w as u64).max(1);
+        let ds4_h_step_q24 = ((ds4_h as u64) << 24) / (h as u64).max(1);
         for x in 0..w {
-            let fx = (((2 * x as i64 + 1) * (ds4_w as i64) * 256) / (2 * w as i64) - 128)
-                .clamp(0, max_ds_x_fp);
+            let fx =
+                ((((2 * x as u64 + 1) * ds4_w_step_q24) >> 17) as i64 - 128).clamp(0, max_ds_x_fp);
             let x0 = (fx >> 8) as usize;
             let x1 = (x0 + 1).min(ds4_w - 1);
             scratch.matte_px0[x] = x0;
@@ -2030,8 +2192,8 @@ pub fn apply_background_effect_with_matte(
 
         for y in 0..h {
             let row_offset = y * row_bytes;
-            let fy = (((2 * y as i64 + 1) * (ds4_h as i64) * 256) / (2 * h as i64) - 128)
-                .clamp(0, max_ds_y_fp);
+            let fy =
+                ((((2 * y as u64 + 1) * ds4_h_step_q24) >> 17) as i64 - 128).clamp(0, max_ds_y_fp);
             let y0 = (fy >> 8) as usize;
             let wy = (fy & 0xFF) as u32;
             let inv_wy = 256 - wy;
@@ -2095,9 +2257,22 @@ pub fn apply_background_effect_with_matte(
                     range_lut,
                 );
                 let bg_a = 255 - fg_a;
-                bgra[idx] = ((bgra[idx] as u32 * fg_a + bg_b * bg_a + 127) / 255) as u8;
-                bgra[idx + 1] = ((bgra[idx + 1] as u32 * fg_a + bg_g * bg_a + 127) / 255) as u8;
-                bgra[idx + 2] = ((bgra[idx + 2] as u32 * fg_a + bg_r * bg_a + 127) / 255) as u8;
+                let mut fb = bgra[idx] as u32;
+                let mut fg = bgra[idx + 1] as u32;
+                let mut fr = bgra[idx + 2] as u32;
+                // Subtle edge color decontamination / despill on transition pixels (0.10 < alpha < 0.90)
+                // to reduce background haloing on hair and shoulders.
+                if fg_a > 26 && fg_a < 230 {
+                    let y_fg = (fb * 29 + fg * 150 + fr * 77 + 128) >> 8;
+                    let despill = ((230 - fg_a) * 64) / 204; // 0..=64 (<= 25% chroma pull toward luma)
+                    let inv_d = 256 - despill;
+                    fb = (fb * inv_d + y_fg * despill + 128) >> 8;
+                    fg = (fg * inv_d + y_fg * despill + 128) >> 8;
+                    fr = (fr * inv_d + y_fg * despill + 128) >> 8;
+                }
+                bgra[idx] = (((fb * fg_a + bg_b * bg_a + 127) * 257) >> 16) as u8;
+                bgra[idx + 1] = (((fg * fg_a + bg_g * bg_a + 127) * 257) >> 16) as u8;
+                bgra[idx + 2] = (((fr * fg_a + bg_r * bg_a + 127) * 257) >> 16) as u8;
             }
         }
         return;
@@ -2170,9 +2345,14 @@ pub fn apply_background_effect_with_matte(
         let deep_w = (((eff_amount - 0.20) / 0.80).clamp(0.0, 1.0) * 256.0).round() as u32;
         let inv_deep_w = 256 - deep_w;
 
+        let ds8_w_step_q24 = ((ds8_w as u64) << 24) / (ds4_w as u64).max(1);
+        let ds8_h_step_q24 = ((ds8_h as u64) << 24) / (ds4_h as u64).max(1);
+        let max_ds8_x_fp = ((ds8_w - 1) as i64) * 256;
+        let max_ds8_y_fp = ((ds8_h - 1) as i64) * 256;
+
         for dy in 0..ds4_h {
-            let fy = (((2 * dy as i64 + 1) * (ds8_h as i64) * 256) / (2 * ds4_h as i64) - 128)
-                .clamp(0, ((ds8_h - 1) as i64) * 256);
+            let fy = ((((2 * dy as u64 + 1) * ds8_h_step_q24) >> 17) as i64 - 128)
+                .clamp(0, max_ds8_y_fp);
             let y0 = (fy >> 8) as usize;
             let wy = (fy & 0xFF) as u32;
             let inv_wy = 256 - wy;
@@ -2183,8 +2363,8 @@ pub fn apply_background_effect_with_matte(
             let dst_row = &mut scratch.bg_ds4_a[dy * ds4_row_elems..(dy + 1) * ds4_row_elems];
 
             for dx in 0..ds4_w {
-                let fx = (((2 * dx as i64 + 1) * (ds8_w as i64) * 256) / (2 * ds4_w as i64) - 128)
-                    .clamp(0, ((ds8_w - 1) as i64) * 256);
+                let fx = ((((2 * dx as u64 + 1) * ds8_w_step_q24) >> 17) as i64 - 128)
+                    .clamp(0, max_ds8_x_fp);
                 let x0 = ((fx >> 8) as usize) * 4;
                 let wx = (fx & 0xFF) as u32;
                 let inv_wx = 256 - wx;
@@ -2210,18 +2390,37 @@ pub fn apply_background_effect_with_matte(
         }
     }
 
-    // Normalize premultiplied background `[B*w, G*w, R*w] / w` back into `scratch.blur_ds4_a`.
+    // Normalize premultiplied background `[B*w, G*w, R*w] / w` back into `scratch.blur_ds4_a`
+    // using a precomputed Q16 reciprocal LUT (zero integer divisions per pixel).
+    static RECIP_Q16: OnceLock<[u32; 256]> = OnceLock::new();
+    let recip_lut = RECIP_Q16.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for i in 1..256 {
+            t[i] = ((1u32 << 16) + (i as u32 / 2)) / i as u32;
+        }
+        t
+    });
     for i in 0..ds4_pixels {
         let bi = i * 4;
-        let w_sum = scratch.bg_ds4_a[bi + 3] as u32;
-        if w_sum > 0 {
-            let half = w_sum >> 1;
+        let w_sum = scratch.bg_ds4_a[bi + 3] as usize;
+        if w_sum > 0 && w_sum < 256 {
+            let recip = recip_lut[w_sum];
             let si = i * 3;
-            scratch.blur_ds4_a[si] = ((scratch.bg_ds4_a[bi] as u32 + half) / w_sum).min(255) as u8;
+            scratch.blur_ds4_a[si] =
+                (((scratch.bg_ds4_a[bi] as u32 * recip) + 32_768) >> 16).min(255) as u8;
             scratch.blur_ds4_a[si + 1] =
-                ((scratch.bg_ds4_a[bi + 1] as u32 + half) / w_sum).min(255) as u8;
+                (((scratch.bg_ds4_a[bi + 1] as u32 * recip) + 32_768) >> 16).min(255) as u8;
             scratch.blur_ds4_a[si + 2] =
-                ((scratch.bg_ds4_a[bi + 2] as u32 + half) / w_sum).min(255) as u8;
+                (((scratch.bg_ds4_a[bi + 2] as u32 * recip) + 32_768) >> 16).min(255) as u8;
+        } else if w_sum >= 256 {
+            let half = w_sum as u32 >> 1;
+            let ws = w_sum as u32;
+            let si = i * 3;
+            scratch.blur_ds4_a[si] = ((scratch.bg_ds4_a[bi] as u32 + half) / ws).min(255) as u8;
+            scratch.blur_ds4_a[si + 1] =
+                ((scratch.bg_ds4_a[bi + 1] as u32 + half) / ws).min(255) as u8;
+            scratch.blur_ds4_a[si + 2] =
+                ((scratch.bg_ds4_a[bi + 2] as u32 + half) / ws).min(255) as u8;
         }
     }
 
@@ -2234,9 +2433,10 @@ pub fn apply_background_effect_with_matte(
 
     let max_ds_x_fp = ((ds4_w - 1) as i64) * 256;
     let max_ds_y_fp = ((ds4_h - 1) as i64) * 256;
+    let ds4_w_step_q24 = ((ds4_w as u64) << 24) / (w as u64).max(1);
+    let ds4_h_step_q24 = ((ds4_h as u64) << 24) / (h as u64).max(1);
     for x in 0..w {
-        let fx = (((2 * x as i64 + 1) * (ds4_w as i64) * 256) / (2 * w as i64) - 128)
-            .clamp(0, max_ds_x_fp);
+        let fx = ((((2 * x as u64 + 1) * ds4_w_step_q24) >> 17) as i64 - 128).clamp(0, max_ds_x_fp);
         let x0 = (fx >> 8) as usize;
         let x1 = (x0 + 1).min(ds4_w - 1);
         scratch.blur_x0[x] = x0 * 3;
@@ -2262,8 +2462,7 @@ pub fn apply_background_effect_with_matte(
     for y in 0..h {
         let row_offset = y * row_bytes;
 
-        let fy = (((2 * y as i64 + 1) * (ds4_h as i64) * 256) / (2 * h as i64) - 128)
-            .clamp(0, max_ds_y_fp);
+        let fy = ((((2 * y as u64 + 1) * ds4_h_step_q24) >> 17) as i64 - 128).clamp(0, max_ds_y_fp);
         let y0 = (fy >> 8) as usize;
         let wy = (fy & 0xFF) as u32;
         let inv_wy = 256 - wy;
@@ -2327,7 +2526,7 @@ pub fn apply_background_effect_with_matte(
                     range_lut,
                 );
                 let bg_alpha = 255u32.saturating_sub(fg_alpha);
-                (bg_alpha * eff_u32 + 127) / 255
+                ((bg_alpha * eff_u32 + 127) * 257) >> 16
             };
 
             if blend_u32 == 0 {
@@ -2913,11 +3112,11 @@ impl AutoFramingTracker {
                 .filter_y
                 .filter(self.target_center_y, dt)
                 .clamp(0.0, 1.0);
+            self.zoom = self
+                .filter_zoom
+                .filter(self.target_zoom, dt)
+                .clamp(1.0, 2.5);
         }
-        self.zoom = self
-            .filter_zoom
-            .filter(self.target_zoom, dt)
-            .clamp(1.0, 2.5);
     }
 
     /// Computes the sub-pixel floating-point crop rectangle matching the original aspect ratio
@@ -3750,6 +3949,39 @@ fn blend_premul_bgra(px: &mut [u8], src_b: f32, src_g: f32, src_r: f32, alpha: f
 ///
 /// Performs zero heap allocations and hides cleanly when `mode == ArOverlayMode::Off`
 /// or `landmarks` is `None`.
+/// Computes pixel-space orthonormal basis vectors `(mid_px, ex, ey, eye_dist)` from upright
+/// normalized YuNet eye landmarks. Computing the orthogonal `up` vector in **pixel coordinates**
+/// (after aspect scaling and unrotation) eliminates skew/shear on non-square (e.g. 16:9) frames.
+#[allow(clippy::type_complexity)]
+fn ar_basis_px(
+    pts: [(f32, f32); 5],
+    width: usize,
+    height: usize,
+    rotation_deg: u32,
+) -> Option<((f32, f32), (f32, f32), (f32, f32), f32)> {
+    let r_eye_up = pts[0];
+    let l_eye_up = pts[1];
+    let mid_up = (
+        0.5 * (r_eye_up.0 + l_eye_up.0),
+        0.5 * (r_eye_up.1 + l_eye_up.1),
+    );
+    let eye_r = unrotate_norm_point(r_eye_up, rotation_deg);
+    let eye_l = unrotate_norm_point(l_eye_up, rotation_deg);
+    let eye_mid = unrotate_norm_point(mid_up, rotation_deg);
+
+    let wf = width as f32;
+    let hf = height as f32;
+    let mid = (eye_mid.0 * wf, eye_mid.1 * hf);
+    let rx_vec = (eye_l.0 * wf - eye_r.0 * wf, eye_l.1 * hf - eye_r.1 * hf);
+    let eye_dist = (rx_vec.0 * rx_vec.0 + rx_vec.1 * rx_vec.1).sqrt();
+    if !eye_dist.is_finite() || eye_dist < 8.0 || eye_dist > wf.max(hf) * 0.9 {
+        return None;
+    }
+    let ex = (rx_vec.0 / eye_dist, rx_vec.1 / eye_dist);
+    let ey = (ex.1, -ex.0);
+    Some((mid, ex, ey, eye_dist))
+}
+
 pub fn apply_ar_overlay_with_landmarks(
     bgra: &mut [u8],
     width: u32,
@@ -3770,34 +4002,9 @@ pub fn apply_ar_overlay_with_landmarks(
         return;
     }
 
-    let r_eye_up = pts[0];
-    let l_eye_up = pts[1];
-    let eye_vec_up = (l_eye_up.0 - r_eye_up.0, l_eye_up.1 - r_eye_up.1);
-    let up_vec_up = (eye_vec_up.1, -eye_vec_up.0);
-    let mid_up = (
-        0.5 * (r_eye_up.0 + l_eye_up.0),
-        0.5 * (r_eye_up.1 + l_eye_up.1),
-    );
-    let tip_up = (mid_up.0 + up_vec_up.0, mid_up.1 + up_vec_up.1);
-
-    let eye_r = unrotate_norm_point(r_eye_up, rotation_deg);
-    let eye_l = unrotate_norm_point(l_eye_up, rotation_deg);
-    let eye_mid = unrotate_norm_point(mid_up, rotation_deg);
-    let top_ref = unrotate_norm_point(tip_up, rotation_deg);
-
-    let wf = w as f32;
-    let hf = h as f32;
-    let (mx, my) = (eye_mid.0 * wf, eye_mid.1 * hf);
-    let rx_vec = (eye_l.0 * wf - eye_r.0 * wf, eye_l.1 * hf - eye_r.1 * hf);
-    let eye_dist = (rx_vec.0 * rx_vec.0 + rx_vec.1 * rx_vec.1).sqrt();
-    if !eye_dist.is_finite() || eye_dist < 8.0 || eye_dist > wf.max(hf) * 0.9 {
+    let Some(((mx, my), ex, ey, eye_dist)) = ar_basis_px(pts, w, h, rotation_deg) else {
         return;
-    }
-    let ex = (rx_vec.0 / eye_dist, rx_vec.1 / eye_dist);
-
-    let uy_raw = (top_ref.0 * wf - mx, top_ref.1 * hf - my);
-    let u_len = (uy_raw.0 * uy_raw.0 + uy_raw.1 * uy_raw.1).sqrt().max(1e-4);
-    let ey = (uy_raw.0 / u_len, uy_raw.1 / u_len);
+    };
 
     // Anchor center slightly above forehead for FramingBadge, at eye center otherwise.
     let (ax, ay, half_extent_x, half_extent_y) = match mode {
@@ -3899,16 +4106,47 @@ pub fn apply_ar_overlay_with_landmarks(
                     }
                 }
                 ArOverlayMode::FramingBadge => {
-                    let d = sd_rounded_box(u, v, eye_dist * 0.52, eye_dist * 0.14, eye_dist * 0.10);
+                    // Crisp studio tally indicator pill with hairline border, green tally dot,
+                    // and inner framing bracket glyph.
+                    let pill_hw = eye_dist * 0.54;
+                    let pill_hh = eye_dist * 0.145;
+                    let d = sd_rounded_box(u, v, pill_hw, pill_hh, eye_dist * 0.10);
                     if d < 1.0 {
                         let cov = (1.0 - d).clamp(0.0, 1.0);
-                        blend_premul_bgra(p, 42.0, 32.0, 24.0, cov * 0.80);
+                        blend_premul_bgra(p, 32.0, 26.0, 22.0, cov * 0.86);
                     }
+                    let d_border = d.abs() - (eye_dist * 0.012).max(0.75);
+                    if d_border < 1.0 {
+                        let cov = (1.0 - d_border).clamp(0.0, 1.0);
+                        blend_premul_bgra(p, 210.0, 200.0, 190.0, cov * 0.45);
+                    }
+                    // Studio live tally dot with soft outer halo.
                     let dot_dx = u + eye_dist * 0.34;
-                    let dot_r = (dot_dx * dot_dx + v * v).sqrt() - eye_dist * 0.055;
+                    let dot_dist = (dot_dx * dot_dx + v * v).sqrt();
+                    let halo_r = eye_dist * 0.088;
+                    if dot_dist < halo_r {
+                        let halo_cov = (1.0 - dot_dist / halo_r).clamp(0.0, 1.0);
+                        blend_premul_bgra(p, 110.0, 220.0, 55.0, halo_cov * 0.28);
+                    }
+                    let dot_r = dot_dist - eye_dist * 0.050;
                     if dot_r < 1.0 {
                         let cov = (1.0 - dot_r).clamp(0.0, 1.0);
-                        blend_premul_bgra(p, 110.0, 215.0, 45.0, cov * 0.95);
+                        blend_premul_bgra(p, 115.0, 230.0, 60.0, cov * 0.96);
+                    }
+                    // Inner framing bracket glyph (four corner L-ticks on the right side of the pill).
+                    let bx = u - eye_dist * 0.12;
+                    let by = v;
+                    let bw = eye_dist * 0.24;
+                    let bh = eye_dist * 0.082;
+                    let stroke = (eye_dist * 0.014).max(0.9);
+                    let abx = bx.abs();
+                    let aby = by.abs();
+                    let in_corner_x = abx >= bw - eye_dist * 0.075 && abx <= bw + stroke;
+                    let in_corner_y = aby >= bh - eye_dist * 0.045 && aby <= bh + stroke;
+                    let on_h = (aby - bh).abs() <= stroke && in_corner_x;
+                    let on_v = (abx - bw).abs() <= stroke && in_corner_y;
+                    if on_h || on_v {
+                        blend_premul_bgra(p, 240.0, 238.0, 234.0, 0.92);
                     }
                 }
             }
@@ -5088,6 +5326,134 @@ mod tests {
             buf[0] < 150,
             "corner pixel should gently darken, got {}",
             buf[0]
+        );
+    }
+
+    #[test]
+    fn ar_basis_16x9_roll_45_is_orthogonal_and_unit_length() {
+        let (w, h) = (1920usize, 1080usize);
+        // Place eyes separated by 200 px at a 45° head roll in pixel space.
+        let half = 100.0f32 * std::f32::consts::FRAC_1_SQRT_2;
+        let cx = 960.0f32;
+        let cy = 540.0f32;
+        let pts = [
+            ((cx - half) / w as f32, (cy - half) / h as f32),
+            ((cx + half) / w as f32, (cy + half) / h as f32),
+            (cx / w as f32, (cy + 80.0) / h as f32),
+            ((cx - 40.0) / w as f32, (cy + 140.0) / h as f32),
+            ((cx + 40.0) / w as f32, (cy + 140.0) / h as f32),
+        ];
+        for rot in [0u32, 90, 180, 270] {
+            let (_, ex, ey, dist) = ar_basis_px(pts, w, h, rot).expect("valid basis");
+            let dot = ex.0 * ey.0 + ex.1 * ey.1;
+            let lx = (ex.0 * ex.0 + ex.1 * ex.1).sqrt();
+            let ly = (ey.0 * ey.0 + ey.1 * ey.1).sqrt();
+            assert!(
+                dot.abs() < 1e-5,
+                "rot={rot}: expected orthogonal basis, got dot={dot}"
+            );
+            assert!((lx - 1.0).abs() < 1e-5, "rot={rot}: ||ex||={lx}");
+            assert!((ly - 1.0).abs() < 1e-5, "rot={rot}: ||ey||={ly}");
+            assert!(dist > 100.0, "rot={rot}: eye_dist={dist}");
+        }
+    }
+
+    #[test]
+    fn framing_badge_renders_pill_tally_and_bracket() {
+        let (w, h) = (320u32, 180u32);
+        let mut buf = vec![200u8; w as usize * h as usize * 4];
+        for px in buf.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let lm = Some([
+            (0.40, 0.55),
+            (0.60, 0.55),
+            (0.50, 0.65),
+            (0.44, 0.74),
+            (0.56, 0.74),
+        ]);
+        apply_ar_overlay_with_landmarks(&mut buf, w, h, lm, 0, ArOverlayMode::FramingBadge);
+        // Tally area above forehead must have green-dominant pixels and dark pill background.
+        let mut green_tally_px = 0usize;
+        let mut bright_bracket_px = 0usize;
+        for py in 0..80usize {
+            for px in 100..220usize {
+                let i = (py * w as usize + px) * 4;
+                let (b, g, r) = (buf[i], buf[i + 1], buf[i + 2]);
+                if (g as u16) > (r as u16) + 40 && (g as u16) > (b as u16) + 30 {
+                    green_tally_px += 1;
+                }
+                if r > 205 && g > 205 && b > 205 {
+                    bright_bracket_px += 1;
+                }
+            }
+        }
+        assert!(
+            green_tally_px > 5,
+            "expected green tally dot pixels, got {green_tally_px}"
+        );
+        assert!(
+            bright_bracket_px > 5,
+            "expected bright framing bracket glyph pixels, got {bright_bracket_px}"
+        );
+    }
+
+    #[test]
+    fn cube_parser_rejects_duplicate_size_and_inverted_domain() {
+        let dup = "LUT_3D_SIZE 2\nLUT_3D_SIZE 2\n0 0 0\n";
+        let err = Lut3D::from_cube_str(dup).expect_err("duplicate LUT_3D_SIZE must fail");
+        assert!(err.contains("duplicate"), "unexpected error: {err}");
+
+        let inverted = "LUT_3D_SIZE 2\nDOMAIN_MIN 1.0 0.0 0.0\nDOMAIN_MAX 0.0 1.0 1.0\n\
+                        0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        let err = Lut3D::from_cube_str(inverted).expect_err("inverted domain must fail");
+        assert!(err.contains("inverted"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn matte_smoother_chroma_gate_opens_on_isoluminant_motion() {
+        let mut smoother = MatteSmoother::new();
+        let (w, h) = (4usize, 4usize);
+        let len = w * h;
+        let luma = vec![128u8; len];
+        let chroma_a = vec![pack_chroma_u16(128, 128, 128); len];
+        let chroma_b = vec![pack_chroma_u16(40, 120, 220); len];
+        let m0 = vec![240u8; len];
+        let m1 = vec![20u8; len];
+
+        let _ = smoother.smooth_with_chroma_gate(&m0, &luma, Some(&chroma_a), w, h, 0, true);
+        let out = smoother
+            .smooth_with_chroma_gate(&m1, &luma, Some(&chroma_b), w, h, 0, true)
+            .to_vec();
+        assert!(
+            out[0] < 50,
+            "isoluminant chroma motion should open gate immediately, got {}",
+            out[0]
+        );
+    }
+
+    #[test]
+    fn tracking_locked_freezes_zoom_and_center() {
+        let mut tracker = AutoFramingTracker::new(1.20, 0.12);
+        let face_a = crate::face_detect::FaceRect::new(0.4, 0.3, 0.2, 0.3, 0.9);
+        tracker.step_with_dt(Some(face_a), 0.033);
+        let locked_zoom = tracker.zoom;
+        let locked_x = tracker.current_center_x;
+        tracker.set_tracking_locked(true);
+        // Move face drastically and change scale.
+        let face_b = crate::face_detect::FaceRect::new(0.1, 0.1, 0.08, 0.12, 0.9);
+        for _ in 0..20 {
+            tracker.step_with_dt(Some(face_b), 0.033);
+        }
+        assert!(
+            (tracker.zoom - locked_zoom).abs() < 1e-6,
+            "zoom drifted while tracking_locked: {locked_zoom} -> {}",
+            tracker.zoom
+        );
+        assert!(
+            (tracker.current_center_x - locked_x).abs() < 1e-6,
+            "center_x drifted while tracking_locked: {locked_x} -> {}",
+            tracker.current_center_x
         );
     }
 }

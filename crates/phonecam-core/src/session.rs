@@ -50,6 +50,9 @@ pub struct HandshakeOutcome {
     pub is_loopback: bool,
     /// A `pairRequest` was accepted and a human prompt is pending.
     pub approval_pending: bool,
+    /// True when this handshake raised the device's persisted `last_nonce` floor,
+    /// signalling the caller to persist the registry even on `Busy` or `approval_pending`.
+    pub nonce_advanced: bool,
     /// Safe to log: never a credential.
     pub error: String,
 }
@@ -63,6 +66,7 @@ impl HandshakeOutcome {
             role: ChannelRole::Control,
             is_loopback: false,
             approval_pending: false,
+            nonce_advanced: false,
             error: reason.into(),
         }
     }
@@ -468,6 +472,7 @@ impl Authenticator<'_> {
                     role: handshake.role,
                     is_loopback: true,
                     approval_pending: false,
+                    nonce_advanced: false,
                     error: String::new(),
                 }
             }
@@ -569,6 +574,7 @@ impl Authenticator<'_> {
             role: handshake.role,
             is_loopback: false,
             approval_pending: false,
+            nonce_advanced: false,
             error: String::new(),
         }
     }
@@ -644,11 +650,13 @@ impl Authenticator<'_> {
             self.refuse(conn, handshake.role, HandshakeStatus::Denied, "{}");
             return HandshakeOutcome::refused("replayed client nonce");
         }
+        let mut nonce_advanced = false;
         {
             let mut registry = self.registry.lock();
             if let Some(record) = registry.iter_mut().find(|r| r.device_id == device_id) {
                 if handshake.client_nonce > record.last_nonce {
                     record.last_nonce = handshake.client_nonce;
+                    nonce_advanced = true;
                 }
             }
         }
@@ -657,7 +665,9 @@ impl Authenticator<'_> {
         // has established that it is a different, known phone.
         if self.is_busy_for(device_id) {
             self.refuse(conn, handshake.role, HandshakeStatus::Busy, "{}");
-            return HandshakeOutcome::refused("busy with another phone");
+            let mut outcome = HandshakeOutcome::refused("busy with another phone");
+            outcome.nonce_advanced = nonce_advanced;
+            return outcome;
         }
 
         let name = {
@@ -686,6 +696,7 @@ impl Authenticator<'_> {
             role: handshake.role,
             is_loopback: false,
             approval_pending: false,
+            nonce_advanced,
             error: String::new(),
         }
     }
@@ -726,40 +737,53 @@ impl Authenticator<'_> {
                 .map(|r| (Some(r.secret_hex.clone()), r.last_nonce))
                 .unwrap_or((None, 0))
         };
-        if !phonecam_protocol::verify_pair_request(
+        let auth_kind = phonecam_protocol::verify_pair_request_kind(
             device_id,
             known_secret.as_deref(),
             server_nonce,
             handshake.client_nonce,
             &handshake.auth,
-        ) {
+        );
+        if auth_kind == phonecam_protocol::PairRequestAuth::Invalid {
             self.refuse(conn, handshake.role, HandshakeStatus::Denied, "{}");
             return HandshakeOutcome::refused("the pair request did not verify");
         }
 
         // Enforce strictly monotonic client_nonce on PairRequest (Issue #1) so
         // captured pair requests cannot be replayed against the desktop prompt.
-        let accepted = {
-            let mut pairing = self.pairing.lock();
-            pairing.seed_nonce(device_id, persisted_floor);
-            pairing.accept_nonce(device_id, handshake.client_nonce)
-        };
-        if !accepted {
-            self.refuse(conn, handshake.role, HandshakeStatus::Denied, "{}");
-            return HandshakeOutcome::refused("replayed client nonce");
-        }
-        if known_secret.is_some() {
-            let mut registry = self.registry.lock();
-            if let Some(record) = registry.iter_mut().find(|r| r.device_id == device_id) {
-                if handshake.client_nonce > record.last_nonce {
-                    record.last_nonce = handshake.client_nonce;
+        // SEC-02: For a device that already has a `known_secret`, NEVER advance
+        // either `pairing.last_nonce` or `record.last_nonce` unless the HMAC
+        // verified against `known_secret` (prevents DoS with `PAIR_REQUEST_KEY`
+        // and `client_nonce = u64::MAX`).
+        let mut nonce_advanced = false;
+        let should_track_nonce =
+            known_secret.is_none() || auth_kind == phonecam_protocol::PairRequestAuth::DeviceSecret;
+        if should_track_nonce {
+            let accepted = {
+                let mut pairing = self.pairing.lock();
+                pairing.seed_nonce(device_id, persisted_floor);
+                pairing.accept_nonce(device_id, handshake.client_nonce)
+            };
+            if !accepted {
+                self.refuse(conn, handshake.role, HandshakeStatus::Denied, "{}");
+                return HandshakeOutcome::refused("replayed client nonce");
+            }
+            if known_secret.is_some() {
+                let mut registry = self.registry.lock();
+                if let Some(record) = registry.iter_mut().find(|r| r.device_id == device_id) {
+                    if handshake.client_nonce > record.last_nonce {
+                        record.last_nonce = handshake.client_nonce;
+                        nonce_advanced = true;
+                    }
                 }
             }
         }
 
         if self.is_busy_for(device_id) {
             self.refuse(conn, handshake.role, HandshakeStatus::Busy, "{}");
-            return HandshakeOutcome::refused("busy with another phone");
+            let mut outcome = HandshakeOutcome::refused("busy with another phone");
+            outcome.nonce_advanced = nonce_advanced;
+            return outcome;
         }
 
         {
@@ -792,6 +816,7 @@ impl Authenticator<'_> {
             role: handshake.role,
             is_loopback: false,
             approval_pending: true,
+            nonce_advanced,
             error: String::new(),
         }
     }
@@ -1562,5 +1587,73 @@ mod tests {
         let replay_unpaired = attempt("android-new", None, 10);
         assert!(!replay_unpaired.ok);
         assert_eq!(replay_unpaired.error, "replayed client nonce");
+    }
+
+    #[test]
+    fn spoofed_pair_request_with_fixed_key_does_not_poison_known_device_nonce() {
+        let state = session();
+        let pairing = Mutex::new(PairingManager::new());
+        let secret_hex = "ef".repeat(32);
+        let mut record = DeviceRecord::new("android-victim", &secret_hex, 0);
+        record.last_nonce = 10;
+        let registry = Mutex::new(vec![record]);
+
+        let auth = Authenticator {
+            pairing: &pairing,
+            registry: &registry,
+            session: &state,
+            server_id: "pc-1",
+            server_name: "DESKTOP",
+            now_ms: 1_000,
+        };
+        let server_nonce = [0x33u8; 32];
+
+        let connect_pair = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let (server_stream, _) = listener.accept().unwrap();
+            Connection::new(server_stream).unwrap()
+        };
+
+        // Attacker sends PairRequest signed with public PAIR_REQUEST_KEY and nonce = u64::MAX.
+        let spoof_conn = connect_pair();
+        let spoof = ClientHandshake {
+            proto_version: PROTOCOL_VERSION,
+            role: ChannelRole::Control,
+            client_nonce: u64::MAX,
+            auth_mode: AuthMode::PairRequest,
+            auth: phonecam_protocol::pair_request_auth(
+                "android-victim",
+                None,
+                &server_nonce,
+                u64::MAX,
+            )
+            .unwrap(),
+        };
+        let spoof_outcome = auth.pair_request(&spoof_conn, &spoof, &server_nonce);
+        assert!(!spoof_outcome.nonce_advanced);
+        assert_eq!(registry.lock()[0].last_nonce, 10);
+        assert_eq!(pairing.lock().last_nonce("android-victim"), 0);
+
+        // Legitimate phone authenticating with DeviceSecret at nonce 11 must still succeed.
+        let legit_conn = connect_pair();
+        let legit = ClientHandshake {
+            proto_version: PROTOCOL_VERSION,
+            role: ChannelRole::Control,
+            client_nonce: 11,
+            auth_mode: AuthMode::DeviceSecret,
+            auth: phonecam_protocol::device_secret_auth(
+                "android-victim",
+                &secret_hex,
+                &server_nonce,
+                11,
+            )
+            .unwrap(),
+        };
+        let legit_outcome = auth.device_secret(&legit_conn, &legit, &server_nonce);
+        assert!(legit_outcome.ok, "spoofed pair request must not DoS device");
+        assert!(legit_outcome.nonce_advanced);
+        assert_eq!(registry.lock()[0].last_nonce, 11);
     }
 }

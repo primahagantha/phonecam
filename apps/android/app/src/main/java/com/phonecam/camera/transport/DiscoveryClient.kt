@@ -26,6 +26,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.InterfaceAddress
 import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentHashMap
 
 /** A desktop found on the local network (PRD §9). */
 data class DiscoveredServer(
@@ -86,7 +87,7 @@ class DiscoveryClient(
     @Volatile
     private var beaconing = false
 
-    private val known = LinkedHashMap<String, DiscoveredServer>()
+    private val known = ConcurrentHashMap<String, DiscoveredServer>()
 
     /**
      * Every address a given desktop has advertised, not just the latest one.
@@ -97,7 +98,8 @@ class DiscoveryClient(
      * earlier address was lost the moment the later beacon arrived, and a
      * reconnect could never try the other one.
      */
-    private val hostsByServer = LinkedHashMap<String, LinkedHashSet<String>>()
+    private val hostsByServer = ConcurrentHashMap<String, MutableSet<String>>()
+    private val probeRateLimiter = ProbeRateLimiter()
 
     /** Addresses seen for [serverId], newest first is not meaningful here. */
     fun hostsFor(serverId: String?): List<String> {
@@ -143,6 +145,7 @@ class DiscoveryClient(
         receiveSocket = null
         known.clear()
         hostsByServer.clear()
+        probeRateLimiter.clear()
     }
 
     /** Sends a probe so a desktop answers immediately rather than waiting (§3.3). */
@@ -243,7 +246,7 @@ class DiscoveryClient(
         )
         if (beacon != null) {
             known[beacon.serverId] = beacon
-            hostsByServer.getOrPut(beacon.serverId) { LinkedHashSet() }.add(beacon.host)
+            hostsByServer.getOrPut(beacon.serverId) { ConcurrentHashMap.newKeySet() }.add(beacon.host)
             publish()
             return
         }
@@ -254,6 +257,8 @@ class DiscoveryClient(
         if (obj.string("v")?.toIntOrNull() != Proto.VERSION) return
 
         if (type == "phonecam.probe") {
+            val remoteIp = sourceHost ?: packet.address?.hostAddress ?: return
+            if (!probeRateLimiter.allow(remoteIp)) return
             // Answer unicast so the desktop learns about this phone (§3.3).
             // The same socket answers, which is what keeps the phone's source
             // port stable across the exchange.
@@ -386,5 +391,43 @@ class DiscoveryClient(
                 capabilities = parsed.capabilities,
             )
         }
+    }
+}
+
+/**
+ * Simple per-IP fixed-window rate limiter for inbound `phonecam.probe` packets
+ * (default: max 2 replies per second per source IP).
+ */
+internal class ProbeRateLimiter(
+    private val maxRepliesPerWindow: Int = 2,
+    private val windowMs: Long = 1000L,
+    private val maxEntries: Int = 256,
+) {
+    private data class Window(val startMs: Long, val count: Int)
+    private val windows = ConcurrentHashMap<String, Window>()
+
+    fun allow(ip: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (windows.size >= maxEntries && !windows.containsKey(ip)) {
+            windows.entries.removeIf { nowMs - it.value.startMs >= windowMs }
+            if (windows.size >= maxEntries) return false
+        }
+        var allowed = false
+        windows.compute(ip) { _, current ->
+            if (current == null || nowMs - current.startMs >= windowMs) {
+                allowed = true
+                Window(nowMs, 1)
+            } else if (current.count < maxRepliesPerWindow) {
+                allowed = true
+                current.copy(count = current.count + 1)
+            } else {
+                allowed = false
+                current
+            }
+        }
+        return allowed
+    }
+
+    fun clear() {
+        windows.clear()
     }
 }

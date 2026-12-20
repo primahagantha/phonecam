@@ -151,6 +151,33 @@ pub struct GesturePrototypeEntry {
     pub feature_l2: [f32; N_FEATURES],
 }
 
+/// Single L2-normalized standardized 34-D keypoint prototype for ONNX HandPose calibration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GestureKpPrototypeEntry {
+    pub gesture: HandGesture,
+    #[serde(with = "kp_array_serde")]
+    pub feature_l2: [f32; KP_FEATURES],
+}
+
+mod kp_array_serde {
+    use super::KP_FEATURES;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &[f32; KP_FEATURES], s: S) -> Result<S::Ok, S::Error> {
+        val.as_slice().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[f32; KP_FEATURES], D::Error> {
+        let v = Vec::<f32>::deserialize(d)?;
+        if v.len() != KP_FEATURES {
+            return Err(serde::de::Error::invalid_length(v.len(), &"34 floats"));
+        }
+        let mut out = [0.0f32; KP_FEATURES];
+        out.copy_from_slice(&v);
+        Ok(out)
+    }
+}
+
 /// Bounded bank of user-recorded personal gesture prototypes (empty/off by default).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GesturePrototypeBank {
@@ -158,6 +185,9 @@ pub struct GesturePrototypeBank {
     pub version: u32,
     #[serde(default)]
     pub entries: Vec<GesturePrototypeEntry>,
+    /// Optional 34-D keypoint prototypes for the ONNX HandPose path (backward-compatible).
+    #[serde(default)]
+    pub kp_entries: Vec<GestureKpPrototypeEntry>,
 }
 
 fn default_prototype_version() -> u32 {
@@ -169,8 +199,32 @@ impl Default for GesturePrototypeBank {
         Self {
             version: default_prototype_version(),
             entries: Vec::new(),
+            kp_entries: Vec::new(),
         }
     }
+}
+
+/// Standardizes raw 34-D keypoint features and returns an L2-normalized unit vector.
+pub fn standardize_and_l2_normalize_kp(feats: &[f32; KP_FEATURES]) -> Option<[f32; KP_FEATURES]> {
+    let mut norm_vec = [0.0f32; KP_FEATURES];
+    let mut norm_sq = 0.0f32;
+    for j in 0..KP_FEATURES {
+        let z = (feats[j] - KP_MEAN[j]) / KP_STD[j].max(1e-4);
+        if !z.is_finite() {
+            return None;
+        }
+        norm_vec[j] = z;
+        norm_sq += z * z;
+    }
+    let norm = norm_sq.sqrt();
+    if norm < 1e-4 || !norm.is_finite() {
+        return None;
+    }
+    let inv = 1.0 / norm;
+    for v in &mut norm_vec {
+        *v *= inv;
+    }
+    Some(norm_vec)
 }
 
 /// Standardizes raw 22-D hand features and returns an L2-normalized unit vector.
@@ -202,11 +256,16 @@ impl GesturePrototypeBank {
     }
 
     pub fn total_count(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.kp_entries.len()
     }
 
     pub fn count_for(&self, gesture: HandGesture) -> usize {
         self.entries.iter().filter(|e| e.gesture == gesture).count()
+            + self
+                .kp_entries
+                .iter()
+                .filter(|e| e.gesture == gesture)
+                .count()
     }
 
     /// Returns calibrated prototype counts for the 3 CoreThree poses `[OpenPalm, PeaceV, ShakaCall]`.
@@ -221,10 +280,100 @@ impl GesturePrototypeBank {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.kp_entries.clear();
     }
 
     pub fn clear_gesture(&mut self, gesture: HandGesture) {
         self.entries.retain(|e| e.gesture != gesture);
+        self.kp_entries.retain(|e| e.gesture != gesture);
+    }
+
+    /// Records a normalized 34-D keypoint prototype sample for `gesture`, evicting oldest when full.
+    pub fn add_kp_sample(&mut self, gesture: HandGesture, raw_feats: &[f32; KP_FEATURES]) -> bool {
+        if gesture == HandGesture::None {
+            return false;
+        }
+        let Some(feature_l2) = standardize_and_l2_normalize_kp(raw_feats) else {
+            return false;
+        };
+        if self.kp_entries.len() >= MAX_GESTURE_PROTOTYPES {
+            if let Some(pos) = self.kp_entries.iter().position(|e| e.gesture == gesture) {
+                self.kp_entries.remove(pos);
+            } else {
+                self.kp_entries.remove(0);
+            }
+        }
+        self.kp_entries.push(GestureKpPrototypeEntry {
+            gesture,
+            feature_l2,
+        });
+        true
+    }
+
+    /// Zero-allocation cosine matching over calibrated 34-D keypoint prototypes permitted by `mode`.
+    pub fn classify_kp(
+        &self,
+        raw_feats: &[f32; KP_FEATURES],
+        mode: GestureMode,
+    ) -> Option<(HandGesture, f32)> {
+        if self.kp_entries.is_empty() {
+            return None;
+        }
+        let sample = standardize_and_l2_normalize_kp(raw_feats)?;
+        let mut class_best = [-1.0f32; N_CLASSES];
+        let mut class_seen = [false; N_CLASSES];
+
+        for entry in &self.kp_entries {
+            if entry.gesture == HandGesture::None {
+                continue;
+            }
+            if mode == GestureMode::CoreThree
+                && matches!(
+                    entry.gesture,
+                    HandGesture::IndexPoint | HandGesture::PinchOk | HandGesture::ThumbsUp
+                )
+            {
+                continue;
+            }
+            let Some(class_idx) = CLASS_LABELS.iter().position(|&g| g == entry.gesture) else {
+                continue;
+            };
+            let mut dot = 0.0f32;
+            for j in 0..KP_FEATURES {
+                dot += sample[j] * entry.feature_l2[j];
+            }
+            class_seen[class_idx] = true;
+            if dot > class_best[class_idx] {
+                class_best[class_idx] = dot;
+            }
+        }
+
+        let mut top1_idx = 0usize;
+        let mut top1_sim = -1.0f32;
+        let mut top2_sim = -1.0f32;
+        let mut calibrated_classes = 0usize;
+        for c in 1..N_CLASSES {
+            if !class_seen[c] {
+                continue;
+            }
+            calibrated_classes += 1;
+            let s = class_best[c];
+            if s > top1_sim {
+                top2_sim = top1_sim;
+                top1_sim = s;
+                top1_idx = c;
+            } else if s > top2_sim {
+                top2_sim = s;
+            }
+        }
+
+        if top1_idx == 0 || top1_sim < MIN_PROTOTYPE_COSINE {
+            return None;
+        }
+        if calibrated_classes >= 2 && (top1_sim - top2_sim) < MIN_PROTOTYPE_MARGIN {
+            return None;
+        }
+        Some((CLASS_LABELS[top1_idx], top1_sim.clamp(0.0, 1.0)))
     }
 
     /// Records a normalized prototype sample for `gesture`, evicting oldest sample when full.
@@ -564,6 +713,8 @@ pub struct HandKeypoints {
     pub lm_world: [[f32; 3]; 21],
     /// HandPose confidence `[0.0, 1.0]`.
     pub confidence: f32,
+    /// Handedness probability from HandPose `outputs[2]` (`0.0` = left, `1.0` = right, `0.5` = unknown).
+    pub handedness: f32,
 }
 
 const KP_FEATURES: usize = 34;
@@ -1103,13 +1254,10 @@ impl Default for GestureDetector {
 }
 
 impl GestureDetector {
-    /// Creates a new `GestureDetector` with pre-allocated scratch buffers in [`GestureMode::AllSix`].
-    ///
-    /// The application’s active repertoire is [`GestureMode::CoreThree`] (via
-    /// `VisionConfig::default()` in `ml_vision`); this library default is retained
-    /// for `AllSix` callers and tests.
+    /// Creates a new `GestureDetector` with pre-allocated scratch buffers in [`GestureMode::CoreThree`],
+    /// matching `VisionConfig::default()`.
     pub fn new() -> Self {
-        Self::with_mode(GestureMode::AllSix)
+        Self::with_mode(GestureMode::CoreThree)
     }
 
     /// Creates a new `GestureDetector` configured with the requested [`GestureMode`]
@@ -1322,15 +1470,22 @@ impl GestureDetector {
         let mut any_ambiguous = false;
 
         for hand in hands {
+            // Guard all gestures when the hand overlaps the face/mouth/chin exclusion zone
+            // (prevents chin-rest, glasses-adjust, and drinking false triggers).
+            if is_near_face_or_mouth(hand, face, face_landmarks) {
+                continue;
+            }
             let Some(feats) = extract_keypoint_features(hand) else {
                 continue;
             };
             let probs = compute_keypoint_mlp_probs(&feats);
-            let (mut gesture, confidence, ambiguous) = classify_keypoint_probs(&probs, self.mode);
-            if gesture == HandGesture::IndexPoint
-                && is_near_mouth_mute_pose(hand, face, face_landmarks)
-            {
-                gesture = HandGesture::None;
+            let (mut gesture, mut confidence, ambiguous) =
+                classify_keypoint_probs(&probs, self.mode);
+            if let Some((proto_g, proto_sim)) = self.prototypes.classify_kp(&feats, self.mode) {
+                if proto_sim >= confidence || gesture == HandGesture::None {
+                    gesture = proto_g;
+                    confidence = proto_sim;
+                }
             }
             if ambiguous && gesture == HandGesture::None {
                 any_ambiguous = true;
@@ -2874,8 +3029,9 @@ pub fn compute_keypoint_mlp_probs(feats: &[f32; KP_FEATURES]) -> [f32; N_CLASSES
     probs
 }
 
-/// Suppresses `IndexPoint` when the index fingertip sits directly over the mouth/chin ("shhh" / `mute`).
-fn is_near_mouth_mute_pose(
+/// Suppresses **all** gestures when the hand centroid or index fingertip overlaps the
+/// face/mouth/chin exclusion zone (prevents chin-rest, glasses-adjust, "shhh", and drinking false triggers).
+fn is_near_face_or_mouth(
     hand: &HandKeypoints,
     face: Option<FaceRect>,
     face_landmarks: Option<&[(f32, f32); 5]>,
@@ -2884,6 +3040,7 @@ fn is_near_mouth_mute_pose(
     let pip = hand.lm_img_norm[6];
     let mid_x = 0.5 * (tip[0] + pip[0]);
     let mid_y = 0.5 * (tip[1] + pip[1]);
+    let palm = hand.lm_img_norm[9];
 
     if let Some(lm) = face_landmarks {
         // Landmarks: [right_eye, left_eye, nose_tip, right_mouth, left_mouth]
@@ -2899,6 +3056,13 @@ fn is_near_mouth_mute_pose(
         if near_x && (near_y || near_mid_y) {
             return true;
         }
+        // Also suppress when palm center sits squarely over the mouth/chin region.
+        if (palm[0] - mx).abs() <= face_span * 0.65
+            && palm[1] >= lm[2].1 - face_span * 0.20
+            && palm[1] <= my + face_span * 0.85
+        {
+            return true;
+        }
     }
 
     if let Some(f) = face {
@@ -2908,6 +3072,12 @@ fn is_near_mouth_mute_pose(
         if (tip[0] - mouth_x).abs() <= f.width * 0.30
             && tip[1] >= mouth_y_min
             && tip[1] <= mouth_y_max
+        {
+            return true;
+        }
+        if (palm[0] - f.center_x).abs() <= f.width * 0.42
+            && palm[1] >= f.y + f.height * 0.15
+            && palm[1] <= f.y + f.height * 1.05
         {
             return true;
         }
@@ -3140,7 +3310,7 @@ mod tests {
 
     #[test]
     fn gesture_detector_detects_index_pointing_up() {
-        let mut detector = GestureDetector::new();
+        let mut detector = GestureDetector::with_mode(GestureMode::AllSix);
         let (w, h) = (320, 240);
         let mut bgra = make_background(w, h);
 
@@ -3190,7 +3360,7 @@ mod tests {
 
     #[test]
     fn gesture_detector_detects_pinch_ok_sign() {
-        let mut detector = GestureDetector::new();
+        let mut detector = GestureDetector::with_mode(GestureMode::AllSix);
         let (w, h) = (320, 240);
         let mut bgra = make_background(w, h);
 
@@ -3224,7 +3394,7 @@ mod tests {
 
     #[test]
     fn gesture_detector_detects_thumbs_up() {
-        let mut detector = GestureDetector::new();
+        let mut detector = GestureDetector::with_mode(GestureMode::AllSix);
         let (w, h) = (320, 240);
         let mut bgra = make_background(w, h);
 
@@ -3247,7 +3417,7 @@ mod tests {
 
     #[test]
     fn gesture_detector_cooldown_prevents_rapid_fire() {
-        let mut detector = GestureDetector::new();
+        let mut detector = GestureDetector::with_mode(GestureMode::AllSix);
         detector.debounce_ms = 200;
         detector.cooldown_ms = 1000;
 
@@ -3389,7 +3559,7 @@ mod tests {
         draw_skin_rect(&mut bgra, w, 140, 180, 130, 180);
         draw_skin_rect(&mut bgra, w, 154, 166, 60, 130);
 
-        let mut det60 = GestureDetector::new();
+        let mut det60 = GestureDetector::with_mode(GestureMode::AllSix);
         assert_eq!(det60.debounce_ms, 500);
         assert_eq!(det60.cooldown_ms, 1500);
         for _ in 0..30 {
@@ -3406,7 +3576,7 @@ mod tests {
         }
         assert!(triggered_60, "60 FPS must trigger once >= 500 ms elapses");
 
-        let mut det30 = GestureDetector::new();
+        let mut det30 = GestureDetector::with_mode(GestureMode::AllSix);
         for _ in 0..14 {
             assert!(
                 !det30.detect_with_dt(&bgra, w, h, None, 33).triggered,
@@ -4392,6 +4562,7 @@ mod tests {
             img_aspect: 16.0 / 9.0,
             lm_world: w,
             confidence: 0.95,
+            handedness: 0.5,
         }
     }
 
@@ -4472,6 +4643,7 @@ mod tests {
                 [-0.0309, -0.0234, 0.0308],
             ],
             confidence: 0.95,
+            handedness: 0.5,
         };
 
         let cases = [
@@ -4626,5 +4798,56 @@ mod tests {
             HandGesture::ThumbsUp,
             "symmetric oval must not false-trigger ThumbsUp"
         );
+    }
+
+    #[test]
+    fn detector_new_defaults_to_core_three() {
+        let det = GestureDetector::new();
+        assert_eq!(det.mode(), GestureMode::CoreThree);
+    }
+
+    #[test]
+    fn keypoint_prototype_bank_stores_and_matches() {
+        let mut bank = GesturePrototypeBank::default();
+        assert_eq!(bank.total_count(), 0);
+
+        let kp = make_test_hand_keypoints(true, true, true, true, true, false, false, [0.75, 0.45]);
+        let feats = extract_keypoint_features(&kp).expect("extract 34-D feats");
+        assert!(bank.add_kp_sample(HandGesture::OpenPalm, &feats));
+        assert_eq!(bank.count_for(HandGesture::OpenPalm), 1);
+
+        let (g, sim) = bank
+            .classify_kp(&feats, GestureMode::CoreThree)
+            .expect("calibrated kp match");
+        assert_eq!(g, HandGesture::OpenPalm);
+        assert!(sim > 0.99);
+
+        bank.clear_gesture(HandGesture::OpenPalm);
+        assert_eq!(bank.total_count(), 0);
+        assert!(bank.classify_kp(&feats, GestureMode::CoreThree).is_none());
+    }
+
+    #[test]
+    fn face_mouth_exclusion_guards_all_gestures() {
+        let mut det = GestureDetector::with_mode(GestureMode::CoreThree);
+        let face = Some(FaceRect::new(0.40, 0.25, 0.20, 0.28, 0.95));
+        let lm5 = [
+            (0.45, 0.34),
+            (0.55, 0.34),
+            (0.50, 0.40),
+            (0.46, 0.46),
+            (0.54, 0.46),
+        ];
+        // OpenPalm held squarely over the face/mouth zone must be suppressed.
+        let palm_on_face =
+            make_test_hand_keypoints(true, true, true, true, true, false, false, [0.50, 0.44]);
+        for _ in 0..25 {
+            let ev = det.detect_from_keypoints_dt(&[palm_on_face], face, Some(&lm5), 33);
+            assert_eq!(
+                ev.gesture,
+                HandGesture::None,
+                "OpenPalm over face/mouth must be suppressed"
+            );
+        }
     }
 }

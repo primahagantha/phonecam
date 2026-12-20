@@ -161,6 +161,47 @@ pub fn pair_request_auth(
     Ok(format!("{device_id}:request:{mac}"))
 }
 
+/// Outcome of verifying a `pairRequest` HMAC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairRequestAuth {
+    /// Neither key matched.
+    Invalid,
+    /// Signed with the public `PAIR_REQUEST_KEY` (unauthenticated).
+    FixedKey,
+    /// Signed with the device's persisted secret (authenticated).
+    DeviceSecret,
+}
+
+/// Verifies a `pairRequest` signature and reports which key matched. Constant-time.
+pub fn verify_pair_request_kind(
+    device_id: &str,
+    device_secret_hex: Option<&str>,
+    server_nonce: &[u8],
+    client_nonce: u64,
+    presented: &str,
+) -> PairRequestAuth {
+    let expected_with = device_secret_hex
+        .and_then(|s| pair_request_auth(device_id, Some(s), server_nonce, client_nonce).ok());
+    let expected_without = pair_request_auth(device_id, None, server_nonce, client_nonce);
+
+    let matches_secret = expected_with
+        .as_deref()
+        .map(|e| compare_constant_time(e.as_bytes(), presented.as_bytes()))
+        .unwrap_or(false);
+    let matches_fixed = compare_constant_time(
+        expected_without.as_deref().unwrap_or("").as_bytes(),
+        presented.as_bytes(),
+    );
+
+    if matches_secret {
+        PairRequestAuth::DeviceSecret
+    } else if matches_fixed {
+        PairRequestAuth::FixedKey
+    } else {
+        PairRequestAuth::Invalid
+    }
+}
+
 /// Verifies either accepted pair-request signature. Constant-time comparison.
 pub fn verify_pair_request(
     device_id: &str,
@@ -169,17 +210,13 @@ pub fn verify_pair_request(
     client_nonce: u64,
     presented: &str,
 ) -> bool {
-    let expected_without = pair_request_auth(device_id, None, server_nonce, client_nonce);
-    let expected_with = device_secret_hex
-        .and_then(|s| pair_request_auth(device_id, Some(s), server_nonce, client_nonce).ok());
-
-    compare_constant_time(
-        expected_without.as_deref().unwrap_or("").as_bytes(),
-        presented.as_bytes(),
-    ) || expected_with
-        .as_deref()
-        .map(|e| compare_constant_time(e.as_bytes(), presented.as_bytes()))
-        .unwrap_or(false)
+    verify_pair_request_kind(
+        device_id,
+        device_secret_hex,
+        server_nonce,
+        client_nonce,
+        presented,
+    ) != PairRequestAuth::Invalid
 }
 
 /// Verifies an auth-mode-2 device-secret signature. Constant-time.
@@ -205,10 +242,10 @@ pub fn verify_device_secret(
     }
 }
 
-/// Length-independent constant-time comparison.
+/// Constant-time comparison for equal-length byte slices.
 ///
-/// Compares the HMAC digests, not the secrets, so an early length mismatch only
-/// reveals that the input was malformed â€” which the caller already knows.
+/// Returns early when lengths differ, so it reveals whether the inputs have the
+/// same length; for fixed-length hex digests and tokens that is expected.
 pub fn compare_constant_time(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -218,6 +255,22 @@ pub fn compare_constant_time(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Deterministic 6-digit numeric Short Authentication String (SAS) for
+/// out-of-band verification on non-QR discovery pairing.
+///
+/// Computes `SHA-256("phonecam-sas-v1:" || cert_sha256_lower || ":" || server_nonce)`
+/// and formats the first 4 bytes (big-endian `u32`) modulo `1_000_000` as 6 zero-padded digits.
+pub fn compute_sas_code(cert_sha256_hex: &str, server_nonce: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"phonecam-sas-v1:");
+    hasher.update(cert_sha256_hex.to_ascii_lowercase().as_bytes());
+    hasher.update(b":");
+    hasher.update(server_nonce.as_bytes());
+    let digest = hasher.finalize();
+    let val = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
+    format!("{val:06}")
 }
 
 /// `sha256(secret)[0:8]` â€” the only form of a secret that may reach a log (Â§13).
@@ -275,9 +328,10 @@ fn redact_runs(message: &str) -> String {
 fn count_hex_run(bytes: &[u8], start: usize) -> usize {
     let mut n = 0;
     while start + n < bytes.len() {
-        match bytes[start + n] {
-            b'0'..=b'9' | b'a'..=b'f' => n += 1,
-            _ => break,
+        if bytes[start + n].is_ascii_hexdigit() {
+            n += 1;
+        } else {
+            break;
         }
     }
     n
@@ -523,6 +577,28 @@ mod tests {
         assert!(!out.contains(&secret));
         assert!(!out.contains(&token));
         assert_eq!(out.matches("[redacted]").count(), 2);
+    }
+
+    #[test]
+    fn redaction_catches_uppercase_hex_runs() {
+        let secret = "A".repeat(64);
+        let token = "F0".repeat(16);
+        let line = format!("key={} tok={}", secret, token);
+        let out = redact(&line);
+        assert_eq!(out, "key=[redacted] tok=[redacted]");
+    }
+
+    #[test]
+    fn compute_sas_code_is_deterministic_six_digits_and_case_insensitive() {
+        let fp_lower = "ab".repeat(32);
+        let fp_upper = "AB".repeat(32);
+        let c1 = compute_sas_code(&fp_lower, "nonce-1");
+        let c2 = compute_sas_code(&fp_upper, "nonce-1");
+        let c3 = compute_sas_code(&fp_lower, "nonce-2");
+        assert_eq!(c1.len(), 6);
+        assert!(c1.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(c1, c2);
+        assert_ne!(c1, c3);
     }
 
     #[test]

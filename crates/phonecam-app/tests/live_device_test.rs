@@ -335,6 +335,10 @@ fn test_live_physical_device_and_pro_features_full_run() {
     let mut frame_captured: Option<phonecam_app::runtime::Frame> = None;
 
     while start_wait.elapsed() < Duration::from_secs(20) {
+        if runtime.state.lock().pairing_prompt.is_some() {
+            println!("-> Auto-approving first-time pairing prompt for live E2E test...");
+            runtime.resolve_pair_request(true);
+        }
         if let Some(frame) = runtime.frames.lock().take() {
             println!(
                 "-> First live video frame decoded! Dimensions: {}x{}, size: {} bytes",

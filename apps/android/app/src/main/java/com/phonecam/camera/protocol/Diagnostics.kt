@@ -39,6 +39,7 @@ object Log {
     private const val TAG = "PhoneCam"
 
     private val lines = ArrayDeque<String>(MAX_MEMORY_LINES)
+    private val fileLock = Any()
     private val timestampFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
     @Volatile
@@ -107,17 +108,25 @@ object Log {
         listener?.invoke(line)
 
         runCatching {
-            val file = logFile ?: return
-            if (file.length() > MAX_FILE_BYTES) file.writeText("")
-            file.appendText(line + "\n")
+            val file = logFile ?: return@runCatching
+            synchronized(fileLock) {
+                if (file.length() > MAX_FILE_BYTES) file.writeText("")
+                file.appendText(line + "\n")
+            }
         }
 
-        throwable?.let { android.util.Log.println(android.util.Log.INFO, TAG, android.util.Log.getStackTraceString(it)) }
+        throwable?.let {
+            android.util.Log.println(
+                android.util.Log.INFO,
+                TAG,
+                redact(android.util.Log.getStackTraceString(it)),
+            )
+        }
     }
 
-    private val HEX_32 = Regex("\\b[0-9a-f]{32}\\b")
-    private val HEX_64 = Regex("\\b[0-9a-f]{64}\\b")
-    private val AUTH_PREFIX = Regex("\\b(android-[0-9a-f]{8}:[a-z]*:?)([0-9a-f]{32,64})\\b")
+    private val HEX_32 = Regex("\\b[0-9a-fA-F]{32}\\b")
+    private val HEX_64 = Regex("\\b[0-9a-fA-F]{64}\\b")
+    private val AUTH_PREFIX = Regex("\\b(android-[0-9a-fA-F]{8}:[a-zA-Z]*:?)([0-9a-fA-F]{32,64})\\b")
 }
 
 /** Battery and thermal reporting for the PRD §26 warning and the §48 controller. */

@@ -39,6 +39,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.Executors
 
 /**
  * Owns the one live [StreamSession] and keeps it alive while the app is not.
@@ -60,6 +61,9 @@ class CameraStreamService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val lock = Any()
+    private val stopExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "phonecam-session-stop").apply { isDaemon = true }
+    }
 
     private var session: StreamSession? = null
     private var stateJob: Job? = null
@@ -151,7 +155,7 @@ class CameraStreamService : Service() {
             return START_NOT_STICKY
         }
 
-        val active = session ?: openSession()
+        val active = synchronized(lock) { session } ?: openSession()
 
         when (action) {
             SessionIntents.ACTION_START -> Log.i("session start requested")
@@ -254,23 +258,27 @@ class CameraStreamService : Service() {
         stopSessionOffMain()
         setRunning(false)
         scope.cancel()
+        stopExecutor.shutdown()
         Log.i("stream service destroyed")
         super.onDestroy()
     }
 
     /**
-     * Stops the session off the main thread: `stop()` performs blocking
-     * camera/codec/socket teardown, which ANRs when run from a lifecycle
-     * callback. A detached scope is used because [onDestroy] cancels [scope]
-     * right after requesting teardown; the stop still has to run to completion.
-     * The session is stopped before the reference is dropped, under [lock].
+     * Stops the session off the main thread on a single sequential executor:
+     * `stop()` performs blocking camera/codec/socket teardown, which ANRs when
+     * run from a lifecycle callback. Detaching [session] immediately under [lock]
+     * and serializing teardown on [stopExecutor] ensures rapid Stop+Start never
+     * races an old `session.stop()` against a newly opened session.
      */
     private fun stopSessionOffMain() {
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            synchronized(lock) {
-                session?.stop()
-                session = null
-            }
+        val toStop = synchronized(lock) {
+            val current = session
+            session = null
+            current
+        } ?: return
+        stopExecutor.execute {
+            runCatching { toStop.stop() }
+                .onFailure { Log.w("session stop failed: ${it.javaClass.simpleName}") }
         }
     }
 

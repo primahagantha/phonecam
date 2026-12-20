@@ -2,14 +2,19 @@
 
 import argparse
 import json
+import os
+import tempfile
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-DEFAULT_DATA = (
-    r"C:\Users\Prima\.gemini\antigravity\brain\7811c813-472c-4f0b-81db-47ca7fcfb20d"
-    r"\scratch\gesture_eval_data\dataset"
+DEFAULT_DATA = os.path.join(
+    os.environ.get(
+        "PHONECAM_GESTURE_DATA_DIR",
+        os.path.join(tempfile.gettempdir(), "phonecam-gesture-eval"),
+    ),
+    "dataset",
 )
 
 

@@ -13,6 +13,7 @@ import io
 import json
 import os
 import random
+import tempfile
 import time
 from pathlib import Path
 
@@ -21,9 +22,12 @@ import numpy as np
 import requests
 from PIL import Image
 
-DEFAULT_OUT = (
-    r"C:\Users\Prima\.gemini\antigravity\brain\7811c813-472c-4f0b-81db-47ca7fcfb20d"
-    r"\scratch\gesture_eval_data\dataset"
+DEFAULT_OUT = os.path.join(
+    os.environ.get(
+        "PHONECAM_GESTURE_DATA_DIR",
+        os.path.join(tempfile.gettempdir(), "phonecam-gesture-eval"),
+    ),
+    "dataset",
 )
 
 # Verified label-id -> offset pairs in Jayabalambika/hagrid-classification-512p-dataset (sorted by label 0..17)

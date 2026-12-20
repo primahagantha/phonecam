@@ -198,13 +198,10 @@ pub fn is_safe_update_url(url: &str) -> bool {
     has_no_unsafe_url_chars(url)
 }
 
-/// Validates that an external link uses strictly `https://` or `http://`, has a
+/// Validates that an external link uses strictly `https://`, has a
 /// non-empty authority, and contains no control, whitespace, or shell metacharacters.
 pub fn is_safe_external_url(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"));
-    let Some(rest) = rest else {
+    let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -376,10 +373,12 @@ fn fetch_latest_release_json(current_version: &str) -> Result<String, String> {
     use windows::Win32::Networking::WinHttp::{
         WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
         WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
         INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE,
     };
 
     struct WinHttpHandle(*mut c_void);
@@ -486,6 +485,18 @@ fn fetch_latest_release_json(current_version: &str) -> Result<String, String> {
     }
     let request = WinHttpHandle(request_raw);
 
+    let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_ne_bytes();
+    // SAFETY: `request.0` is a valid WinHTTP request handle and `redirect_policy` holds a
+    // native-endian `u32` matching the documented buffer for `WINHTTP_OPTION_REDIRECT_POLICY`.
+    unsafe {
+        WinHttpSetOption(
+            Some(request.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&redirect_policy),
+        )
+        .map_err(|err| format!("Could not set HTTPS redirect policy: {err}"))?;
+    }
+
     let headers: Vec<u16> =
         OsStr::new("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n")
             .encode_wide()
@@ -585,6 +596,12 @@ fn fetch_latest_release_json(current_version: &str) -> Result<String, String> {
     let output = std::process::Command::new("curl")
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "5",
             "--max-time",
             "8",
             "-H",
@@ -722,9 +739,10 @@ mod tests {
     }
 
     #[test]
-    fn safe_external_url_allows_http_https_and_blocks_unsafe_schemes() {
+    fn safe_external_url_allows_https_only_and_blocks_unsafe_schemes() {
         assert!(is_safe_external_url("https://example.com/docs?a=1#sec"));
-        assert!(is_safe_external_url("http://localhost:8080/status"));
+        assert!(!is_safe_external_url("http://localhost:8080/status"));
+        assert!(!is_safe_external_url("http://example.com/docs"));
         assert!(!is_safe_external_url("javascript:alert(1)"));
         assert!(!is_safe_external_url("file:///C:/Windows/System32/cmd.exe"));
         assert!(!is_safe_external_url("https://"));

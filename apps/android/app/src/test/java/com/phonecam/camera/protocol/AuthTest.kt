@@ -104,4 +104,23 @@ class AuthTest {
             .take(8)
         assertEquals(expected, Auth.secretFingerprint(secret))
     }
+
+    @Test
+    fun `computeSasCode matches sha256 vector and normalizes cert case`() {
+        val certSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val nonce = "test-nonce-1234"
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("phonecam-sas-v1:$certSha256:$nonce".toByteArray(Charsets.UTF_8))
+        val beU32 = ((digest[0].toLong() and 0xFFL) shl 24) or
+            ((digest[1].toLong() and 0xFFL) shl 16) or
+            ((digest[2].toLong() and 0xFFL) shl 8) or
+            (digest[3].toLong() and 0xFFL)
+        val expected = String.format(java.util.Locale.ROOT, "%06d", beU32 % 1_000_000L)
+
+        val lowerResult = Auth.computeSasCode(certSha256, nonce)
+        val upperResult = Auth.computeSasCode(certSha256.uppercase(java.util.Locale.ROOT), nonce)
+        assertEquals(6, lowerResult.length)
+        assertEquals(expected, lowerResult)
+        assertEquals(expected, upperResult)
+    }
 }

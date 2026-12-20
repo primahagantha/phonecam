@@ -1,6 +1,7 @@
 //! JNI bridge exposing PhoneCam's Rust protocol, framing, and QR/discovery
 //! parsing to the Android Kotlin app and JVM unit tests.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
 use jni::objects::{JByteArray, JClass, JString};
@@ -173,6 +174,10 @@ fn build_video_header_frame(
     let frame_id_u32 = u32::try_from(frame_id).map_err(|_| {
         NativeError::IllegalArgument(format!("frameId out of u32 range: {frame_id}"))
     })?;
+    let flags_u8 = u8::try_from(flags)
+        .map_err(|_| NativeError::IllegalArgument(format!("video flags out of range: {flags}")))?;
+    let codec_u8 = u8::try_from(codec)
+        .map_err(|_| NativeError::IllegalArgument(format!("video codec out of range: {codec}")))?;
     if payload_len < 0 || (payload_len as usize) > MAX_VIDEO_PAYLOAD {
         return Err(NativeError::Io(format!(
             "video payload length out of range: {payload_len}"
@@ -183,8 +188,8 @@ fn build_video_header_frame(
     out[0..4].copy_from_slice(&total_len.to_be_bytes());
     out[4..8].copy_from_slice(&frame_id_u32.to_be_bytes());
     out[8..16].copy_from_slice(&pts_us.to_be_bytes());
-    out[16] = flags as u8;
-    out[17] = codec as u8;
+    out[16] = flags_u8;
+    out[17] = codec_u8;
     // out[18..20] reserved = 0
     out[20..24].copy_from_slice(&(payload_len as u32).to_be_bytes());
     // out[24..28] reserved = 0
@@ -450,6 +455,7 @@ pub fn validate_qr_payload(raw: &str) -> Option<String> {
         "token": token,
         "name": name.clone().unwrap_or_default(),
         "serverId": server_id.clone().unwrap_or_default(),
+        "tlsCertSha256": tls_cert_sha256,
     }))
     .ok()?;
     if !proto_qr.is_well_formed() {
@@ -661,6 +667,24 @@ fn to_jbyte_array(env: &mut JNIEnv<'_>, bytes: &[u8]) -> jbyteArray {
     }
 }
 
+/// Guards an exported JNI entry point against panicking across the FFI boundary.
+/// On panic, throws `java/lang/RuntimeException` (if no exception is already
+/// pending) and returns `default`.
+fn jni_guard<T, F>(env: &mut JNIEnv<'_>, default: T, f: F) -> T
+where
+    F: FnOnce(&mut JNIEnv<'_>) -> T,
+{
+    match catch_unwind(AssertUnwindSafe(|| f(env))) {
+        Ok(val) => val,
+        Err(_) => {
+            if !env.exception_check().unwrap_or(false) {
+                let _ = env.throw_new("java/lang/RuntimeException", "panic in native core");
+            }
+            default
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* JNI entry points: com.phonecam.camera.nativecore.NativeCore         */
 /* ------------------------------------------------------------------ */
@@ -670,7 +694,9 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_nativeVers
     mut env: JNIEnv<'local>,
     _cls: JClass<'local>,
 ) -> jstring {
-    to_jstring(&mut env, NATIVE_VERSION)
+    jni_guard(&mut env, ptr::null_mut(), |env| {
+        to_jstring(env, NATIVE_VERSION)
+    })
 }
 
 #[no_mangle]
@@ -679,13 +705,15 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_randomHex<
     _cls: JClass<'local>,
     byte_len: jint,
 ) -> jstring {
-    match generate_random_hex(byte_len) {
-        Ok(hex) => to_jstring(&mut env, &hex),
-        Err(err) => {
-            err.throw(&mut env);
-            ptr::null_mut()
+    jni_guard(&mut env, ptr::null_mut(), |env| {
+        match generate_random_hex(byte_len) {
+            Ok(hex) => to_jstring(env, &hex),
+            Err(err) => {
+                err.throw(env);
+                ptr::null_mut()
+            }
         }
-    }
+    })
 }
 
 #[no_mangle]
@@ -694,15 +722,17 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_secretFing
     _cls: JClass<'local>,
     secret_hex: JString<'local>,
 ) -> jstring {
-    let secret = match read_jstring(&mut env, &secret_hex, "secretHex") {
-        Ok(v) => v,
-        Err(err) => {
-            err.throw(&mut env);
-            return ptr::null_mut();
-        }
-    };
-    let fp = secret_fingerprint(&secret);
-    to_jstring(&mut env, &fp)
+    jni_guard(&mut env, ptr::null_mut(), |env| {
+        let secret = match read_jstring(env, &secret_hex, "secretHex") {
+            Ok(v) => v,
+            Err(err) => {
+                err.throw(env);
+                return ptr::null_mut();
+            }
+        };
+        let fp = secret_fingerprint(&secret);
+        to_jstring(env, &fp)
+    })
 }
 
 #[no_mangle]
@@ -714,19 +744,21 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_deviceSecr
     server_nonce: JByteArray<'local>,
     client_nonce: jlong,
 ) -> jstring {
-    let res = (|| {
-        let dev = read_jstring(&mut env, &device_id, "deviceId")?;
-        let sec = read_jstring(&mut env, &secret_hex, "secretHex")?;
-        let nonce = read_jbyte_array(&mut env, &server_nonce, "serverNonce")?;
-        compute_device_secret_auth(&dev, &sec, &nonce, client_nonce)
-    })();
-    match res {
-        Ok(auth) => to_jstring(&mut env, &auth),
-        Err(err) => {
-            err.throw(&mut env);
-            ptr::null_mut()
+    jni_guard(&mut env, ptr::null_mut(), |env| {
+        let res = (|| {
+            let dev = read_jstring(env, &device_id, "deviceId")?;
+            let sec = read_jstring(env, &secret_hex, "secretHex")?;
+            let nonce = read_jbyte_array(env, &server_nonce, "serverNonce")?;
+            compute_device_secret_auth(&dev, &sec, &nonce, client_nonce)
+        })();
+        match res {
+            Ok(auth) => to_jstring(env, &auth),
+            Err(err) => {
+                err.throw(env);
+                ptr::null_mut()
+            }
         }
-    }
+    })
 }
 
 #[no_mangle]
@@ -738,19 +770,21 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_pairReques
     server_nonce: JByteArray<'local>,
     client_nonce: jlong,
 ) -> jstring {
-    let res = (|| {
-        let dev = read_jstring(&mut env, &device_id, "deviceId")?;
-        let sec = read_optional_jstring(&mut env, &secret_hex, "secretHex")?;
-        let nonce = read_jbyte_array(&mut env, &server_nonce, "serverNonce")?;
-        compute_pair_request_auth(&dev, sec.as_deref(), &nonce, client_nonce)
-    })();
-    match res {
-        Ok(auth) => to_jstring(&mut env, &auth),
-        Err(err) => {
-            err.throw(&mut env);
-            ptr::null_mut()
+    jni_guard(&mut env, ptr::null_mut(), |env| {
+        let res = (|| {
+            let dev = read_jstring(env, &device_id, "deviceId")?;
+            let sec = read_optional_jstring(env, &secret_hex, "secretHex")?;
+            let nonce = read_jbyte_array(env, &server_nonce, "serverNonce")?;
+            compute_pair_request_auth(&dev, sec.as_deref(), &nonce, client_nonce)
+        })();
+        match res {
+            Ok(auth) => to_jstring(env, &auth),
+            Err(err) => {
+                err.throw(env);
+                ptr::null_mut()
+            }
         }
-    }
+    })
 }
 
 #[no_mangle]
@@ -761,26 +795,28 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_decodeServ
     _cls: JClass<'local>,
     bytes: JByteArray<'local>,
 ) -> jbyteArray {
-    let res = (|| {
-        let raw = read_exact_jbyte_array::<SERVER_GREETING_SIZE>(
-            &mut env,
-            &bytes,
-            || NativeError::Io("not a PhoneCam peer (greeting is null)".into()),
-            |len| {
-                NativeError::Io(format!(
-                    "not a PhoneCam peer (greeting length={len}, expected {SERVER_GREETING_SIZE})"
-                ))
-            },
-        )?;
-        decode_server_greeting(&raw)
-    })();
-    match res {
-        Ok(decoded) => to_jbyte_array(&mut env, &decoded),
-        Err(err) => {
-            err.throw(&mut env);
-            ptr::null_mut()
+    jni_guard(&mut env, ptr::null_mut(), |env| {
+        let res = (|| {
+            let raw = read_exact_jbyte_array::<SERVER_GREETING_SIZE>(
+                env,
+                &bytes,
+                || NativeError::Io("not a PhoneCam peer (greeting is null)".into()),
+                |len| {
+                    NativeError::Io(format!(
+                        "not a PhoneCam peer (greeting length={len}, expected {SERVER_GREETING_SIZE})"
+                    ))
+                },
+            )?;
+            decode_server_greeting(&raw)
+        })();
+        match res {
+            Ok(decoded) => to_jbyte_array(env, &decoded),
+            Err(err) => {
+                err.throw(env);
+                ptr::null_mut()
+            }
         }
-    }
+    })
 }
 
 #[no_mangle]
@@ -794,17 +830,19 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_encodeClie
     client_nonce: jlong,
     auth_bytes: JByteArray<'local>,
 ) -> jbyteArray {
-    let res = (|| {
-        let auth = read_jbyte_array(&mut env, &auth_bytes, "authBytes")?;
-        encode_client_handshake(role, auth_mode, client_nonce, &auth)
-    })();
-    match res {
-        Ok(encoded) => to_jbyte_array(&mut env, &encoded),
-        Err(err) => {
-            err.throw(&mut env);
-            ptr::null_mut()
+    jni_guard(&mut env, ptr::null_mut(), |env| {
+        let res = (|| {
+            let auth = read_jbyte_array(env, &auth_bytes, "authBytes")?;
+            encode_client_handshake(role, auth_mode, client_nonce, &auth)
+        })();
+        match res {
+            Ok(encoded) => to_jbyte_array(env, &encoded),
+            Err(err) => {
+                err.throw(env);
+                ptr::null_mut()
+            }
         }
-    }
+    })
 }
 
 #[no_mangle]
@@ -815,34 +853,38 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_decodeServ
     _cls: JClass<'local>,
     header24: JByteArray<'local>,
 ) -> jintArray {
-    let res = (|| {
-        let raw = read_exact_jbyte_array::<SERVER_RESPONSE_SIZE>(
-            &mut env,
-            &header24,
-            || NativeError::Io("server response header is null".into()),
-            |len| {
-                NativeError::Io(format!(
-                    "server response header must be {SERVER_RESPONSE_SIZE} bytes, got {len}"
-                ))
-            },
-        )?;
-        decode_server_response_header(&raw)
-    })();
-    match res {
-        Ok(vals) => {
-            let Ok(arr) = env.new_int_array(4) else {
-                return ptr::null_mut();
-            };
-            if env.set_int_array_region(&arr, 0, &vals).is_err() {
-                return ptr::null_mut();
+    jni_guard(&mut env, ptr::null_mut(), |env| {
+        let res = (|| {
+            let raw = read_exact_jbyte_array::<SERVER_RESPONSE_SIZE>(
+                env,
+                &header24,
+                || NativeError::Io("server response header is null".into()),
+                |len| {
+                    NativeError::Io(format!(
+                        "server response header must be {SERVER_RESPONSE_SIZE} bytes, got {len}"
+                    ))
+                },
+            )?;
+            decode_server_response_header(&raw)
+        })();
+        match res {
+            Ok(vals) => {
+                let Ok(arr) = env.new_int_array(4) else {
+                    clear_pending_exception(env);
+                    return ptr::null_mut();
+                };
+                if env.set_int_array_region(&arr, 0, &vals).is_err() {
+                    clear_pending_exception(env);
+                    return ptr::null_mut();
+                }
+                arr.into_raw()
             }
-            arr.into_raw()
+            Err(err) => {
+                err.throw(env);
+                ptr::null_mut()
+            }
         }
-        Err(err) => {
-            err.throw(&mut env);
-            ptr::null_mut()
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -857,13 +899,17 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_encodeVide
     codec: jint,
     payload_len: jint,
 ) -> jbyteArray {
-    match encode_video_packet_header(frame_id, pts_us, flags, codec, payload_len) {
-        Ok(bytes) => to_jbyte_array(&mut env, &bytes),
-        Err(err) => {
-            err.throw(&mut env);
-            ptr::null_mut()
-        }
-    }
+    jni_guard(
+        &mut env,
+        ptr::null_mut(),
+        |env| match encode_video_packet_header(frame_id, pts_us, flags, codec, payload_len) {
+            Ok(bytes) => to_jbyte_array(env, &bytes),
+            Err(err) => {
+                err.throw(env);
+                ptr::null_mut()
+            }
+        },
+    )
 }
 
 #[no_mangle]
@@ -880,36 +926,41 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_encodeVide
     codec: jint,
     payload_len: jint,
 ) {
-    let res = (|| {
-        if dst.is_null() {
-            return Err(NativeError::IllegalArgument("dst must not be null".into()));
+    jni_guard(&mut env, (), |env| {
+        let res = (|| {
+            if dst.is_null() {
+                return Err(NativeError::IllegalArgument("dst must not be null".into()));
+            }
+            if offset < 0 {
+                return Err(NativeError::IndexOutOfBounds(format!(
+                    "negative destination offset: {offset}"
+                )));
+            }
+            let dst_len = env
+                .get_array_length(&dst)
+                .map_err(|e| NativeError::Io(format!("failed to read dst length: {e}")))?;
+            let start = offset as usize;
+            let end = start.checked_add(4 + VIDEO_HEADER_SIZE).ok_or_else(|| {
+                NativeError::IndexOutOfBounds("destination offset overflow".into())
+            })?;
+            if dst_len < 0 || end > dst_len as usize {
+                return Err(NativeError::IndexOutOfBounds(format!(
+                    "destination slice {start}..{end} exceeds length {dst_len}"
+                )));
+            }
+            let bytes = encode_video_packet_header(frame_id, pts_us, flags, codec, payload_len)?;
+            let jbytes: [i8; 4 + VIDEO_HEADER_SIZE] = bytes.map(|b| b as i8);
+            env.set_byte_array_region(&dst, offset, &jbytes)
+                .map_err(|e| {
+                    clear_pending_exception(env);
+                    NativeError::Io(format!("failed to write header into dst: {e}"))
+                })?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            err.throw(env);
         }
-        if offset < 0 {
-            return Err(NativeError::IndexOutOfBounds(format!(
-                "negative destination offset: {offset}"
-            )));
-        }
-        let dst_len = env
-            .get_array_length(&dst)
-            .map_err(|e| NativeError::Io(format!("failed to read dst length: {e}")))?;
-        let start = offset as usize;
-        let end = start
-            .checked_add(4 + VIDEO_HEADER_SIZE)
-            .ok_or_else(|| NativeError::IndexOutOfBounds("destination offset overflow".into()))?;
-        if dst_len < 0 || end > dst_len as usize {
-            return Err(NativeError::IndexOutOfBounds(format!(
-                "destination slice {start}..{end} exceeds length {dst_len}"
-            )));
-        }
-        let bytes = encode_video_packet_header(frame_id, pts_us, flags, codec, payload_len)?;
-        let jbytes: [i8; 4 + VIDEO_HEADER_SIZE] = bytes.map(|b| b as i8);
-        env.set_byte_array_region(&dst, offset, &jbytes)
-            .map_err(|e| NativeError::Io(format!("failed to write header into dst: {e}")))?;
-        Ok(())
-    })();
-    if let Err(err) = res {
-        err.throw(&mut env);
-    }
+    })
 }
 
 #[no_mangle]
@@ -924,17 +975,19 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_encodeVide
     offset: jint,
     length: jint,
 ) -> jbyteArray {
-    let res = (|| {
-        let data = read_jbyte_array(&mut env, &payload, "payload")?;
-        encode_video_packet(frame_id, pts_us, flags, codec, &data, offset, length)
-    })();
-    match res {
-        Ok(packet) => to_jbyte_array(&mut env, &packet),
-        Err(err) => {
-            err.throw(&mut env);
-            ptr::null_mut()
+    jni_guard(&mut env, ptr::null_mut(), |env| {
+        let res = (|| {
+            let data = read_jbyte_array(env, &payload, "payload")?;
+            encode_video_packet(frame_id, pts_us, flags, codec, &data, offset, length)
+        })();
+        match res {
+            Ok(packet) => to_jbyte_array(env, &packet),
+            Err(err) => {
+                err.throw(env);
+                ptr::null_mut()
+            }
         }
-    }
+    })
 }
 
 #[no_mangle]
@@ -945,34 +998,38 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_decodeVide
     _cls: JClass<'local>,
     header24: JByteArray<'local>,
 ) -> jlongArray {
-    let res = (|| {
-        let raw = read_exact_jbyte_array::<VIDEO_HEADER_SIZE>(
-            &mut env,
-            &header24,
-            || NativeError::Io("video header is null".into()),
-            |len| {
-                NativeError::Io(format!(
-                    "video header must be {VIDEO_HEADER_SIZE} bytes, got {len}"
-                ))
-            },
-        )?;
-        decode_video_packet_header(&raw)
-    })();
-    match res {
-        Ok(vals) => {
-            let Ok(arr) = env.new_long_array(5) else {
-                return ptr::null_mut();
-            };
-            if env.set_long_array_region(&arr, 0, &vals).is_err() {
-                return ptr::null_mut();
+    jni_guard(&mut env, ptr::null_mut(), |env| {
+        let res = (|| {
+            let raw = read_exact_jbyte_array::<VIDEO_HEADER_SIZE>(
+                env,
+                &header24,
+                || NativeError::Io("video header is null".into()),
+                |len| {
+                    NativeError::Io(format!(
+                        "video header must be {VIDEO_HEADER_SIZE} bytes, got {len}"
+                    ))
+                },
+            )?;
+            decode_video_packet_header(&raw)
+        })();
+        match res {
+            Ok(vals) => {
+                let Ok(arr) = env.new_long_array(5) else {
+                    clear_pending_exception(env);
+                    return ptr::null_mut();
+                };
+                if env.set_long_array_region(&arr, 0, &vals).is_err() {
+                    clear_pending_exception(env);
+                    return ptr::null_mut();
+                }
+                arr.into_raw()
             }
-            arr.into_raw()
+            Err(err) => {
+                err.throw(env);
+                ptr::null_mut()
+            }
         }
-        Err(err) => {
-            err.throw(&mut env);
-            ptr::null_mut()
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -988,36 +1045,41 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_encodeAudi
     pts_us: jlong,
     payload_len: jint,
 ) {
-    let res = (|| {
-        if dst.is_null() {
-            return Err(NativeError::IllegalArgument("dst must not be null".into()));
+    jni_guard(&mut env, (), |env| {
+        let res = (|| {
+            if dst.is_null() {
+                return Err(NativeError::IllegalArgument("dst must not be null".into()));
+            }
+            if offset < 0 {
+                return Err(NativeError::IndexOutOfBounds(format!(
+                    "negative destination offset: {offset}"
+                )));
+            }
+            let dst_len = env
+                .get_array_length(&dst)
+                .map_err(|e| NativeError::Io(format!("failed to read dst length: {e}")))?;
+            let start = offset as usize;
+            let end = start.checked_add(AUDIO_HEADER_SIZE).ok_or_else(|| {
+                NativeError::IndexOutOfBounds("destination offset overflow".into())
+            })?;
+            if dst_len < 0 || end > dst_len as usize {
+                return Err(NativeError::IndexOutOfBounds(format!(
+                    "destination slice {start}..{end} exceeds length {dst_len}"
+                )));
+            }
+            let bytes = build_audio_header_frame(flags, channels, pts_us, payload_len)?;
+            let jbytes: [i8; AUDIO_HEADER_SIZE] = bytes.map(|b| b as i8);
+            env.set_byte_array_region(&dst, offset, &jbytes)
+                .map_err(|e| {
+                    clear_pending_exception(env);
+                    NativeError::Io(format!("failed to write audio header into dst: {e}"))
+                })?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            err.throw(env);
         }
-        if offset < 0 {
-            return Err(NativeError::IndexOutOfBounds(format!(
-                "negative destination offset: {offset}"
-            )));
-        }
-        let dst_len = env
-            .get_array_length(&dst)
-            .map_err(|e| NativeError::Io(format!("failed to read dst length: {e}")))?;
-        let start = offset as usize;
-        let end = start
-            .checked_add(AUDIO_HEADER_SIZE)
-            .ok_or_else(|| NativeError::IndexOutOfBounds("destination offset overflow".into()))?;
-        if dst_len < 0 || end > dst_len as usize {
-            return Err(NativeError::IndexOutOfBounds(format!(
-                "destination slice {start}..{end} exceeds length {dst_len}"
-            )));
-        }
-        let bytes = build_audio_header_frame(flags, channels, pts_us, payload_len)?;
-        let jbytes: [i8; AUDIO_HEADER_SIZE] = bytes.map(|b| b as i8);
-        env.set_byte_array_region(&dst, offset, &jbytes)
-            .map_err(|e| NativeError::Io(format!("failed to write audio header into dst: {e}")))?;
-        Ok(())
-    })();
-    if let Err(err) = res {
-        err.throw(&mut env);
-    }
+    })
 }
 
 #[no_mangle]
@@ -1028,34 +1090,38 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_decodeAudi
     _cls: JClass<'local>,
     header20: JByteArray<'local>,
 ) -> jlongArray {
-    let res = (|| {
-        let raw = read_exact_jbyte_array::<AUDIO_HEADER_SIZE>(
-            &mut env,
-            &header20,
-            || NativeError::Io("audio header is null".into()),
-            |len| {
-                NativeError::Io(format!(
-                    "audio header must be {AUDIO_HEADER_SIZE} bytes, got {len}"
-                ))
-            },
-        )?;
-        decode_audio_packet_header(&raw)
-    })();
-    match res {
-        Ok(vals) => {
-            let Ok(arr) = env.new_long_array(4) else {
-                return ptr::null_mut();
-            };
-            if env.set_long_array_region(&arr, 0, &vals).is_err() {
-                return ptr::null_mut();
+    jni_guard(&mut env, ptr::null_mut(), |env| {
+        let res = (|| {
+            let raw = read_exact_jbyte_array::<AUDIO_HEADER_SIZE>(
+                env,
+                &header20,
+                || NativeError::Io("audio header is null".into()),
+                |len| {
+                    NativeError::Io(format!(
+                        "audio header must be {AUDIO_HEADER_SIZE} bytes, got {len}"
+                    ))
+                },
+            )?;
+            decode_audio_packet_header(&raw)
+        })();
+        match res {
+            Ok(vals) => {
+                let Ok(arr) = env.new_long_array(4) else {
+                    clear_pending_exception(env);
+                    return ptr::null_mut();
+                };
+                if env.set_long_array_region(&arr, 0, &vals).is_err() {
+                    clear_pending_exception(env);
+                    return ptr::null_mut();
+                }
+                arr.into_raw()
             }
-            arr.into_raw()
+            Err(err) => {
+                err.throw(env);
+                ptr::null_mut()
+            }
         }
-        Err(err) => {
-            err.throw(&mut env);
-            ptr::null_mut()
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -1064,14 +1130,16 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_validateQr
     _cls: JClass<'local>,
     raw: JString<'local>,
 ) -> jstring {
-    let Ok(Some(text)) = read_optional_jstring(&mut env, &raw, "raw") else {
-        clear_pending_exception(&mut env);
-        return ptr::null_mut();
-    };
-    match validate_qr_payload(&text) {
-        Some(json) => to_jstring(&mut env, &json),
-        None => ptr::null_mut(),
-    }
+    jni_guard(&mut env, ptr::null_mut(), |env| {
+        let Ok(Some(text)) = read_optional_jstring(env, &raw, "raw") else {
+            clear_pending_exception(env);
+            return ptr::null_mut();
+        };
+        match validate_qr_payload(&text) {
+            Some(json) => to_jstring(env, &json),
+            None => ptr::null_mut(),
+        }
+    })
 }
 
 #[no_mangle]
@@ -1082,17 +1150,19 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_parseDisco
     _cls: JClass<'local>,
     json_bytes: JByteArray<'local>,
 ) -> jstring {
-    if json_bytes.is_null() {
-        return ptr::null_mut();
-    }
-    let Ok(raw) = read_jbyte_array(&mut env, &json_bytes, "jsonBytes") else {
-        clear_pending_exception(&mut env);
-        return ptr::null_mut();
-    };
-    match parse_discovery_beacon(&raw) {
-        Some(json) => to_jstring(&mut env, &json),
-        None => ptr::null_mut(),
-    }
+    jni_guard(&mut env, ptr::null_mut(), |env| {
+        if json_bytes.is_null() {
+            return ptr::null_mut();
+        }
+        let Ok(raw) = read_jbyte_array(env, &json_bytes, "jsonBytes") else {
+            clear_pending_exception(env);
+            return ptr::null_mut();
+        };
+        match parse_discovery_beacon(&raw) {
+            Some(json) => to_jstring(env, &json),
+            None => ptr::null_mut(),
+        }
+    })
 }
 
 /* ------------------------------------------------------------------ */
@@ -1322,8 +1392,9 @@ mod tests {
     #[test]
     fn qr_payload_validation_handles_optional_fields_and_rejects_bad_inputs() {
         let token = "a".repeat(32);
+        let cert = "f".repeat(64);
         let without_name = format!(
-            r#"{{"protocol":"phonecam","version":1,"host":"192.168.1.24","port":8765,"token":"{token}"}}"#
+            r#"{{"protocol":"phonecam","version":1,"host":"192.168.1.24","port":8765,"token":"{token}","tlsCertSha256":"{cert}"}}"#
         );
         let norm1 = validate_qr_payload(&without_name).expect("name-less QR must succeed");
         let v1: Value = serde_json::from_str(&norm1).unwrap();
@@ -1336,7 +1407,7 @@ mod tests {
         assert!(v1["serverId"].is_null());
 
         let with_name = format!(
-            r#"{{"protocol":"phonecam","version":1,"host":"192.168.1.24","port":8765,"token":"{token}","name":"DESKTOP-ABC","serverId":"pc-1"}}"#
+            r#"{{"protocol":"phonecam","version":1,"host":"192.168.1.24","port":8765,"token":"{token}","tlsCertSha256":"{cert}","name":"DESKTOP-ABC","serverId":"pc-1"}}"#
         );
         let norm2 = validate_qr_payload(&with_name).unwrap();
         let v2: Value = serde_json::from_str(&norm2).unwrap();
@@ -1345,7 +1416,7 @@ mod tests {
 
         // Blank name normalizes to null.
         let blank_name = format!(
-            r#"{{"protocol":"phonecam","version":1,"host":"192.168.1.24","port":8765,"token":"{token}","name":"   "}}"#
+            r#"{{"protocol":"phonecam","version":1,"host":"192.168.1.24","port":8765,"token":"{token}","tlsCertSha256":"{cert}","name":"   "}}"#
         );
         let v3: Value = serde_json::from_str(&validate_qr_payload(&blank_name).unwrap()).unwrap();
         assert!(v3["name"].is_null());
@@ -1435,7 +1506,10 @@ mod tests {
         assert_eq!(v["name"], "Workstation");
         assert_eq!(v["port"], SERVICE_PORT);
         assert_eq!(v["pairingOpen"], true);
-        assert_eq!(v["pairedDeviceIds"][0], "android-1");
+        assert!(
+            v.get("pairedDeviceIds").is_none(),
+            "pairedDeviceIds must not be exposed on UDP beacons"
+        );
 
         // Probe and phone beacons must return None.
         assert!(

@@ -1,10 +1,15 @@
 """Emit Rust const arrays for the 8 KB 21-keypoint MLP classifier."""
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 SCRATCH = Path(
-    r"C:\Users\Prima\.gemini\antigravity\brain\7811c813-472c-4f0b-81db-47ca7fcfb20d\scratch\gesture_eval_data"
+    os.environ.get(
+        "PHONECAM_GESTURE_DATA_DIR",
+        os.path.join(tempfile.gettempdir(), "phonecam-gesture-eval"),
+    )
 )
 
 

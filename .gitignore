@@ -19,6 +19,7 @@ Cargo.lock.orig
 /dist/unpacked/*.dll
 /dist/unpacked/*.exe
 /dist/unpacked/*.apk
+/dist/unpacked/models/
 /dist/PhoneCam.apk
 /dist/*.zip
 /dist/*.tar.gz

@@ -1484,6 +1484,14 @@ class StreamSession(
             is DesktopMessage.SetExposure -> camera.setExposure(message.compensation)
             is DesktopMessage.SetWhiteBalance -> camera.setWhiteBalance(message.kelvin)
             is DesktopMessage.SetFocus -> camera.setFocusDistance(message.distance)
+            is DesktopMessage.SetFocusRegion -> camera.setRemoteMeteringRegion(
+                cx = message.x,
+                cy = message.y,
+                w = message.w,
+                h = message.h,
+                autoAe = message.autoAe,
+            )
+            DesktopMessage.RequestKeyframe -> encoder?.requestKeyframe()
             is DesktopMessage.SetAntiFlicker -> {
                 camera.setAntibandingMode(message.mode)
                 _state.value = _state.value.copy(antiFlicker = message.mode)
@@ -1603,40 +1611,6 @@ class StreamSession(
             delay(100L)
             if (isActive) startStreaming(force = false)
         }
-    }
-
-    /**
-     * Whether [cameraId] would resolve to the stream that is already running.
-     *
-     * Only then can the capture source be swapped underneath the live encoder:
-     * a different size or rate needs a new codec configuration, which is a real
-     * restart with a new SPS.
-     */
-    private fun switchingKeepsConfiguration(cameraId: String): Boolean {
-        val current = _state.value.actualResolution ?: return false
-        val fps = _state.value.actualFps ?: return false
-        val parsed = VideoPreset.parseResolution(current) ?: return false
-        val sizes = camera.supportedSizes(cameraId)
-        val resolved = runCatching {
-            VideoConfigResolver.resolve(
-                requestedResolution = _state.value.requestedResolution,
-                requestedFps = _state.value.requestedFps,
-                requestedBitrate = _state.value.requestedBitrate,
-                supportedSizes = sizes,
-                supportedFps = camera.supportedFrameRates(cameraId),
-                highSpeedSizes = camera.highSpeedSizes(cameraId),
-                supportsNormalAe60 = camera.supportsNormalAe60ForResolution(
-                    cameraId,
-                    _state.value.requestedResolution,
-                    sizes,
-                ),
-                resolutionMaxFps = camera.resolutionMaxFps(cameraId),
-                normalAe60Sizes = camera.normalAe60Sizes(cameraId),
-            )
-        }.getOrNull() ?: return false
-        return resolved.width == parsed.first &&
-            resolved.height == parsed.second &&
-            resolved.fps == fps
     }
 
     private fun scheduleStreamRestart(delayMs: Long = VIDEO_RESTART_DELAY_MS) {

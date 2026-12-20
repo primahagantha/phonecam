@@ -354,7 +354,13 @@ fn scale_scalar(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], tw: usize, th:
 /// pixels and the state consistent — otherwise a consumer that ignores the
 /// header keeps showing the last frame of a phone that is gone.
 pub fn fill_black(dst: &mut [u8], width: u32, height: u32) {
-    let (luma, chroma) = dst.split_at_mut((width * height) as usize);
+    let Some(luma_len) = (width as usize).checked_mul(height as usize) else {
+        return;
+    };
+    if luma_len > dst.len() {
+        return;
+    }
+    let (luma, chroma) = dst.split_at_mut(luma_len);
     luma.fill(16);
     chroma.fill(128);
 }

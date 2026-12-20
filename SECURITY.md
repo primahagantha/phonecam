@@ -49,20 +49,22 @@ We aim to acknowledge new private reports within **72 hours**, confirm severity 
 - **Monotonic replay guard**: Both `Session` auth and `PairRequest` enforce a strictly increasing persisted `u64` `client_nonce`. Android persists nonces synchronously (`@Synchronized` + `.commit()`).
 
 ### 4. Secrets at Rest & Log Redaction
-- Desktop persists paired device records in `%APPDATA%\PhoneCam\devices.json` with Windows **DPAPI** protection (`CryptProtectData` / `CryptUnprotectData`) on `deviceSecret` (plus clean migration for legacy records).
-- Android stores identity credentials in private app storage with cloud/device backup excluded (`data_extraction_rules.xml`, `backup_rules.xml`).
-- All desktop log sinks pass through `redact()`, stripping contiguous hexadecimal sequences of 32+ characters so pairing tokens, secrets, and HMAC digests are never written in cleartext.
+- Desktop persists paired device records in `%APPDATA%\PhoneCam\devices.json` with Windows **DPAPI** protection (`CryptProtectData` / `CryptUnprotectData`) on `deviceSecret` (failing closed rather than writing plaintext on Windows DPAPI errors; Unix writes `0600` files).
+- Android stores identity credentials in private app storage with cloud/device backup excluded (`data_extraction_rules.xml`).
+- All desktop log sinks (including `DynamicConsoleWriter`) pass through `redact()`, stripping contiguous case-insensitive hexadecimal sequences of 32+ characters so pairing tokens, secrets, and HMAC digests are never written in cleartext.
 
 ### 5. Shared Memory Framebus & Windows Privileges
 - `PhoneCamVirtualCamera.dll` runs inside Windows Camera Frame Server (`svchost.exe -k Camera`, `NT AUTHORITY\LocalService`) and `PhoneCamDirectShowCam.dll` runs in-process within user-mode video apps. Neither uses a kernel-mode driver.
-- The backing file `C:\ProgramData\PhoneCam\framebuffer-v2.bin` uses an explicit SDDL in both Rust and C++:
-  `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)(A;;GRGW;;;LS)`
-  - `AU` (Authenticated Users) has read-only (`GR`) access.
+- The backing file `C:\ProgramData\PhoneCam\framebuffer-v2.bin` uses an explicit SDDL in both Rust and C++ (no `AU` cross-user read grant; reparse points rejected on open and ACLs applied by handle):
+  - Directory: `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGX;;;IU)(A;;GRGX;;;LS)`
+  - File: `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GRGW;;;LS)`
+  - `IU` (Interactive Users) has `GRGW` so unelevated desktop runs can write even when initialized by an elevated installer.
   - `LS` (`LocalService`) has `GRGW` so the Frame Server can interlocked-update the 4-byte `readers` counter.
-  - **Accepted residual risk**: Because `AU` has read access to the shared-memory file, another local process running under the user's account can read live frames while streaming is active. `C:\ProgramData\PhoneCam` is cleaned on uninstall.
+  - `AU` (Authenticated Users) has **no** access grant, blocking non-interactive cross-user frame eavesdropping.
+  - **Accepted residual risk**: Because `IU` holds `GRGW` until the `readers` counter is separated into a distinct section, another process running inside the same interactive session can read/write frames. `C:\ProgramData\PhoneCam` is cleaned on uninstall.
 - Windows Defender Firewall rules added by `scripts/installer.nsi` (`TCP 48721`, `UDP 48720`) are scoped to `profile=private`.
 
 ### 6. Dynamic ML Runtime & Supply Chain
-- `discover_ort_dylib` (`crates/phonecam-media/src/ml_vision.rs`) avoids untrusted current-working-directory `onnxruntime.dll` hijacking and supports SHA-256 verification.
-- `scripts/fetch-adb.ps1` pins Android SDK Platform-Tools `r36.0.1` with SHA-256 verification; `scripts/fetch-ml-models.ps1` pins ONNX model and NuGet package URLs with SHA-256 verification and fails closed in `release.yml`.
+- `discover_ort_dylib` and `discover_model_file` (`crates/phonecam-media/src/ml_vision.rs`) gate current-working-directory lookups behind `PHONECAM_ALLOW_CWD_ORT=1`, reject symlinks, and support SHA-256 verification.
+- `scripts/fetch-adb.ps1` pins Android SDK Platform-Tools `r36.0.1` with SHA-256 verification; `scripts/fetch-ml-models.ps1` pins ONNX model and NuGet package URLs with SHA-256 verification (re-verifying cached `onnxruntime.dll`) and fails closed in `release.yml`.
 - **Release binary signing**: Android release builds fail closed when persistent keystore secrets are configured. Windows binaries and the NSIS installer currently ship **unsigned** unless SignPath.io or Authenticode secrets are configured in GitHub Actions; always verify downloaded artifacts against `SHA256SUMS.txt` attached to each GitHub Release.

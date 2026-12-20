@@ -15,8 +15,8 @@ android {
         applicationId = "com.phonecam.camera"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10603
-        versionName = "1.6.3"
+        versionCode = 10604
+        versionName = "1.6.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

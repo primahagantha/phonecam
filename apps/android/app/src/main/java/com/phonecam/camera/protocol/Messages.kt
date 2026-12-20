@@ -194,6 +194,21 @@ sealed class DesktopMessage {
     data class SetFocus(val distance: Float? = null) : DesktopMessage()
 
     @Serializable
+    @SerialName("set_focus_region")
+    data class SetFocusRegion(
+        val x: Float? = null,
+        val y: Float? = null,
+        val w: Float? = null,
+        val h: Float? = null,
+        @SerialName("auto_ae")
+        val autoAe: Boolean = true,
+    ) : DesktopMessage()
+
+    @Serializable
+    @SerialName("request_keyframe")
+    data object RequestKeyframe : DesktopMessage()
+
+    @Serializable
     @SerialName("set_audio_stream")
     data class SetAudioStream(val enabled: Boolean) : DesktopMessage()
 

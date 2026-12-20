@@ -7,6 +7,7 @@ measuring accuracy, Macro-F1, Hard-Negative FPR, CoreThree vs AllSix confusion, 
 import argparse
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -17,14 +18,12 @@ import onnxruntime as ort
 CLASSES_ALL6 = ["open_palm", "peace_v", "index_point", "shaka_call", "pinch_ok", "thumbs_up"]
 CLASSES_CORE3 = ["open_palm", "peace_v", "shaka_call"]
 
-DEFAULT_DATA = (
-    r"C:\Users\Prima\.gemini\antigravity\brain\7811c813-472c-4f0b-81db-47ca7fcfb20d"
-    r"\scratch\gesture_eval_data\dataset"
+_DATA_ROOT = os.environ.get(
+    "PHONECAM_GESTURE_DATA_DIR",
+    os.path.join(tempfile.gettempdir(), "phonecam-gesture-eval"),
 )
-DEFAULT_MODELS = (
-    r"C:\Users\Prima\.gemini\antigravity\brain\7811c813-472c-4f0b-81db-47ca7fcfb20d"
-    r"\scratch\gesture_eval_data\models"
-)
+DEFAULT_DATA = os.path.join(_DATA_ROOT, "dataset")
+DEFAULT_MODELS = os.path.join(_DATA_ROOT, "models")
 
 
 def make_palm_anchors() -> np.ndarray:

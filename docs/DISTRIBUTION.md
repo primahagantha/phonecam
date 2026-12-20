@@ -119,7 +119,7 @@ Config template: [`packaging/obtainium.json`](../packaging/obtainium.json).
 F-Droid builds every APK from source on its own Debian build servers and rejects prebuilt native binaries tracked in Git.
 
 **Prerequisites before submitting to `https://gitlab.com/fdroid/fdroiddata`:**
-1. Stop tracking prebuilt `.so` binaries under `apps/android/app/src/main/jniLibs/` (or delete them in the F-Droid `prebuild:` step) and compile `crates/phonecam-android-core` from source using `rustup` + `cargo-ndk` during the F-Droid build recipe.
+1. Prebuilt `.so` binaries under `apps/android/app/src/main/jniLibs/` are already untracked in Git; compile `crates/phonecam-android-core` from source using `rustup` + `cargo-ndk` during the F-Droid build recipe.
 2. Ensure Gradle builds cleanly offline after dependency download with no proprietary Maven repositories.
 3. Add Fastlane metadata under `fastlane/metadata/android/en-US/`.
 

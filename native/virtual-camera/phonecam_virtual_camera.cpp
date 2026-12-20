@@ -95,7 +95,8 @@ bool CanUnloadNow() { return g_moduleRefCount.load() == 0; }
 PhoneCamMediaStream::PhoneCamMediaStream(PhoneCamMediaSource* source, IMFStreamDescriptor* pDescriptor)
     : source_(source), streamDescriptor_(pDescriptor) {
   AddRefModule();
-  if (source_) source_->AddRef();
+  // Non-owning back-pointer to break the Source<->Stream refcount cycle;
+  // PhoneCamMediaSource::Shutdown() calls stream_->Shutdown() before releasing stream_.
   if (streamDescriptor_) streamDescriptor_->AddRef();
 
   MFCreateEventQueue(&eventQueue_);
@@ -134,10 +135,7 @@ PhoneCamMediaStream::~PhoneCamMediaStream() {
     streamDescriptor_->Release();
     streamDescriptor_ = nullptr;
   }
-  if (source_) {
-    source_->Release();
-    source_ = nullptr;
-  }
+  source_ = nullptr;
   if (eventQueue_) {
     eventQueue_->Release();
     eventQueue_ = nullptr;
@@ -281,16 +279,21 @@ STDMETHODIMP PhoneCamMediaStream::RequestSample(IUnknown* pToken) {
         }
       } else if (!forceTestPattern_ && shmOpened_ &&
                  frameReader_.HasNewFrame(lastDeliveredFrameIndex_)) {
-        // Wake immediately when transitioning from placeholder to live; in
-        // steady-state live mode guard at 7/8 of a frame interval so a faster
+        // Wake immediately when transitioning from placeholder to a live frame;
+        // in steady-state live mode guard at 7/8 of a frame interval so a faster
         // phone (e.g. 60 fps) never floods a slower negotiated consumer (30 fps)
         // while same-rate streams with normal jitter deliver within <= 1 ms.
-        const LONGLONG minDue =
-            lastDeliveredLive_
-                ? (lastDeliverStart100ns_ +
-                   static_cast<LONGLONG>((sampleDuration100ns_ * 7ull) / 8ull))
-                : 0;
-        if (now >= minDue) {
+        // Always pace by a full frame interval when the frame is non-live to
+        // prevent 100% CPU busy-spinning while disconnected.
+        const LONGLONG dur = static_cast<LONGLONG>(sampleDuration100ns_);
+        LONGLONG minDue = 0;
+        if (lastDeliveredLive_) {
+          minDue = lastDeliverStart100ns_ + static_cast<LONGLONG>((sampleDuration100ns_ * 7ull) / 8ull);
+        } else if (lastDeliverStart100ns_ > 0 &&
+                   frameReader_.Peek().state != phonecam::shm::FrameState::kLive) {
+          minDue = lastDeliverStart100ns_ + dur;
+        }
+        if (minDue == 0 || now >= minDue) {
           break;
         }
         const LONGLONG untilMin = minDue - now;
@@ -369,6 +372,7 @@ STDMETHODIMP PhoneCamMediaStream::GetStreamState(MF_STREAM_STATE* value) {
 HRESULT PhoneCamMediaStream::Shutdown() {
   std::lock_guard<std::mutex> lock(mutex_);
   streamState_ = MF_STREAM_STATE_STOPPED;
+  source_ = nullptr;
   if (stopEvent_) SetEvent(stopEvent_);
   if (frameReader_.IsOpen()) {
     frameReader_.Close();
@@ -462,6 +466,11 @@ HRESULT PhoneCamMediaStream::DeliverFrame(IUnknown* pToken) {
           snap.width <= 7680u && snap.height <= 4320u;
       const bool withinFreshnessWindow = stalenessTracker_.Update(
           stateLive, snap.frameIndex, snap.ptsUs, GetTickCount64());
+      if (readOk && !(stateLive && withinFreshnessWindow)) {
+        // Track non-live/disconnected frame index so HasNewFrame() returns false
+        // on repeated disconnect reads instead of busy-spinning.
+        lastDeliveredFrameIndex_ = snap.frameIndex;
+      }
       if (stateLive && withinFreshnessWindow) {
         // The frame's own presentation time, so the sample can be stamped with
         // it rather than with the moment the consumer happened to ask.
@@ -990,7 +999,8 @@ STDMETHODIMP PhoneCamMediaSource::SetD3DManager(IUnknown* pManager) {
 
 #define PHONECAM_SOURCE_ATTR_FWD(name, args, call)      \
   STDMETHODIMP PhoneCamMediaSource::name args {          \
-    if (!attributes_) return MF_E_SHUTDOWN;              \
+    std::lock_guard<std::mutex> lock(mutex_);            \
+    if (isShutdown_ || !attributes_) return MF_E_SHUTDOWN; \
     return attributes_->call;                            \
   }
 
@@ -1025,7 +1035,8 @@ PHONECAM_SOURCE_ATTR_FWD(GetItemByIndex, (UINT32 unIndex, GUID* pguidKey, PROPVA
 PHONECAM_SOURCE_ATTR_FWD(CopyAllItems, (IMFAttributes* pDest), CopyAllItems(pDest))
 
 STDMETHODIMP PhoneCamMediaSource::DeleteAllItems() {
-  if (!attributes_) return MF_E_SHUTDOWN;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (isShutdown_ || !attributes_) return MF_E_SHUTDOWN;
   return attributes_->DeleteAllItems();
 }
 

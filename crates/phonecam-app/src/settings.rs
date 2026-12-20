@@ -914,7 +914,16 @@ mod dpapi {
         if ok == 0 {
             return Err("CryptProtectData failed".to_string());
         }
-        // SAFETY: `output.pb_data` is valid for `output.cb_data` bytes and allocated via LocalAlloc.
+        if output.cb_data == 0 || output.pb_data.is_null() {
+            if !output.pb_data.is_null() {
+                // SAFETY: `output.pb_data` was returned by CryptProtectData via LocalAlloc.
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(output.pb_data as *mut c_void)));
+                }
+            }
+            return Err("CryptProtectData returned empty buffer".to_string());
+        }
+        // SAFETY: `output.pb_data` is non-null, valid for `output.cb_data` bytes, and allocated via LocalAlloc.
         let bytes = unsafe {
             let slice = core::slice::from_raw_parts(output.pb_data, output.cb_data as usize);
             let copied = slice.to_vec();
@@ -951,7 +960,16 @@ mod dpapi {
         if ok == 0 {
             return Err("CryptUnprotectData failed".to_string());
         }
-        // SAFETY: `output.pb_data` is valid for `output.cb_data` bytes and allocated via LocalAlloc.
+        if output.cb_data == 0 || output.pb_data.is_null() {
+            if !output.pb_data.is_null() {
+                // SAFETY: `output.pb_data` was returned by CryptUnprotectData via LocalAlloc.
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(output.pb_data as *mut c_void)));
+                }
+            }
+            return Err("CryptUnprotectData returned empty buffer".to_string());
+        }
+        // SAFETY: `output.pb_data` is non-null, valid for `output.cb_data` bytes, and allocated via LocalAlloc.
         let bytes = unsafe {
             let slice = core::slice::from_raw_parts(output.pb_data, output.cb_data as usize);
             let copied = slice.to_vec();
@@ -986,20 +1004,46 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn protect_secret_for_disk(secret_hex: &str) -> String {
+fn protect_secret_for_disk(secret_hex: &str) -> std::io::Result<String> {
     if secret_hex.is_empty() || secret_hex.starts_with(DPAPI_PREFIX) {
-        return secret_hex.to_string();
+        return Ok(secret_hex.to_string());
     }
     #[cfg(windows)]
     {
         match dpapi::protect(secret_hex.as_bytes()) {
-            Ok(cipher) => return format!("{DPAPI_PREFIX}{}", encode_hex(&cipher)),
+            Ok(cipher) => Ok(format!("{DPAPI_PREFIX}{}", encode_hex(&cipher))),
             Err(err) => {
-                tracing::warn!("DPAPI protect failed, falling back to plain storage: {err}");
+                tracing::warn!("DPAPI protect failed, refusing plaintext secret storage: {err}");
+                Err(std::io::Error::other(format!(
+                    "DPAPI protect failed: {err}"
+                )))
             }
         }
     }
-    secret_hex.to_string()
+    #[cfg(not(windows))]
+    Ok(secret_hex.to_string())
+}
+
+fn write_private_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("phonecam");
+    let temp = path.with_file_name(format!("{file_name}.tmp.{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&temp)?;
+    file.write_all(contents)?;
+    file.flush()?;
+    drop(file);
+    std::fs::rename(&temp, path)?;
+    Ok(())
 }
 
 fn unprotect_secret_from_disk(stored: &str) -> Option<String> {
@@ -1069,17 +1113,23 @@ fn load_or_create_tls_identity_at(path: &std::path::Path) -> phonecam_core::TlsI
 
     let generated = phonecam_core::TlsIdentity::generate()
         .expect("ECDSA P-256 TLS 1.3 server identity generation must succeed");
+    let protected_key = match protect_secret_for_disk(&encode_hex(generated.key_pkcs8_der())) {
+        Ok(k) => k,
+        Err(err) => {
+            tracing::warn!("could not protect TLS identity key for disk persistence: {err}");
+            return generated;
+        }
+    };
     let file = TlsIdentityFile {
         cert_der_hex: encode_hex(generated.cert_der()),
-        key_pkcs8_der_hex: protect_secret_for_disk(&encode_hex(generated.key_pkcs8_der())),
+        key_pkcs8_der_hex: protected_key,
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(text) = serde_json::to_string_pretty(&file) {
-        let temp = path.with_extension("json.tmp");
-        if std::fs::write(&temp, text).is_ok() {
-            let _ = std::fs::rename(&temp, path);
+        if let Err(err) = write_private_atomic(path, text.as_bytes()) {
+            tracing::warn!("could not persist TLS identity: {err}");
         }
     }
     generated
@@ -1138,19 +1188,13 @@ fn save_devices_at(path: &std::path::Path, devices: &[StoredDevice]) -> std::io:
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let encrypted: Vec<StoredDevice> = devices
-        .iter()
-        .cloned()
-        .map(|mut d| {
-            d.secret_hex = protect_secret_for_disk(&d.secret_hex);
-            d
-        })
-        .collect();
+    let mut encrypted = Vec::with_capacity(devices.len());
+    for mut d in devices.iter().cloned() {
+        d.secret_hex = protect_secret_for_disk(&d.secret_hex)?;
+        encrypted.push(d);
+    }
     let text = serde_json::to_string_pretty(&DevicesFile { devices: encrypted })?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, path)?;
-    Ok(())
+    write_private_atomic(path, text.as_bytes())
 }
 
 #[cfg(test)]

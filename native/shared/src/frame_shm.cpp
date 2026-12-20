@@ -20,7 +20,7 @@ constexpr size_t kHeaderBytes = sizeof(FrameHeader);
  * string is set at the point of failure, where the error code is still live.
  */
 inline std::string& LastError() {
-  static std::string message;
+  thread_local std::string message;
   return message;
 }
 
@@ -28,8 +28,19 @@ size_t SectionBytes(uint32_t width, uint32_t height) {
   return kHeaderBytes + Nv12Size(width, height);
 }
 
-bool ApplySddlAcl(const std::wstring& path, const wchar_t* sddl, const char* targetLabel,
-                  bool tolerateWriteDacDenied, DWORD* outError = nullptr) {
+bool IsReparsePointPath(const std::wstring& path) {
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+bool IsReparsePointHandle(HANDLE handle) {
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(handle, &info)) return false;
+  return (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+bool ApplySddlAclHandle(HANDLE handle, const wchar_t* sddl, const char* targetLabel,
+                        bool tolerateWriteDacDenied, DWORD* outError = nullptr) {
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
           sddl, SDDL_REVISION_1, &descriptor, nullptr)) {
@@ -39,8 +50,8 @@ bool ApplySddlAcl(const std::wstring& path, const wchar_t* sddl, const char* tar
                   std::to_string(err) + ")";
     return false;
   }
-  const BOOL applied = SetFileSecurityW(
-      path.c_str(), DACL_SECURITY_INFORMATION, descriptor);
+  const BOOL applied = SetKernelObjectSecurity(
+      handle, DACL_SECURITY_INFORMATION, descriptor);
   const DWORD error = applied == TRUE ? 0 : GetLastError();
   LocalFree(descriptor);
   if (applied != TRUE) {
@@ -61,12 +72,42 @@ bool ApplySddlAcl(const std::wstring& path, const wchar_t* sddl, const char* tar
   return true;
 }
 
-bool GrantFrameServerRead(const std::wstring& path) {
+bool ApplyDirSddlAcl(const std::wstring& dirPath, bool tolerateWriteDacDenied,
+                     DWORD* outError = nullptr) {
+  if (IsReparsePointPath(dirPath)) {
+    LastError() = "refusing to use reparse point as framebuffer directory";
+    return false;
+  }
+  HANDLE dirHandle = CreateFileW(
+      dirPath.c_str(), WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (dirHandle == INVALID_HANDLE_VALUE) {
+    const DWORD err = GetLastError();
+    if (outError != nullptr) *outError = err;
+    if (tolerateWriteDacDenied && err == ERROR_ACCESS_DENIED) {
+      return true;
+    }
+    LastError() = std::string("the framebuffer directory ACL could not be applied (error ") +
+                  std::to_string(err) + ")";
+    return false;
+  }
+  if (IsReparsePointHandle(dirHandle)) {
+    CloseHandle(dirHandle);
+    LastError() = "refusing to use reparse point as framebuffer directory";
+    return false;
+  }
+  const bool ok = ApplySddlAclHandle(dirHandle, kBufferDirSddl, "framebuffer directory",
+                                     tolerateWriteDacDenied, outError);
+  CloseHandle(dirHandle);
+  return ok;
+}
+
+bool GrantFrameServerRead(HANDLE file, bool isFresh) {
   // LocalService gets read *and* write to interlocked-update `readers`;
   // Interactive Users (IU) gets read *and* write so unelevated desktop
   // sessions can publish even if the file was created elevated; Authenticated
-  // Users (AU) stays read-only (`GR`).
-  return ApplySddlAcl(path, kBufferSddl, "frame buffer", true);
+  // Users (AU) is intentionally excluded to prevent cross-user eavesdropping.
+  return ApplySddlAclHandle(file, kBufferSddl, "frame buffer", !isFresh);
 }
 
 std::wstring ParentDirectory(const std::wstring& path) {
@@ -81,33 +122,62 @@ bool EndsWithPhoneCamDir(const std::wstring& dir) {
   return _wcsicmp(name, L"PhoneCam") == 0;
 }
 
-HANDLE OpenOrRecoverWritableFile(const std::wstring& path) {
-  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file != INVALID_HANDLE_VALUE) {
-    return file;
+HANDLE OpenOrRecoverWritableFile(const std::wstring& path, bool* outIsFresh) {
+  if (outIsFresh != nullptr) *outIsFresh = false;
+  if (IsReparsePointPath(path)) {
+    LastError() = "refusing to open reparse point as frame buffer";
+    return INVALID_HANDLE_VALUE;
   }
-  const DWORD firstErr = GetLastError();
-  if (firstErr == ERROR_ACCESS_DENIED &&
-      GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-    if (DeleteFileW(path.c_str())) {
-      file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
-          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  const DWORD attrsBefore = GetFileAttributesW(path.c_str());
+  const bool existed = (attrsBefore != INVALID_FILE_ATTRIBUTES);
+  const DWORD openFlags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT;
+  const DWORD rwDac = GENERIC_READ | GENERIC_WRITE | WRITE_DAC;
+  const DWORD rwOnly = GENERIC_READ | GENERIC_WRITE;
+
+  HANDLE file = CreateFileW(path.c_str(), rwDac,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, openFlags, nullptr);
+  bool isFresh = !existed;
+  if (file == INVALID_HANDLE_VALUE) {
+    const DWORD firstErr = GetLastError();
+    if (firstErr == ERROR_ACCESS_DENIED && existed) {
+      file = CreateFileW(path.c_str(), rwOnly,
+          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, openFlags, nullptr);
       if (file != INVALID_HANDLE_VALUE) {
-        return file;
+        isFresh = false;
+      } else if (DeleteFileW(path.c_str())) {
+        file = CreateFileW(path.c_str(), rwDac,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, openFlags, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+          isFresh = true;
+        }
+      } else if (GetLastError() == ERROR_SHARING_VIOLATION) {
+        LastError() = "Access is denied (the frame buffer file is held open by a camera consumer)";
+        return INVALID_HANDLE_VALUE;
       }
-    } else if (GetLastError() == ERROR_SHARING_VIOLATION) {
-      LastError() = "Access is denied (the frame buffer file is held open by a camera consumer)";
+    }
+    if (file == INVALID_HANDLE_VALUE) {
+      if (firstErr == ERROR_ACCESS_DENIED) {
+        LastError() = "the frame buffer file could not be opened: Access is denied (error 5)";
+      } else {
+        LastError() = "the frame buffer file could not be opened (error " +
+                      std::to_string(firstErr) + ")";
+      }
       return INVALID_HANDLE_VALUE;
     }
   }
-  if (firstErr == ERROR_ACCESS_DENIED) {
-    LastError() = "the frame buffer file could not be opened: Access is denied (error 5)";
-  } else {
-    LastError() = "the frame buffer file could not be opened (error " +
-                  std::to_string(firstErr) + ")";
+  if (IsReparsePointHandle(file)) {
+    CloseHandle(file);
+    LastError() = "refusing to open reparse point as frame buffer";
+    return INVALID_HANDLE_VALUE;
   }
-  return INVALID_HANDLE_VALUE;
+  if (!isFresh) {
+    LARGE_INTEGER sz{};
+    if (GetFileSizeEx(file, &sz) && sz.QuadPart == 0) {
+      isFresh = true;
+    }
+  }
+  if (outIsFresh != nullptr) *outIsFresh = isFresh;
+  return file;
 }
 
 }  // namespace
@@ -132,33 +202,59 @@ bool EnsureFrameBufferPermissions() {
   }
 
   DWORD dirAclErr = 0;
-  (void)ApplySddlAcl(dir, kBufferDirSddl, "framebuffer directory", true, &dirAclErr);
+  (void)ApplyDirSddlAcl(dir, true, &dirAclErr);
 
+  if (IsReparsePointPath(path)) {
+    LastError() = "refusing to open reparse point as frame buffer";
+    return false;
+  }
   const DWORD attrs = GetFileAttributesW(path.c_str());
   const bool exists = attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+  const DWORD openFlags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT;
   if (exists) {
-    DWORD fileAclErr = 0;
-    if (ApplySddlAcl(path, kBufferSddl, "frame buffer", false, &fileAclErr)) {
-      return true;
+    HANDLE existingFile = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, openFlags, nullptr);
+    if (existingFile != INVALID_HANDLE_VALUE) {
+      if (IsReparsePointHandle(existingFile)) {
+        CloseHandle(existingFile);
+        LastError() = "refusing to open reparse point as frame buffer";
+        return false;
+      }
+      DWORD fileAclErr = 0;
+      const bool ok = ApplySddlAclHandle(existingFile, kBufferSddl, "frame buffer", false, &fileAclErr);
+      CloseHandle(existingFile);
+      return ok;
     }
-    if (fileAclErr == ERROR_ACCESS_DENIED) {
+    const DWORD openErr = GetLastError();
+    if (openErr == ERROR_ACCESS_DENIED) {
       HANDLE testRw = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
-          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, openFlags, nullptr);
       if (testRw != INVALID_HANDLE_VALUE) {
+        const bool isReparse = IsReparsePointHandle(testRw);
         CloseHandle(testRw);
+        if (isReparse) {
+          LastError() = "refusing to open reparse point as frame buffer";
+          return false;
+        }
         return true;
       }
       if (GetLastError() == ERROR_ACCESS_DENIED && DeleteFileW(path.c_str())) {
-        HANDLE recreated = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE recreated = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, openFlags, nullptr);
         if (recreated != INVALID_HANDLE_VALUE) {
+          if (IsReparsePointHandle(recreated)) {
+            CloseHandle(recreated);
+            LastError() = "refusing to open reparse point as frame buffer";
+            return false;
+          }
           const uint64_t prealloc = kHeaderBytes + Nv12Size64(3840, 2160);
           LARGE_INTEGER size{};
           size.QuadPart = static_cast<LONGLONG>(prealloc);
           (void)SetFilePointerEx(recreated, size, nullptr, FILE_BEGIN);
           (void)SetEndOfFile(recreated);
+          const bool ok = ApplySddlAclHandle(recreated, kBufferSddl, "frame buffer", false);
           CloseHandle(recreated);
-          return ApplySddlAcl(path, kBufferSddl, "frame buffer", false);
+          return ok;
         }
       }
       LastError() = "Access is denied updating frame buffer permissions";
@@ -166,13 +262,18 @@ bool EnsureFrameBufferPermissions() {
     return false;
   }
 
-  HANDLE created = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  HANDLE created = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | WRITE_DAC,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW, openFlags, nullptr);
   if (created == INVALID_HANDLE_VALUE) {
     const DWORD err = GetLastError();
     LastError() = (err == ERROR_ACCESS_DENIED)
         ? "Access is denied creating the frame buffer file"
         : "could not create the frame buffer file (error " + std::to_string(err) + ")";
+    return false;
+  }
+  if (IsReparsePointHandle(created)) {
+    CloseHandle(created);
+    LastError() = "refusing to open reparse point as frame buffer";
     return false;
   }
 
@@ -184,8 +285,9 @@ bool EnsureFrameBufferPermissions() {
     (void)SetFilePointerEx(created, size, nullptr, FILE_BEGIN);
     (void)SetEndOfFile(created);
   }
+  const bool ok = ApplySddlAclHandle(created, kBufferSddl, "frame buffer", false);
   CloseHandle(created);
-  return ApplySddlAcl(path, kBufferSddl, "frame buffer", true);
+  return ok;
 }
 
 bool FrameWriter::Open(const std::wstring& path, uint32_t width, uint32_t height) {
@@ -198,8 +300,12 @@ bool FrameWriter::Open(const std::wstring& path, uint32_t width, uint32_t height
   const std::wstring parentDir = ParentDirectory(path);
   if (!parentDir.empty()) {
     CreateDirectoryW(parentDir.c_str(), nullptr);
+    if (IsReparsePointPath(parentDir)) {
+      LastError() = "refusing to use reparse point as framebuffer directory";
+      return false;
+    }
     if (EndsWithPhoneCamDir(parentDir)) {
-      if (!ApplySddlAcl(parentDir, kBufferDirSddl, "framebuffer directory", true)) {
+      if (!ApplyDirSddlAcl(parentDir, true)) {
         return false;
       }
     }
@@ -207,7 +313,8 @@ bool FrameWriter::Open(const std::wstring& path, uint32_t width, uint32_t height
   const size_t bytes = SectionBytes(width, height);
   const size_t prealloc = static_cast<size_t>(kHeaderBytes + Nv12Size64(3840, 2160));
   const size_t needed = bytes > prealloc ? bytes : prealloc;
-  HANDLE file = OpenOrRecoverWritableFile(path);
+  bool isFresh = false;
+  HANDLE file = OpenOrRecoverWritableFile(path, &isFresh);
   if (file == INVALID_HANDLE_VALUE) {
     return false;
   }
@@ -243,7 +350,7 @@ bool FrameWriter::Open(const std::wstring& path, uint32_t width, uint32_t height
       return false;
     }
   }
-  if (!GrantFrameServerRead(path)) {
+  if (!GrantFrameServerRead(file, isFresh)) {
     CloseHandle(file);
     return false;
   }
@@ -285,26 +392,48 @@ bool FrameWriter::Open(const std::wstring& path, uint32_t width, uint32_t height
   header_ = reinterpret_cast<FrameHeader*>(base_);
   width_ = width;
   height_ = height;
-  header_->magic = kMagic;
-  header_->layoutVersion = kLayoutVersion;
-  header_->width = width;
-  header_->height = height;
-  header_->strideY = width;
-  header_->strideUv = width;
-  header_->capacity = Nv12Size(width, height);
-  header_->ptsUs = 0;
-  header_->frameIndex = 0;
-  header_->state = FrameState::kWaiting;
-  header_->mirror = 0;
-  header_->rotation = 0;
-  header_->seq = 0;
-  header_->payloadBytes = 0;
-  // `readers` is deliberately not written here. It is a live count maintained by
-  // `FrameReader::Open`/`Close` in the shared header, and the writer only
-  // recreates the header when it reopens the buffer — at which point a reader
-  // that is still attached is still attached. Resetting it would make the UI's
-  // "N using it" drop to zero on a resolution change.
-  frameIndex_ = 0;
+
+  // SHM-02: Never reset `seq = 0`, `readers`, `mirror`, `rotation`, or
+  // `frameIndex` when reopening an existing valid header. Match Rust writer.rs.
+  if (header_->magic == kMagic && header_->layoutVersion == kLayoutVersion) {
+    if ((header_->seq & 1u) == 0) {
+      InterlockedIncrement(reinterpret_cast<volatile LONG*>(&header_->seq));
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    header_->width = width;
+    header_->height = height;
+    header_->strideY = width;
+    header_->strideUv = width;
+    header_->capacity = Nv12Size(width, height);
+    header_->ptsUs = 0;
+    header_->state = FrameState::kWaiting;
+    header_->payloadBytes = 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    InterlockedIncrement(reinterpret_cast<volatile LONG*>(&header_->seq));
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    frameIndex_ = header_->frameIndex;
+  } else {
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(&header_->seq), 1L);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    header_->magic = kMagic;
+    header_->layoutVersion = kLayoutVersion;
+    header_->width = width;
+    header_->height = height;
+    header_->strideY = width;
+    header_->strideUv = width;
+    header_->capacity = Nv12Size(width, height);
+    header_->ptsUs = 0;
+    header_->frameIndex = 0;
+    header_->state = FrameState::kWaiting;
+    header_->mirror = 0;
+    header_->rotation = 0;
+    header_->payloadBytes = 0;
+    // `readers` is deliberately not written here.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(&header_->seq), 2L);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    frameIndex_ = 0;
+  }
   return true;
 }
 
@@ -354,14 +483,22 @@ bool FrameReader::Open(const std::wstring& path) {
   // more than the count, so fall back to a read-only view and simply do not count
   // this reader. Writing the counter through a read-only mapping is what used to
   // fault the Frame Server on the first live frame.
+  if (IsReparsePointPath(path)) {
+    return false;
+  }
+  const DWORD openFlags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT;
   HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, openFlags, nullptr);
   bool writable = file != INVALID_HANDLE_VALUE;
   if (!writable) {
     file = CreateFileW(path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, openFlags, nullptr);
   }
   if (file == INVALID_HANDLE_VALUE) return false;
+  if (IsReparsePointHandle(file)) {
+    CloseHandle(file);
+    return false;
+  }
   HANDLE mapping = CreateFileMappingW(file, nullptr, writable ? PAGE_READWRITE : PAGE_READONLY,
                                       0, 0, nullptr);
   if (mapping == nullptr && writable) {
@@ -370,8 +507,12 @@ bool FrameReader::Open(const std::wstring& path) {
     CloseHandle(file);
     writable = false;
     file = CreateFileW(path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, openFlags, nullptr);
     if (file != INVALID_HANDLE_VALUE) {
+      if (IsReparsePointHandle(file)) {
+        CloseHandle(file);
+        return false;
+      }
       mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
     }
   }
@@ -481,13 +622,32 @@ bool FrameReader::Read(std::vector<uint8_t>* out, Snapshot* snapshot) {
     local.mirror = header_->mirror != 0;
     local.rotation = header_->rotation;
 
-    if (local.width == 0 || local.height == 0 || capacity == 0) return false;
+    if (local.width == 0 || local.height == 0 || capacity == 0) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (before == header_->seq) return false;
+      YieldProcessor();
+      continue;
+    }
+
+    // Verify header capacity matches dimensions before resizing `out`.
+    const uint64_t expectedCap64 = Nv12Size64(local.width, local.height);
+    if (expectedCap64 == 0 || static_cast<uint64_t>(capacity) != expectedCap64) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (before == header_->seq) return false;
+      YieldProcessor();
+      continue;
+    }
 
     // The copy below must stay inside the view. A header whose capacity is larger
     // than the mapping means the writer recreated the file at a bigger size and
     // this reader is still attached to the old one; reading it would fault inside
     // the Frame Server. `IsStale` lets the caller reopen instead.
-    if (static_cast<uint64_t>(kHeaderBytes) + capacity > mappedBytes_) return false;
+    if (static_cast<uint64_t>(kHeaderBytes) + capacity > mappedBytes_) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (before == header_->seq) return false;
+      YieldProcessor();
+      continue;
+    }
 
     // Grow-only capacity: std::vector::resize shrinks logical size without
     // freeing previously reserved storage (e.g. after dropping from 4K to 1080p).

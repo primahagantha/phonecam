@@ -274,7 +274,10 @@ impl VideoPacketHeader {
             });
         }
         let payload_len = u32::from_be_bytes([h[16], h[17], h[18], h[19]]);
-        if payload_len as usize + VIDEO_HEADER_SIZE != total_len {
+        let Some(expected_total) = (payload_len as usize).checked_add(VIDEO_HEADER_SIZE) else {
+            return Err(ProtocolError::MalformedAuth);
+        };
+        if expected_total != total_len {
             // A mismatch means the framing and the header disagree; trusting
             // either would read past the buffer.
             return Err(ProtocolError::MalformedAuth);

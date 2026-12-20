@@ -74,14 +74,31 @@ pub struct FrameHeader {
 
 const _: () = assert!(std::mem::size_of::<FrameHeader>() == HEADER_SIZE);
 
-/// NV12 bytes for `width` x `height`.
+/// NV12 bytes for `width` x `height`, returning `None` on arithmetic overflow.
 ///
 /// `w*h + w*((h+1)/2)`, which equals `w*h*3/2` for even heights — and heights
 /// are always even, because odd output sizes are rejected. The `+1` matters for
 /// the odd case the C++ side tolerates.
 #[allow(clippy::manual_div_ceil)]
+pub const fn checked_nv12_size(width: u32, height: u32) -> Option<u32> {
+    let Some(y) = width.checked_mul(height) else {
+        return None;
+    };
+    let Some(ch) = height.checked_add(1) else {
+        return None;
+    };
+    let Some(uv) = width.checked_mul(ch / 2) else {
+        return None;
+    };
+    y.checked_add(uv)
+}
+
+/// NV12 bytes for `width` x `height`, returning `0` on arithmetic overflow.
 pub const fn nv12_size(width: u32, height: u32) -> u32 {
-    width * height + width * ((height + 1) / 2)
+    match checked_nv12_size(width, height) {
+        Some(n) => n,
+        None => 0,
+    }
 }
 
 /// The buffer path. This literal is compiled into both binaries and is checked
@@ -101,17 +118,15 @@ pub const BUFFER_PATH: &str = r"C:\ProgramData\PhoneCam\framebuffer-v2.bin";
 /// was created by an elevated installer, registrar, or admin session (where
 /// Windows sets the file owner to `BUILTIN\Administrators`, so neither `BA` nor
 /// `OW` matches an unelevated UAC split token or standard user). `AU`
-/// (Authenticated Users) remains strictly read-only (`GR`) so non-interactive
-/// authenticated processes and background logons can map the buffer to read
-/// frames without modifying pixels or the `readers` counter.
-pub const BUFFER_SDDL: &str =
-    "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GR;;;AU)(A;;GRGW;;;LS)";
+/// (Authenticated Users) is intentionally excluded so non-interactive
+/// authenticated users/other sessions cannot read live webcam frames.
+pub const BUFFER_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GRGW;;;LS)";
 
 /// Restrictive DACL for the `C:\ProgramData\PhoneCam` directory itself so
-/// unprivileged users can read `framebuffer-v2.bin` without planting DLLs or
-/// overwriting files in `ProgramData\PhoneCam`.
+/// interactive users and LocalService can traverse/read `framebuffer-v2.bin`
+/// without planting DLLs or allowing non-interactive authenticated users access.
 pub const BUFFER_DIR_SDDL: &str =
-    "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGX;;;AU)(A;;GRGX;;;LS)";
+    "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGX;;;IU)(A;;GRGX;;;LS)";
 
 /// Why a frame publish was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +194,8 @@ mod tests {
         assert_eq!(nv12_size(640, 480), 640 * 480 * 3 / 2);
         // Odd height: the round-up branch the C++ has and w*h*3/2 does not.
         assert_eq!(nv12_size(4, 3), 4 * 3 + 4 * 2);
+        assert_eq!(checked_nv12_size(u32::MAX, 2), None);
+        assert_eq!(nv12_size(u32::MAX, 2), 0);
     }
 
     #[test]
@@ -189,11 +206,16 @@ mod tests {
         assert_eq!(BUFFER_PATH, r"C:\ProgramData\PhoneCam\framebuffer-v2.bin");
         assert_eq!(
             BUFFER_SDDL,
-            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GR;;;AU)(A;;GRGW;;;LS)"
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GRGW;;;LS)"
+        );
+        assert_eq!(
+            BUFFER_DIR_SDDL,
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGX;;;IU)(A;;GRGX;;;LS)"
         );
         assert!(BUFFER_SDDL.contains("(A;;GRGW;;;IU)"));
-        assert!(BUFFER_SDDL.contains("(A;;GR;;;AU)"));
-        assert!(!BUFFER_SDDL.contains("(A;;GRGW;;;AU)"));
+        assert!(BUFFER_SDDL.contains("(A;;GRGW;;;LS)"));
+        assert!(!BUFFER_SDDL.contains(";;;AU)"));
+        assert!(!BUFFER_DIR_SDDL.contains(";;;AU)"));
     }
 
     #[test]

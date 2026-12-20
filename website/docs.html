@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PhoneCam Documentation — Setup, Features, Architecture &amp; Security</title>
+  <meta name="description" content="Complete PhoneCam documentation: consumer setup guide, Camera2 manual controls, 3D .cube LUTs, Rust + GPUI architecture, 68-byte seqlock framebus, TLS 1.3 security, and troubleshooting." />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://primahagantha.github.io/phonecam/docs.html" />
+  <meta property="og:site_name" content="PhoneCam" />
+  <meta property="og:title" content="PhoneCam Documentation — Setup, Features, Architecture &amp; Security" />
+  <meta property="og:description" content="Complete PhoneCam documentation: consumer setup guide, Camera2 manual controls, 3D .cube LUTs, Rust + GPUI architecture, 68-byte seqlock framebus, TLS 1.3 security, and troubleshooting." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://primahagantha.github.io/phonecam/docs.html" />
+  <meta property="og:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="PhoneCam Documentation — Setup, Features &amp; Architecture" />
+  <meta name="twitter:description" content="Consumer setup guide and deep technical reference for PhoneCam." />
+  <meta name="twitter:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
+  <meta name="theme-color" content="#080B10" />
+  <link rel="icon" href="assets/logo.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="index.html" aria-label="PhoneCam Home">
+        <img src="assets/logo.svg" alt="" width="30" height="30" />
+        <span>PhoneCam</span>
+      </a>
+
+      <nav class="primary-nav" aria-label="Primary">
+        <a href="index.html#features">Features</a>
+        <a href="index.html#lab">Studio Lab</a>
+        <a href="index.html#comparison">Compare</a>
+        <a href="index.html#download">Download</a>
+        <a href="docs.html" aria-current="page">Docs</a>
+      </nav>
+
+      <div class="header-actions">
+        <a href="index.html#download" class="version-badge">
+          <span class="mono" id="nav-version-text">v1.6.4</span>
+        </a>
+        <a class="btn btn-secondary btn-sm" href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">
+          GitHub
+        </a>
+        <button type="button" class="menu-toggle" id="mobile-menu-toggle" aria-expanded="false" aria-controls="mobile-nav-drawer" aria-label="Open navigation menu">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="3" y1="7" x2="21" y2="7"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="17" x2="21" y2="17"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="mobile-nav-drawer" id="mobile-nav-drawer" hidden>
+      <nav aria-label="Mobile navigation">
+        <a href="index.html">Home</a>
+        <a href="#getting-started">Getting Started</a>
+        <a href="#features-guide">Features &amp; Studio Controls</a>
+        <a href="#architecture">System Architecture</a>
+        <a href="#security">Security &amp; Privacy</a>
+        <a href="#benchmarks">Benchmarks &amp; Footprint</a>
+        <a href="#troubleshooting">Troubleshooting</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content" class="container docs-layout">
+    <aside class="docs-sidebar" aria-label="Documentation navigation">
+      <div class="docs-nav-group">
+        <p class="docs-nav-title">User Guide</p>
+        <ul class="docs-nav-list">
+          <li><a href="#getting-started">Getting Started</a></li>
+          <li><a href="#features-guide">Features &amp; Controls</a></li>
+          <li><a href="#troubleshooting">Troubleshooting</a></li>
+        </ul>
+      </div>
+      <div class="docs-nav-group">
+        <p class="docs-nav-title">Engineering</p>
+        <ul class="docs-nav-list">
+          <li><a href="#architecture">System Architecture</a></li>
+          <li><a href="#security">Security &amp; Privacy</a></li>
+          <li><a href="#benchmarks">Benchmarks &amp; Footprint</a></li>
+          <li><a href="#building">Building from Source</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <div class="docs-content">
+      <section class="docs-section" id="getting-started">
+        <h2>Getting Started</h2>
+        <p>
+          PhoneCam turns any Android 8.0+ (API 26+) phone into a low-latency Windows 10/11 webcam over USB or Wi-Fi. There are no accounts, no watermarks, and no cloud servers.
+        </p>
+
+        <h3>1. Install PhoneCam Desktop (Windows 10 1809+ / Windows 11)</h3>
+        <ul>
+          <li><strong>Installer (<code>PhoneCam-Setup-&lt;version&gt;.exe</code>)</strong>: Installs <code>phonecam.exe</code>, both user-mode virtual cameras (Windows 11 Media Foundation + Windows 10 DirectShow), <code>adb.exe</code>, and <code>PhoneCam.apk</code>. Automatically registers the right virtual camera and configures local firewall rules (<code>TCP 48721</code>, <code>UDP 48720</code>).</li>
+          <li><strong>Portable ZIP (<code>PhoneCam-&lt;version&gt;-windows-x64.zip</code>)</strong>: Extract, run <code>phonecam-vcam-register.exe --register</code> (or right-click <code>install-virtual-camera.bat</code> → Run as administrator), then launch <code>phonecam.exe</code>.</li>
+        </ul>
+
+        <h3>2. Install PhoneCam Android</h3>
+        <ul>
+          <li><strong>Obtainium (Recommended)</strong>: Import <code>packaging/obtainium.json</code> or add <code>https://github.com/primahagantha/phonecam</code> for automatic ABI updates.</li>
+          <li><strong>GitHub Releases</strong>: Sideload <code>PhoneCam.apk</code> (universal) or your device's ABI APK.</li>
+          <li><strong>One-Click USB Install</strong>: Enable USB Debugging on Android, plug in USB, and click <strong>Install app on phone</strong> in the desktop Setup tab.</li>
+        </ul>
+
+        <h3>3. Connect &amp; Go Live</h3>
+        <ul>
+          <li><strong>USB</strong>: Plug in a USB data cable. PhoneCam automatically bridges <code>adb reverse tcp:48721 tcp:48721</code>.</li>
+          <li><strong>Wi-Fi</strong>: Keep PC and phone on the same LAN and scan the desktop QR code from the Android app.</li>
+          <li>Select <strong>PhoneCam Camera</strong> in OBS Studio, Zoom, Discord, Microsoft Teams, or Google Meet.</li>
+        </ul>
+      </section>
+
+      <section class="docs-section" id="features-guide">
+        <h2>Features &amp; Studio Controls</h2>
+        <ul>
+          <li><strong>Decoupled Resolution &amp; FPS</strong>: Choose Resolution (<code>Auto</code>, <code>4K</code>, <code>1440p</code>, <code>1080p</code>, <code>720p</code>, <code>480p</code>) and Frame Rate (<code>Auto</code>, <code>24</code>, <code>30</code>, <code>60 fps</code>) independently.</li>
+          <li><strong>Manual Camera2 Pro Controls</strong>: Switch physical lenses (<code>0.5x</code>, <code>1.0x</code>, <code>3.0x</code>, <code>Front</code>) and adjust Exposure EV, White Balance Kelvin, Manual Focus diopter, and <code>50Hz</code>/<code>60Hz</code>/<code>Auto</code> Anti-Flicker live without dropping the stream.</li>
+          <li><strong>OLED Blackout</strong>: True <code>#000000</code> (0-nit) screen mode with anti-burn-in drift and tap-to-peek.</li>
+          <li><strong>3D <code>.cube</code> Color LUTs</strong>: 17×17×17 tetrahedral LUT engine with 5 built-in presets and custom <code>.cube</code> file loading (0–100% strength).</li>
+          <li><strong>Local Vision &amp; Eco Mode</strong>: Optional One-Euro Auto-Framing, Virtual Backgrounds (Blur, Studio Dark, Green Key <code>#00B140</code>, Image), 2D landmark AR overlays, and Eco Preview (caps window preview at 960p30 while keeping VCam native).</li>
+          <li><strong>Audio Monitor &amp; VB-Cable</strong>: 48 kHz / 16 kHz PCM audio with 16-segment LED VU meter and WinMM <code>waveOut</code> routing to VB-Audio Virtual Cable.</li>
+        </ul>
+      </section>
+
+      <section class="docs-section" id="architecture">
+        <h2>System Architecture</h2>
+        <p>
+          PhoneCam is built as a <strong>single native Rust + GPUI binary</strong> (<code>phonecam.exe</code>) with zero Electron, Chromium, or background daemon subprocesses.
+        </p>
+
+        <h3>Single-Decode Invariant</h3>
+        <p>
+          Incoming H.264 bitstreams are decoded exactly once in-process via <code>openh264</code> in <code>phonecam-media</code>. Planar YUV420P output is converted simultaneously to:
+        </p>
+        <ul>
+          <li><strong>NV12</strong> interleaved UV → Windows Shared Memory framebus (for the virtual camera).</li>
+          <li><strong>Premultiplied BGRA</strong> → GPUI <code>RenderImage</code> preview.</li>
+        </ul>
+
+        <h3>68-Byte Seqlock Framebus &amp; User-Mode Virtual Cameras</h3>
+        <p>
+          Video frames are published to <code>C:\ProgramData\PhoneCam\framebuffer-v2.bin</code> using a lock-free 68-byte packed seqlock header (<code>magic = 0x5043414D</code>, <code>layout_version = 2</code>).
+        </p>
+        <ul>
+          <li><strong>Windows 11 (22H2+)</strong>: <code>PhoneCamVirtualCamera.dll</code> (Media Foundation <code>MFCreateVirtualCamera</code>).</li>
+          <li><strong>Windows 10 (1809+)</strong>: <code>PhoneCamDirectShowCam.dll</code> (DirectShow COM source filter).</li>
+        </ul>
+        <div class="callout">
+          On link loss, the framebus holds the last frame for 3.0 seconds, then transitions to a solid black NV12 disconnected slate so your camera never vanishes mid-call.
+        </div>
+      </section>
+
+      <section class="docs-section" id="security">
+        <h2>Security &amp; Privacy</h2>
+        <ul>
+          <li><strong>TLS 1.3 Only</strong>: All channels (Control, Video, Audio) on TCP <code>48721</code> run inside TLS 1.3 with ECDSA P-256 <code>tlsCertSha256</code> certificate pinning.</li>
+          <li><strong>QR Pairing &amp; DPAPI</strong>: 128-bit single-use QR tokens (5-minute TTL), Windows DPAPI-encrypted 256-bit device secrets in <code>%APPDATA%\PhoneCam\devices.json</code>, and <code>HMAC-SHA256</code> with strictly monotonic <code>u64</code> replay nonces.</li>
+          <li><strong>Zero Telemetry</strong>: Works 100% offline on air-gapped LANs or USB. No analytics, no crash uploads, no cloud dependencies.</li>
+        </ul>
+      </section>
+
+      <section class="docs-section" id="benchmarks">
+        <h2>Benchmarks &amp; Footprint</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th>Measured Value</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>phonecam.exe</code> (v1.6.0)</td>
+                <td class="mono">12,861,440 B (12.27 MB)</td>
+                <td>Single native Rust + GPUI binary</td>
+              </tr>
+              <tr>
+                <td>User-Mode VCam DLLs</td>
+                <td class="mono">51,712 B (0.05 MB) each</td>
+                <td>Win11 MF + Win10 DirectShow</td>
+              </tr>
+              <tr>
+                <td>Live Desktop RAM (720p30)</td>
+                <td class="mono">111.31–111.37 MB WS</td>
+                <td>USB ADB TLS 1.3 streaming</td>
+              </tr>
+              <tr>
+                <td>Live Desktop RAM (1080p60 + FX + Audio)</td>
+                <td class="mono">111.92–112.05 MB WS</td>
+                <td>USB ADB TLS 1.3 streaming</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="docs-section" id="building">
+        <h2>Building from Source</h2>
+        <pre><code>cargo check --workspace
+cargo test --workspace
+cargo build --release -p phonecam-app
+.\scripts\build-vcam.ps1</code></pre>
+      </section>
+
+      <section class="docs-section" id="troubleshooting">
+        <h2>Troubleshooting</h2>
+        <ul>
+          <li><strong>Phone not detected over USB</strong>: Enable <em>USB Debugging</em> in Android Developer Options and accept the RSA fingerprint prompt on your phone.</li>
+          <li><strong>Wi-Fi QR scan fails to connect</strong>: Ensure PC and phone are on the same subnet and Windows Firewall allows <code>TCP 48721</code> and <code>UDP 48720</code>.</li>
+          <li><strong>PhoneCam Camera missing in OBS/Zoom</strong>: Re-run <code>phonecam-vcam-register.exe --register</code> as Administrator.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>PhoneCam · Open-Source Android Webcam · MIT / Apache-2.0</div>
+      <div class="footer-links">
+        <a href="index.html">Home</a>
+        <a href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/primahagantha/phonecam/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

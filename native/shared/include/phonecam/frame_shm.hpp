@@ -167,9 +167,9 @@ class FrameReader {
 };
 
 inline constexpr const wchar_t* kBufferSddl =
-    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GR;;;AU)(A;;GRGW;;;LS)";
+    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GRGW;;;LS)";
 inline constexpr const wchar_t* kBufferDirSddl =
-    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGX;;;AU)(A;;GRGX;;;LS)";
+    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGX;;;IU)(A;;GRGX;;;LS)";
 
 inline std::wstring SectionName() {
   // The Windows Frame Server may run as LocalService in another session. A

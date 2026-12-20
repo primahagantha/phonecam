@@ -253,6 +253,37 @@ bool CheckComServerRegistered(const wchar_t* clsidString) {
   return false;
 }
 
+struct ComInitGuard {
+  HRESULT hr = E_FAIL;
+  explicit ComInitGuard(DWORD coInit) : hr(CoInitializeEx(nullptr, coInit)) {}
+  ~ComInitGuard() {
+    if (SUCCEEDED(hr)) CoUninitialize();
+  }
+  ComInitGuard(const ComInitGuard&) = delete;
+  ComInitGuard& operator=(const ComInitGuard&) = delete;
+};
+
+bool IsProcessElevated() {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    return false;
+  }
+  TOKEN_ELEVATION elev{};
+  DWORD size = 0;
+  const BOOL ok = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &size);
+  CloseHandle(token);
+  return ok == TRUE && elev.TokenIsElevated != 0;
+}
+
+bool ContainsCaseInsensitive(const wchar_t* haystack, const wchar_t* needle) {
+  if (!haystack || !needle || !*needle) return false;
+  const size_t nLen = wcslen(needle);
+  for (const wchar_t* p = haystack; *p != L'\0'; ++p) {
+    if (_wcsnicmp(p, needle, nLen) == 0) return true;
+  }
+  return false;
+}
+
 bool MfDeviceIsEnumerable() {
   HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
   if (FAILED(hr)) return false;
@@ -270,14 +301,28 @@ bool MfDeviceIsEnumerable() {
     hr = MFEnumDeviceSources(attributes, &devices, &count);
     if (SUCCEEDED(hr) && devices != nullptr) {
       for (UINT32 i = 0; i < count; ++i) {
-        wchar_t name[256] = {0};
-        UINT32 length = 0;
-        if (SUCCEEDED(devices[i]->GetString(
-                MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, name, 256, &length))) {
-          if (wcsstr(name, kVirtualCameraFriendlyName) != nullptr) found = true;
+        if (!found) {
+          GUID clsid = GUID_NULL;
+          CLSID expectedClsid = GUID_NULL;
+          const bool haveExpected =
+              SUCCEEDED(CLSIDFromString(kClsidMfVirtualCameraString, &expectedClsid));
+          if (haveExpected &&
+              SUCCEEDED(devices[i]->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &clsid)) &&
+              clsid == expectedClsid) {
+            found = true;
+          } else {
+            wchar_t symLink[512] = {0};
+            UINT32 symLen = 0;
+            if (SUCCEEDED(devices[i]->GetString(
+                    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                    symLink, 512, &symLen))) {
+              if (ContainsCaseInsensitive(symLink, kClsidMfVirtualCameraString)) {
+                found = true;
+              }
+            }
+          }
         }
         devices[i]->Release();
-        if (found) break;
       }
       CoTaskMemFree(devices);
     }
@@ -371,11 +416,11 @@ int RegisterDirectShow() {
   if (DirectShowDeviceIsEnumerable()) {
     std::wcout << L"Successfully registered '" << kVirtualCameraFriendlyName
                << L"' via DirectShow (backend: directshow, device is enumerable).\n";
-  } else {
-    std::wcerr << L"Registered '" << kVirtualCameraFriendlyName
-               << L"' via DirectShow, but device was not yet enumerated.\n";
+    return 0;
   }
-  return 0;
+  std::wcerr << L"Registered '" << kVirtualCameraFriendlyName
+             << L"' via DirectShow, but device was not yet enumerated.\n";
+  return 1;
 }
 
 int RegisterMediaFoundation(const MfVirtualCameraApi& mfApi) {
@@ -398,16 +443,30 @@ int RegisterMediaFoundation(const MfVirtualCameraApi& mfApi) {
     return 1;
   }
 
+  const MFVirtualCameraAccess preferredAccess =
+      IsProcessElevated() ? MFVirtualCameraAccess_AllUsers : MFVirtualCameraAccess_CurrentUser;
   IMFVirtualCamera* pVirtualCamera = nullptr;
   hr = mfApi.createVirtualCamera(
       MFVirtualCameraType_SoftwareCameraSource,
       MFVirtualCameraLifetime_System,
-      MFVirtualCameraAccess_CurrentUser,
+      preferredAccess,
       kVirtualCameraFriendlyName,
       kClsidMfVirtualCameraString,
       nullptr,
       0,
       &pVirtualCamera);
+  if (FAILED(hr) && preferredAccess == MFVirtualCameraAccess_AllUsers &&
+      (hr == E_ACCESSDENIED || hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED))) {
+    hr = mfApi.createVirtualCamera(
+        MFVirtualCameraType_SoftwareCameraSource,
+        MFVirtualCameraLifetime_System,
+        MFVirtualCameraAccess_CurrentUser,
+        kVirtualCameraFriendlyName,
+        kClsidMfVirtualCameraString,
+        nullptr,
+        0,
+        &pVirtualCamera);
+  }
 
   if (FAILED(hr) || pVirtualCamera == nullptr) {
     std::wcerr << L"ERROR: MFCreateVirtualCamera failed: 0x" << std::hex << hr << std::dec << L"\n";
@@ -429,12 +488,12 @@ int RegisterMediaFoundation(const MfVirtualCameraApi& mfApi) {
   if (MfDeviceIsEnumerable()) {
     std::wcout << L"Successfully registered '" << kVirtualCameraFriendlyName
                << L"' via Media Foundation (backend: media_foundation, device is enumerable).\n";
-  } else {
-    std::wcerr << L"Registered '" << kVirtualCameraFriendlyName
-               << L"', but the device is still not enumerable. Restart the app that\n"
-               << L"was looking for it (OBS, Zoom, Chrome) so it re-enumerates.\n";
+    return 0;
   }
-  return 0;
+  std::wcerr << L"Registered '" << kVirtualCameraFriendlyName
+             << L"', but the device is still not enumerable. Restart the app that\n"
+             << L"was looking for it (OBS, Zoom, Chrome) so it re-enumerates.\n";
+  return 1;
 }
 
 int DoRegister(bool forceDirectShow) {
@@ -608,6 +667,8 @@ int main(int argc, char** argv) {
   if (action == Action::kNone && forceDirectShow) {
     action = Action::kRegister;
   }
+
+  const ComInitGuard comInit(COINIT_MULTITHREADED);
 
   switch (action) {
     case Action::kRegister:

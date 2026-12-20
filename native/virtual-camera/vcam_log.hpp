@@ -18,10 +18,13 @@
 
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace phonecam::vcam {
 
 inline void VcamLog(const char* message) {
+  static std::mutex logMutex;
+  std::lock_guard<std::mutex> lock(logMutex);
   // Opened with deny-none sharing: the Frame Server keeps the DLL loaded for as
   // long as the camera is in use, so a log that could not be read while held
   // would be unreadable exactly when it matters.

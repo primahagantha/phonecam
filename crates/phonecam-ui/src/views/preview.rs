@@ -805,7 +805,7 @@ pub(crate) fn resolved_gesture_chip_label(state: &AppState) -> Option<String> {
         phonecam_media::HandGesture::ShakaCall => Some("Shaka: Reset framing".to_string()),
         phonecam_media::HandGesture::PinchOk => Some("Pinch: 2.2x macro".to_string()),
         phonecam_media::HandGesture::ThumbsUp => {
-            Some("Thumbs up: Reset framing (1.0x)".to_string())
+            Some("Thumbs up: Toggle zoom (1.0x / 2.0x)".to_string())
         }
         phonecam_media::HandGesture::None => None,
     })

@@ -159,11 +159,30 @@ foreach ($item in $Artifacts) {
 
 if (-not $SkipOnnxRuntime) {
     $ortDest = Join-Path $ResolvedOut $OrtPackage.OutputFile
-    if (-not $ForceDownload -and (Test-Path $ortDest -PathType Leaf)) {
-        $size = (Get-Item $ortDest).Length
-        Write-Host "    [OK] $($OrtPackage.OutputFile) already present ($size bytes)"
+    $ortManifest = "$ortDest.sha256"
+    $ortNeedsDownload = $ForceDownload -or (-not (Test-Path $ortDest -PathType Leaf))
+
+    if (-not $ortNeedsDownload) {
+        if (Test-Path $ortManifest -PathType Leaf) {
+            $manifestContent = (Get-Content -Path $ortManifest -Raw).Trim()
+            $expectedOrtHash = ($manifestContent -split '\s+')[0].ToUpperInvariant()
+            $actualOrtHash = (Get-FileHash -Path $ortDest -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($expectedOrtHash -and ($actualOrtHash -eq $expectedOrtHash)) {
+                $size = (Get-Item $ortDest).Length
+                Write-Host "    [OK] $($OrtPackage.OutputFile) already verified ($size bytes, SHA-256 manifest match)"
+            }
+            else {
+                Write-Host "    [WARN] Existing $($OrtPackage.OutputFile) SHA-256 mismatch; re-downloading..."
+                $ortNeedsDownload = $true
+            }
+        }
+        else {
+            Write-Host "    [WARN] Missing SHA-256 manifest for $($OrtPackage.OutputFile); re-downloading and verifying..."
+            $ortNeedsDownload = $true
+        }
     }
-    else {
+
+    if ($ortNeedsDownload) {
         $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("phonecam-ort-" + [System.Guid]::NewGuid().ToString("N"))
         New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
         $nupkgPath = Join-Path $tempDir "Microsoft.ML.OnnxRuntime.DirectML.nupkg"

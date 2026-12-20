@@ -239,8 +239,9 @@ mod imp {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, GetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
     };
     use windows::Win32::System::Memory::{
         CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualQuery, FILE_MAP_ALL_ACCESS,
@@ -261,6 +262,37 @@ mod imp {
     const OFF_SEQ: usize = 56;
     const OFF_READERS: usize = 64;
 
+    struct HandleGuard(HANDLE);
+
+    impl HandleGuard {
+        fn new(h: HANDLE) -> Option<Self> {
+            if h.is_invalid() || h == INVALID_HANDLE_VALUE || h.0.is_null() {
+                None
+            } else {
+                Some(Self(h))
+            }
+        }
+        fn get(&self) -> HANDLE {
+            self.0
+        }
+        fn into_raw(self) -> HANDLE {
+            let h = self.0;
+            std::mem::forget(self);
+            h
+        }
+    }
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE && !self.0 .0.is_null() {
+                // SAFETY: `HandleGuard` owns this valid Win32 handle exclusively.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
     pub struct Inner {
         file: HANDLE,
         mapping: HANDLE,
@@ -279,98 +311,107 @@ mod imp {
         pub fn open(path: &str) -> Result<Self, ReaderError> {
             let path_w = wide(path);
 
+            // Reject reparse points (symlinks/junctions) before opening.
+            // SAFETY: `path_w` is NUL-terminated UTF-16.
+            let attrs = unsafe { GetFileAttributesW(PCWSTR(path_w.as_ptr())) };
+            if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                return Err(ReaderError::Open(
+                    "refusing to open reparse point as frame buffer".into(),
+                ));
+            }
+
+            let open_flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT;
+
             // First attempt to open with write access to maintain reader count.
             let mut writable = true;
             // SAFETY: `path_w` is NUL-terminated UTF-16; Win32 `CreateFileW` handles invalid/missing paths cleanly.
-            let mut file = unsafe {
+            let file_raw = unsafe {
                 CreateFileW(
                     PCWSTR(path_w.as_ptr()),
                     FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     None,
                     OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
+                    open_flags,
                     None,
                 )
             }
             .unwrap_or(INVALID_HANDLE_VALUE);
 
-            if file == INVALID_HANDLE_VALUE {
-                writable = false;
-                // SAFETY: `path_w` is NUL-terminated UTF-16.
-                file = unsafe {
-                    CreateFileW(
-                        PCWSTR(path_w.as_ptr()),
-                        FILE_GENERIC_READ.0,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        None,
-                        OPEN_EXISTING,
-                        FILE_ATTRIBUTE_NORMAL,
-                        None,
-                    )
+            let mut file = match HandleGuard::new(file_raw) {
+                Some(g) => g,
+                None => {
+                    writable = false;
+                    // SAFETY: `path_w` is NUL-terminated UTF-16.
+                    let ro = unsafe {
+                        CreateFileW(
+                            PCWSTR(path_w.as_ptr()),
+                            FILE_GENERIC_READ.0,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            None,
+                            OPEN_EXISTING,
+                            open_flags,
+                            None,
+                        )
+                    }
+                    .map_err(|e| ReaderError::Open(e.message().to_string()))?;
+                    HandleGuard::new(ro)
+                        .ok_or_else(|| ReaderError::Open("invalid handle".into()))?
                 }
-                .map_err(|e| ReaderError::Open(e.message().to_string()))?;
-
-                if file == INVALID_HANDLE_VALUE {
-                    return Err(ReaderError::Open("invalid handle".into()));
-                }
-            }
+            };
 
             // SAFETY: `file` is a valid open file handle checked above.
-            let mut mapping = unsafe {
-                CreateFileMappingW(
-                    file,
-                    None,
-                    if writable {
-                        PAGE_READWRITE
-                    } else {
-                        PAGE_READONLY
-                    },
-                    0,
-                    0,
-                    PCWSTR::null(),
-                )
-            }
-            .unwrap_or(HANDLE(std::ptr::null_mut()));
-
-            if mapping.is_invalid() && writable {
-                writable = false;
-                // SAFETY: `file` is a valid open handle being closed before re-opening read-only.
+            let mut mapping = HandleGuard::new(
                 unsafe {
-                    let _ = CloseHandle(file);
+                    CreateFileMappingW(
+                        file.get(),
+                        None,
+                        if writable {
+                            PAGE_READWRITE
+                        } else {
+                            PAGE_READONLY
+                        },
+                        0,
+                        0,
+                        PCWSTR::null(),
+                    )
                 }
+                .unwrap_or(HANDLE(std::ptr::null_mut())),
+            );
+
+            if mapping.is_none() && writable {
+                writable = false;
                 // SAFETY: `path_w` is NUL-terminated UTF-16.
-                file = unsafe {
+                let ro = unsafe {
                     CreateFileW(
                         PCWSTR(path_w.as_ptr()),
                         FILE_GENERIC_READ.0,
                         FILE_SHARE_READ | FILE_SHARE_WRITE,
                         None,
                         OPEN_EXISTING,
-                        FILE_ATTRIBUTE_NORMAL,
+                        open_flags,
                         None,
                     )
                 }
                 .map_err(|e| ReaderError::Open(e.message().to_string()))?;
+                file = HandleGuard::new(ro)
+                    .ok_or_else(|| ReaderError::Open("invalid handle".into()))?;
 
                 // SAFETY: `file` is a valid open handle.
-                mapping =
-                    unsafe { CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null()) }
-                        .map_err(|e| ReaderError::Map(e.message().to_string()))?;
+                let map_ro = unsafe {
+                    CreateFileMappingW(file.get(), None, PAGE_READONLY, 0, 0, PCWSTR::null())
+                }
+                .map_err(|e| ReaderError::Map(e.message().to_string()))?;
+                mapping = HandleGuard::new(map_ro);
             }
 
-            if mapping.is_invalid() {
-                // SAFETY: `file` is a valid open handle being cleaned up on failure.
-                unsafe {
-                    let _ = CloseHandle(file);
-                }
-                return Err(ReaderError::Map("invalid mapping handle".into()));
-            }
+            let mapping =
+                mapping.ok_or_else(|| ReaderError::Map("invalid mapping handle".into()))?;
 
             // SAFETY: `mapping` is a valid file-mapping handle checked above.
             let view: MEMORY_MAPPED_VIEW_ADDRESS = unsafe {
                 MapViewOfFile(
-                    mapping,
+                    mapping.get(),
                     if writable {
                         FILE_MAP_ALL_ACCESS
                     } else {
@@ -383,11 +424,6 @@ mod imp {
             };
 
             if view.Value.is_null() {
-                // SAFETY: `mapping` and `file` are valid handles being cleaned up on failure.
-                unsafe {
-                    let _ = CloseHandle(mapping);
-                    let _ = CloseHandle(file);
-                }
                 return Err(ReaderError::Map(format!(
                     "{}",
                     std::io::Error::last_os_error()
@@ -405,11 +441,9 @@ mod imp {
             };
 
             if query_res == 0 || info.RegionSize < HEADER_SIZE {
-                // SAFETY: `view`, `mapping`, and `file` are valid and cleaned up on failure.
+                // SAFETY: `view` is valid and unmapped on failure; `HandleGuard`s close handles.
                 unsafe {
                     let _ = UnmapViewOfFile(view);
-                    let _ = CloseHandle(mapping);
-                    let _ = CloseHandle(file);
                 }
                 return Err(ReaderError::TooSmall);
             }
@@ -421,11 +455,9 @@ mod imp {
             let layout = unsafe { std::ptr::read_unaligned(base.add(OFF_LAYOUT) as *const u32) };
 
             if magic != crate::MAGIC || layout != crate::LAYOUT_VERSION {
-                // SAFETY: `view`, `mapping`, and `file` are valid and cleaned up on invalid header.
+                // SAFETY: `view` is valid and unmapped on invalid header; `HandleGuard`s close handles.
                 unsafe {
                     let _ = UnmapViewOfFile(view);
-                    let _ = CloseHandle(mapping);
-                    let _ = CloseHandle(file);
                 }
                 return Err(ReaderError::BadHeader);
             }
@@ -437,8 +469,8 @@ mod imp {
             }
 
             Ok(Self {
-                file,
-                mapping,
+                file: file.into_raw(),
+                mapping: mapping.into_raw(),
                 base,
                 mapped_bytes: info.RegionSize,
                 writable,
@@ -568,7 +600,6 @@ mod imp {
         pub fn read(&mut self, out: &mut Vec<u8>) -> Option<FrameSnapshot> {
             // SAFETY: `OFF_SEQ` (56) is 4-byte aligned within `HEADER_SIZE <= self.mapped_bytes`.
             let seq = unsafe { &*(self.base.add(OFF_SEQ) as *const AtomicU32) };
-            let mut last_capacity = 0usize;
 
             for _ in 0..64 {
                 let before = seq.load(Ordering::Acquire);
@@ -599,14 +630,14 @@ mod imp {
                     continue;
                 }
 
-                if capacity != crate::nv12_size(snapshot.width, snapshot.height) as usize {
+                let expected = crate::checked_nv12_size(snapshot.width, snapshot.height);
+                if expected.map(|n| n as usize) != Some(capacity) {
                     std::sync::atomic::fence(Ordering::Acquire);
                     let _ = seq.load(Ordering::Acquire);
                     std::hint::spin_loop();
                     continue;
                 }
 
-                last_capacity = capacity;
                 out.resize(capacity, 0);
                 // SAFETY: `HEADER_SIZE + capacity <= self.mapped_bytes` was verified above and `out`
                 // was resized to `capacity`; any concurrent write is caught by the seqlock check below.
@@ -627,7 +658,7 @@ mod imp {
             }
 
             if let Some(good) = self.last_good {
-                if last_capacity > 0 && self.last_buffer.len() == last_capacity {
+                if !self.last_buffer.is_empty() {
                     out.clone_from(&self.last_buffer);
                     return Some(good);
                 }

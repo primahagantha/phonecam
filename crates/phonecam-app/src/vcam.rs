@@ -231,8 +231,18 @@ impl RegistrationState {
 
 impl Registrar {
     /// Finds `phonecam-vcam-register.exe` beside the exe, or in the tree.
+    ///
+    /// CWD lookup is disabled by default to avoid untrusted binary planting;
+    /// set `PHONECAM_ALLOW_CWD_VCAM=1` to opt in for local development.
     pub fn locate(exe_dir: Option<&Path>) -> Option<Self> {
-        let cwd = std::env::current_dir().ok();
+        let allow_cwd = std::env::var("PHONECAM_ALLOW_CWD_VCAM")
+            .ok()
+            .is_some_and(|v| v.trim() == "1");
+        let cwd = if allow_cwd {
+            std::env::current_dir().ok()
+        } else {
+            None
+        };
         Self::locate_with_roots(
             exe_dir,
             cwd.as_deref(),
@@ -372,11 +382,9 @@ impl Registrar {
         }
     }
 
-    /// Unregisters the camera.
-    ///
-    /// Deliberately does not delete the machine-wide CLSID key: disabling the
-    /// camera is a routine, non-elevated action, and removing HKLM means the next
-    /// enable cannot put it back without elevation.
+    /// Unregisters the camera (invokes `phonecam-vcam-register.exe --unregister`,
+    /// which removes both the virtual camera entry and its HKLM/HKCU CLSID keys;
+    /// requests UAC elevation if administrative privileges are required).
     pub fn unregister(&self) -> Result<(), String> {
         match self.run(&["--unregister"]) {
             Ok((true, _)) => Ok(()),

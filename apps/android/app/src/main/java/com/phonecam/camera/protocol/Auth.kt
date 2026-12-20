@@ -51,6 +51,22 @@ object Auth {
     /** Short correlator safe to write to logs; never the secret itself. */
     fun secretFingerprint(deviceSecretHex: String): String =
         NativeCore.secretFingerprint(deviceSecretHex)
+
+    /**
+     * Computes a 6-digit Short Authentication String (SAS) code matching desktop:
+     * `SHA-256("phonecam-sas-v1:" || certSha256Lower || ":" || serverNonce)` ->
+     * big-endian u32 % 1_000_000 zero-padded to 6 digits.
+     */
+    fun computeSasCode(certSha256Hex: String, serverNonce: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val input = "phonecam-sas-v1:${certSha256Hex.lowercase(java.util.Locale.ROOT)}:$serverNonce"
+        val hash = digest.digest(input.toByteArray(Charsets.UTF_8))
+        val value = ((hash[0].toLong() and 0xFFL) shl 24) or
+            ((hash[1].toLong() and 0xFFL) shl 16) or
+            ((hash[2].toLong() and 0xFFL) shl 8) or
+            (hash[3].toLong() and 0xFFL)
+        return String.format(java.util.Locale.ROOT, "%06d", value % 1_000_000L)
+    }
 }
 
 fun ByteArray.toHex(): String {

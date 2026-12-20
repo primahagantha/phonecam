@@ -3,20 +3,19 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PhoneCam: Open-Source 1080p60 &amp; 4K30 Android Webcam for Windows</title>
-  <meta name="description" content="Use your Android phone as a low-latency 1080p60 or 4K30 PC webcam over USB or Wi-Fi. Native Rust + GPUI desktop app with TLS 1.3 encryption, manual Camera2 controls, 3D .cube LUTs, and open-source Windows 10/11 user-mode virtual cameras." />
-  <meta name="keywords" content="PhoneCam, Android webcam, open-source webcam, 1080p60 webcam, 4K30 webcam, Windows 11 Media Foundation virtual camera, Windows 10 DirectShow virtual camera, Rust GPUI, TLS 1.3 webcam, DroidCam alternative, Iriun alternative, Camo alternative, Microsoft Phone Link alternative, 3D cube LUT webcam" />
+  <title>PhoneCam — Open-Source 1080p60 &amp; 4K30 Android Webcam for Windows</title>
+  <meta name="description" content="Turn your Android phone into a low-latency 1080p60 or 4K30 PC webcam over USB or Wi-Fi. Native Rust + GPUI desktop app with TLS 1.3 encryption, manual Camera2 controls, 3D .cube LUTs, and open-source Windows 10/11 user-mode virtual cameras." />
   <meta name="robots" content="index, follow" />
   <link rel="canonical" href="https://primahagantha.github.io/phonecam/" />
   <meta property="og:site_name" content="PhoneCam" />
-  <meta property="og:title" content="PhoneCam: Open-Source 1080p60 &amp; 4K30 Android Webcam" />
-  <meta property="og:description" content="Native Rust + GPUI desktop app with TLS 1.3 transport, 3D .cube LUTs, local virtual backgrounds, OLED blackout, and open-source Windows 10/11 user-mode virtual cameras. No watermarks, no telemetry." />
+  <meta property="og:title" content="PhoneCam — Open-Source 1080p60 &amp; 4K30 Android Webcam" />
+  <meta property="og:description" content="Native Rust + GPUI desktop app with TLS 1.3 transport, 3D .cube LUTs, local virtual backgrounds, OLED blackout, and open-source Windows 10/11 user-mode virtual cameras. Zero watermarks, zero telemetry." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://primahagantha.github.io/phonecam/" />
   <meta property="og:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
-  <meta property="og:image:alt" content="PhoneCam Desktop interface and Android Camera2 companion app" />
+  <meta property="og:image:alt" content="PhoneCam Studio desktop app and Android smartphone webcam setup" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="PhoneCam: Open-Source 1080p60 &amp; 4K30 Android Webcam" />
+  <meta name="twitter:title" content="PhoneCam — Open-Source 1080p60 &amp; 4K30 Android Webcam" />
   <meta name="twitter:description" content="Turn your Android phone into a 1080p60/4K30 Windows webcam over USB or Wi-Fi. TLS 1.3 encrypted, 3D .cube LUTs, local effects, zero telemetry." />
   <meta name="twitter:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
   <meta name="theme-color" content="#080B10" />
@@ -25,28 +24,18 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "PhoneCam",
-    "softwareVersion": "1.6.1",
-    "operatingSystem": "Windows 10, Windows 11, Android 8.0+, Linux (Experimental)",
+    "softwareVersion": "1.6.4",
+    "operatingSystem": "Windows 10, Windows 11, Android 8.0+",
     "applicationCategory": "MultimediaApplication",
-    "license": "https://opensource.org/licenses/MIT",
+    "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"],
     "url": "https://primahagantha.github.io/phonecam/",
     "downloadUrl": "https://github.com/primahagantha/phonecam/releases/latest",
     "codeRepository": "https://github.com/primahagantha/phonecam",
-    "description": "Free, open-source Android-to-PC webcam built as a native Rust + GPUI binary with TLS 1.3 security, timestamped PCM audio sync, 3D .cube LUTs, OLED blackout, and open-source C++17 user-mode virtual cameras for Windows 10 and 11.",
     "offers": {
       "@type": "Offer",
       "price": "0",
       "priceCurrency": "USD"
-    },
-    "featureList": [
-      "Up to 1080p60 and 4K30 video over USB ADB or LAN Wi-Fi via single in-process openh264 CPU decode",
-      "TLS 1.3 transport encryption with QR certificate fingerprint pinning and DPAPI device secrets",
-      "Open-source Windows 11 Media Foundation and Windows 10 DirectShow user-mode virtual cameras (opaque NV12)",
-      "17x17x17 tetrahedral 3D .cube Color LUTs, Camera2 manual controls, and 0-nit OLED blackout",
-      "Opt-in local effects: Auto-Framing, Virtual Background (Blur, Studio Dark, Green Screen, Image), 2D face overlays, and CPU or DirectML modes",
-      "Timestamped 48 kHz PCM audio with 16-segment LED VU meter and WinMM waveOut routing",
-      "Zero telemetry, zero watermarks, and offline-first operation"
-    ]
+    }
   }
   </script>
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml" />
@@ -62,32 +51,28 @@
 
   <header class="site-header" id="top">
     <div class="container header-inner">
-      <a class="brand" href="#top" aria-label="PhoneCam Home">
-        <img src="assets/logo.svg" alt="" width="32" height="32" class="brand-logo" />
-        <span class="brand-name">PhoneCam</span>
+      <a class="brand" href="index.html" aria-label="PhoneCam Home">
+        <img src="assets/logo.svg" alt="" width="30" height="30" />
+        <span>PhoneCam</span>
       </a>
 
       <nav class="primary-nav" aria-label="Primary">
         <a href="#features">Features</a>
         <a href="#lab">Studio Lab</a>
-        <a href="#architecture">Architecture</a>
         <a href="#comparison">Compare</a>
-        <a href="#usage">Setup</a>
-        <a href="#download">Download</a>
+        <a href="#setup">Setup</a>
+        <a href="docs.html">Docs</a>
       </nav>
 
       <div class="header-actions">
-        <a href="#download" class="version-badge" id="nav-version-badge" title="View latest release details">
-          <span class="mono" id="nav-version-text">v1.6.1</span>
+        <a href="#download" class="version-badge" id="nav-version-badge" title="Latest release">
+          <span class="mono" id="nav-version-text">v1.6.4</span>
         </a>
         <a class="btn btn-secondary btn-sm" href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">
-          <svg class="icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
-            <path d="M12 1.27a11 11 0 00-3.48 21.46c.55.09.73-.24.73-.53v-1.85c-3.03.66-3.67-1.45-3.67-1.45-.5-1.26-1.21-1.6-1.21-1.6-.99-.68.07-.66.07-.66 1.09.08 1.67 1.12 1.67 1.12.97 1.66 2.54 1.18 3.16.9.1-.7.38-1.18.69-1.45-2.42-.27-4.96-1.21-4.96-5.38 0-1.19.42-2.16 1.12-2.92-.11-.28-.49-1.39.11-2.89 0 0 .92-.29 3 1.12a10.4 10.4 0 015.5 0c2.08-1.41 3-1.12 3-1.12.6 1.5.22 2.61.11 2.89.7.76 1.12 1.73 1.12 2.92 0 4.18-2.55 5.1-4.98 5.37.39.34.74 1.01.74 2.04v3.02c0 .29.19.63.74.52A11 11 0 0012 1.27z"/>
-          </svg>
-          <span>GitHub</span>
+          GitHub
         </a>
         <button type="button" class="menu-toggle" id="mobile-menu-toggle" aria-expanded="false" aria-controls="mobile-nav-drawer" aria-label="Open navigation menu">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
             <line x1="3" y1="7" x2="21" y2="7"></line>
             <line x1="3" y1="12" x2="21" y2="12"></line>
             <line x1="3" y1="17" x2="21" y2="17"></line>
@@ -100,802 +85,282 @@
       <nav aria-label="Mobile navigation">
         <a href="#features">Features</a>
         <a href="#lab">Studio Lab</a>
-        <a href="#architecture">Architecture</a>
         <a href="#comparison">Compare</a>
-        <a href="#usage">Setup</a>
-        <a href="#development">Development</a>
+        <a href="#setup">Setup</a>
+        <a href="docs.html">Documentation</a>
         <a href="#download">Download</a>
-        <a href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+        <a href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
     </div>
   </header>
 
   <main id="main-content">
-    <!-- HERO SECTION -->
     <section class="hero-section">
       <div class="container hero-grid">
-        <div class="hero-copy">
-          <h1 class="hero-title reveal-item">Use your Android phone as a 1080p60 PC webcam.</h1>
-          <p class="hero-lead reveal-item" style="--stagger: 60ms;">
-            Free, open-source, and offline-first. Stream over USB or Wi-Fi with zero watermarks, paywalls, or telemetry.
+        <div>
+          <h1 class="hero-title">Turn your Android phone into a 1080p60 or 4K30 Windows webcam.</h1>
+          <p class="hero-lead">
+            Connect over USB or local Wi-Fi with TLS 1.3 encryption. PhoneCam outputs to OBS, Zoom, Discord, Teams, and Meet through open-source user-mode virtual cameras, with no watermarks, no resolution paywall, and no telemetry.
           </p>
-
-          <div class="hero-cta-group reveal-item" style="--stagger: 120ms;">
-            <a class="btn btn-primary" id="hero-win-cta" href="https://github.com/primahagantha/phonecam/releases/latest">
-              <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                <polyline points="7 10 12 15 17 10"/>
-                <line x1="12" y1="15" x2="12" y2="3"/>
+          <div class="hero-ctas">
+            <a class="btn btn-primary" id="hero-download-btn" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-Setup-1.6.4.exe" download>
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+                <path d="M3 5.45L10.94 4.35V11.5H3V5.45ZM11.88 4.22L21 2.95V11.5H11.88V4.22ZM3 12.45H10.94V19.65L3 18.55V12.45ZM11.88 12.45H21V21.05L11.88 19.78V12.45Z"/>
               </svg>
               <span>Download for Windows</span>
             </a>
-            <a class="btn btn-secondary" id="hero-apk-cta" href="https://github.com/primahagantha/phonecam/releases/latest">
-              <svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="6" y="2" width="12" height="20" rx="2"/>
-                <line x1="12" y1="18" x2="12.01" y2="18"/>
+            <a class="btn btn-secondary" href="docs.html">Read Docs</a>
+            <a class="btn btn-secondary" href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer" aria-label="View PhoneCam on GitHub">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+                <path d="M12 1.27a11 11 0 00-3.48 21.46c.55.09.73-.24.73-.53v-1.85c-3.03.66-3.67-1.45-3.67-1.45-.5-1.26-1.21-1.6-1.21-1.6-.99-.68.07-.66.07-.66 1.09.08 1.67 1.12 1.67 1.12.97 1.66 2.54 1.18 3.16.9.1-.7.38-1.18.69-1.45-2.42-.27-4.96-1.21-4.96-5.38 0-1.19.42-2.16 1.12-2.92-.11-.28-.49-1.39.11-2.89 0 0 .92-.29 3 1.12a10.4 10.4 0 015.5 0c2.08-1.41 3-1.12 3-1.12.6 1.5.22 2.61.11 2.89.7.76 1.12 1.73 1.12 2.92 0 4.18-2.55 5.1-4.98 5.37.39.34.74 1.01.74 2.04v3.02c0 .29.19.63.74.52A11 11 0 0012 1.27z"/>
               </svg>
-              <span>Get Android APK</span>
+              <span>GitHub</span>
             </a>
           </div>
-          <p class="release-inline-meta mono reveal-item" id="hero-release-meta" style="--stagger: 180ms;" aria-live="polite">
-            Checking GitHub Releases for latest Windows x64 and Android builds...
-          </p>
+          <div class="hero-trust">
+            <span>MIT / Apache-2.0</span>
+            <span class="mono">1.60 ms 1080p NV12+BGRA</span>
+            <span>Windows 10/11 &amp; Android 8+</span>
+          </div>
         </div>
 
-        <div class="hero-stage reveal-item" style="--stagger: 120ms;">
-          <div class="hero-media-card">
-            <div class="media-bar">
-              <div class="media-status">
-                <span class="tally-dot is-live" id="hero-tally-dot" aria-hidden="true" hidden></span>
-                <span class="mono" id="hero-media-status-label">Desktop + Android</span>
-              </div>
-              <div class="media-toggle-group" role="group" aria-label="Hero preview mode">
-                <button type="button" class="media-mode-btn is-active" data-hero-media="showcase" aria-pressed="true">Desktop + Android</button>
-                <button type="button" class="media-mode-btn" data-hero-media="motion" aria-pressed="false">Live Capture</button>
-              </div>
-            </div>
-            <div class="hero-img-wrap">
-              <img
-                id="hero-showcase-img"
-                src="assets/hero-showcase.png"
-                alt="PhoneCam Studio desktop GPUI interface streaming live video alongside the Android Camera2 companion app"
-                width="1600"
-                height="900"
-                fetchpriority="high"
-              />
-            </div>
-          </div>
+        <div class="hero-media">
+          <img src="assets/hero-showcase.png" alt="Android phone connected via USB cable feeding a crisp 16:9 webcam preview on a laptop running PhoneCam Studio" width="640" height="420" />
         </div>
       </div>
     </section>
 
-    <!-- CORE ENGINEERING & HARDWARE SHOWCASE -->
     <section class="section" id="features">
       <div class="container">
-        <div class="feature-lead-split reveal-item">
-          <div class="feature-lead-text">
-            <h2 class="section-title">One native desktop app. Zero kernel drivers.</h2>
-            <p class="section-sub">
-              PhoneCam compiles to one native Rust binary with DirectX 11 rendering and open-source C++17 user-mode virtual cameras for Windows 10 and 11.
-            </p>
-            <div class="metrics-quad" aria-label="Measured desktop performance">
-              <div class="metric-tile">
-                <span class="metric-label">Desktop binary (v1.6.1)</span>
-                <strong class="metric-value mono">13.00 MiB</strong>
-                <span class="metric-note">Plus 51.7 KB VCam DLLs</span>
-              </div>
-              <div class="metric-tile">
-                <span class="metric-label">1080p frame publish</span>
-                <strong class="metric-value mono">0.83 ms</strong>
-                <span class="metric-note">NV12 + BGRA (--release)</span>
-              </div>
-              <div class="metric-tile">
-                <span class="metric-label">Live 720p30 footprint</span>
-                <strong class="metric-value mono">111.3 MB</strong>
-                <span class="metric-note">~2.48% CPU (16-thread)</span>
-              </div>
-              <div class="metric-tile">
-                <span class="metric-label">Shared memory bus</span>
-                <strong class="metric-value mono">68-byte SHM</strong>
-                <span class="metric-note">Seqlock + 3.0s slate</span>
-              </div>
-            </div>
-          </div>
-          <figure class="desktop-figure">
-            <img
-              src="assets/screenshot-desktop.png"
-              alt="PhoneCam Desktop GPUI application showing live 720p30 camera preview, lens cards, and decoupled resolution and frame rate selectors"
-              width="1266"
-              height="793"
-              loading="lazy"
-            />
-            <figcaption class="mono">PhoneCam Desktop (GPUI + DirectX 11) with independent resolution and frame rate controls</figcaption>
-          </figure>
+        <div class="section-header">
+          <h2 class="section-title">What you get without a subscription.</h2>
+          <p class="section-subtitle">
+            One native Rust desktop binary, an open-source C++17 virtual camera, and a Camera2 Android companion.
+          </p>
         </div>
 
-        <div class="capabilities-split">
-          <article class="cap-featured reveal-item">
-            <div class="cap-header">
-              <svg class="pillar-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-                <rect x="2" y="4" width="20" height="14" rx="2"/>
-                <line x1="8" y1="21" x2="16" y2="21"/>
-                <line x1="12" y1="18" x2="12" y2="21"/>
-              </svg>
-              <h3>Windows 10 DirectShow &amp; Windows 11 Media Foundation</h3>
-            </div>
-            <p>
-              All C++17 virtual camera source code sits in <code>native/</code> with no closed driver blobs. On Windows 11 (22H2+), <code>PhoneCamVirtualCamera.dll</code> registers via <code>MFCreateVirtualCamera</code> inside <code>svchost.exe</code>. On Windows 10 (1809+), <code>phonecam-vcam-register.exe</code> registers <code>PhoneCamDirectShowCam.dll</code> so OBS, Zoom, Discord, and browsers detect PhoneCam automatically.
-            </p>
-            <ul class="platform-tags" aria-label="Supported platforms">
-              <li>Windows 10 DirectShow</li>
-              <li>Windows 11 Media Foundation</li>
-              <li>Linux v4l2 (Experimental)</li>
-              <li>Android 8.0+</li>
-            </ul>
+        <div class="grid-3">
+          <article class="card">
+            <h3 class="card-title">Up to 1080p60 &amp; 4K30</h3>
+            <p class="card-body">Pick resolution and frame rate independently. Stream smooth 60 fps or sharp 4K30 without paying to unlock HD.</p>
           </article>
-
-          <div class="cap-stack">
-            <article class="cap-item reveal-item" style="--stagger: 60ms;">
-              <div class="cap-header">
-                <svg class="pillar-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-                  <circle cx="12" cy="12" r="9"/>
-                  <circle cx="12" cy="12" r="3"/>
-                </svg>
-                <h3>Live Camera2 Controls &amp; OLED Blackout</h3>
-              </div>
-              <p>
-                Switch physical lenses (<code>0.5x</code>, <code>1.0x</code>, <code>3.0x</code>, <code>Front</code>) and adjust exposure, Kelvin white balance, manual focus, and 50/60 Hz anti-flicker mid-call. Pure-black OLED mode turns off phone pixels during long streams.
-              </p>
-            </article>
-
-            <article class="cap-item reveal-item" style="--stagger: 120ms;">
-              <div class="cap-header">
-                <svg class="pillar-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-                </svg>
-                <h3>TLS 1.3 Security &amp; Local Studio Effects</h3>
-              </div>
-              <p>
-                Traffic stays on your cable or LAN using TLS 1.3 certificate pinning, Windows DPAPI secrets, and timestamped PCM audio. Optional Labs tools run locally on CPU or DirectML for 3D LUTs, auto-framing, virtual backgrounds, and hand gestures.
-              </p>
-            </article>
-          </div>
-        </div>
-
-        <div class="android-callout reveal-item">
-          <div class="android-callout-copy">
-            <h3>Android companion built for desk mounts</h3>
-            <p>
-              Built with Kotlin, Jetpack Compose, and a Rust JNI core (<code>arm64-v8a</code>, <code>armeabi-v7a</code>, <code>x86_64</code>). It probes each lens's real hardware limits, unlocks 60 fps when your sensor allows it, and guards against overheating during long calls.
-            </p>
-          </div>
-          <figure class="android-figure">
-            <img
-              src="assets/screenshot-android.png"
-              alt="PhoneCam Android companion app showing live stream status, landscape camera preview, OLED blackout toggle, and paired PC connection card"
-              width="2340"
-              height="1080"
-              loading="lazy"
-            />
-          </figure>
+          <article class="card">
+            <h3 class="card-title">USB &amp; Wi-Fi over TLS 1.3</h3>
+            <p class="card-body">Use USB ADB for zero-jitter wired reliability or scan a QR code on your local Wi-Fi. Every frame is encrypted with TLS 1.3.</p>
+          </article>
+          <article class="card">
+            <h3 class="card-title">User-Mode Virtual Camera</h3>
+            <p class="card-body">Open-source C++17 virtual camera drivers for Windows 11 (Media Foundation) and Windows 10 (DirectShow). No kernel drivers.</p>
+          </article>
+          <article class="card">
+            <h3 class="card-title">Manual Camera2 Pro Controls</h3>
+            <p class="card-body">Switch lenses (0.5x, 1.0x, 3.0x, Front) and tune Exposure EV, White Balance Kelvin, Focus, and 50/60Hz Anti-Flicker live.</p>
+          </article>
+          <article class="card">
+            <h3 class="card-title">3D .cube LUTs &amp; OLED Blackout</h3>
+            <p class="card-body">Apply built-in color presets or custom DaVinci Resolve .cube LUTs. Turn your phone screen pure #000000 black to save battery and prevent burn-in.</p>
+          </article>
+          <article class="card">
+            <h3 class="card-title">Audio Monitor &amp; VB-Cable</h3>
+            <p class="card-body">Stream 48 kHz PCM audio with a 16-segment LED VU meter and route it to VB-Audio Virtual Cable or Windows playback devices.</p>
+          </article>
         </div>
       </div>
     </section>
 
-    <!-- INTERACTIVE STUDIO LAB SIMULATOR -->
-    <section class="section section-alt" id="lab">
+    <section class="section" id="lab">
       <div class="container">
-        <div class="section-head reveal-item">
-          <h2 class="section-title">Interactive Studio Lab</h2>
-          <p class="section-sub">
-            Test resolution caps, 3D <code>.cube</code> color presets, auto-framing zoom, and 0.5-second hand gestures right in your browser.
+        <div class="section-header">
+          <h2 class="section-title">Local color grading and backgrounds.</h2>
+          <p class="section-subtitle">
+            All video decoding, 3D LUT grading, auto-framing, and background processing run locally on your PC. Nothing leaves your network.
           </p>
         </div>
 
-        <div class="lab-workbench reveal-item">
-          <!-- LEFT VIEWPORT -->
-          <div class="lab-viewport-panel">
-            <div class="lab-hud-bar">
-              <div class="lab-hud-left">
-                <span class="tally-dot is-live" aria-hidden="true"></span>
-                <span class="mono" id="lab-stream-readout">1920x1080 · 60 fps</span>
-              </div>
-              <div class="lab-hud-right mono" id="lab-lut-readout">LUT: Natural (75%)</div>
-            </div>
-
-            <div class="lab-stage" id="lab-stage">
-              <div class="lab-video-layer" id="lab-video-layer">
-                <img
-                  id="lab-preview-img"
-                  src="assets/screenshot-desktop.png"
-                  alt="Interactive PhoneCam Studio viewport preview"
-                  width="1266"
-                  height="793"
-                  loading="lazy"
-                />
-              </div>
-
-              <!-- Auto-Framing Reticle -->
-              <div class="lab-framing-reticle" id="lab-framing-reticle" hidden>
-                <span class="reticle-corner tl" aria-hidden="true"></span>
-                <span class="reticle-corner tr" aria-hidden="true"></span>
-                <span class="reticle-corner bl" aria-hidden="true"></span>
-                <span class="reticle-corner br" aria-hidden="true"></span>
-                <span class="reticle-label mono" id="lab-framing-label">AUTO-FRAME · 1.45x</span>
-              </div>
-
-              <!-- Gesture 0.5s Hold Ring & HUD Chip -->
-              <div class="lab-gesture-hud" id="lab-gesture-hud" hidden aria-live="polite">
-                <svg class="hold-ring-svg" viewBox="0 0 44 44" width="38" height="38" aria-hidden="true">
-                  <circle cx="22" cy="22" r="18" fill="none" stroke="rgba(248,250,252,0.18)" stroke-width="3" />
-                  <circle class="hold-ring-progress" id="lab-hold-ring-circle" cx="22" cy="22" r="18" fill="none" stroke="#3B82F6" stroke-width="3" stroke-linecap="round" stroke-dasharray="113.1" stroke-dashoffset="113.1" />
-                </svg>
-                <div class="gesture-hud-text">
-                  <strong id="lab-gesture-chip-title">Hold 0.5s...</strong>
-                  <span class="mono" id="lab-gesture-chip-sub">Detecting hand pose</span>
-                </div>
-              </div>
-            </div>
-
-            <div class="lab-notice-bar" id="lab-cap-notice" aria-live="polite">
-              <span class="mono" id="lab-notice-text">1080p at 60 fps active. Window preview and Virtual Camera receive the same graded frame.</span>
-            </div>
-          </div>
-
-          <!-- RIGHT STUDIO CONTROL RAIL -->
-          <div class="lab-controls-panel">
-            <div class="control-block">
-              <div class="control-header">
-                <span class="control-label">Resolution</span>
-                <span class="mono control-val" id="lab-res-val">1080p</span>
-              </div>
-              <div class="seg-grid seg-4" role="group" aria-label="Stream resolution">
-                <button type="button" class="seg-btn" data-res="4K" aria-pressed="false">4K</button>
-                <button type="button" class="seg-btn is-active" data-res="1080p" aria-pressed="true">1080p</button>
-                <button type="button" class="seg-btn" data-res="720p" aria-pressed="false">720p</button>
-                <button type="button" class="seg-btn" data-res="480p" aria-pressed="false">480p</button>
-              </div>
-            </div>
-
-            <div class="control-block">
-              <div class="control-header">
-                <span class="control-label">Frame Rate</span>
-                <span class="mono control-val" id="lab-fps-val">60 fps</span>
-              </div>
-              <div class="seg-grid seg-3" role="group" aria-label="Stream frame rate">
-                <button type="button" class="seg-btn is-active" data-fps="60" aria-pressed="true">60 fps</button>
-                <button type="button" class="seg-btn" data-fps="30" aria-pressed="false">30 fps</button>
-                <button type="button" class="seg-btn" data-fps="24" aria-pressed="false">24 fps</button>
-              </div>
-            </div>
-
-            <div class="control-block">
-              <div class="control-header">
-                <span class="control-label">3D .cube Color LUT</span>
-                <span class="mono control-val" id="lab-lut-name">Natural</span>
-              </div>
-              <div class="seg-grid seg-lut" role="group" aria-label="Color LUT preset">
-                <button type="button" class="seg-btn is-active" data-lut="natural" aria-pressed="true">Natural</button>
-                <button type="button" class="seg-btn" data-lut="warm" aria-pressed="false">Warm Studio</button>
-                <button type="button" class="seg-btn" data-lut="cool" aria-pressed="false">Cool Corporate</button>
-                <button type="button" class="seg-btn" data-lut="vibrant" aria-pressed="false">Vibrant</button>
-                <button type="button" class="seg-btn" data-lut="mono" aria-pressed="false">Mono</button>
-              </div>
-
-              <div class="slider-row">
-                <label class="control-label" for="lab-lut-strength">LUT Strength</label>
-                <input id="lab-lut-strength" type="range" min="0" max="100" value="75" />
-                <span class="mono slider-readout" id="lab-lut-strength-val">75%</span>
-              </div>
-            </div>
-
-            <div class="control-block">
-              <div class="switch-row">
-                <div>
-                  <span class="control-label" id="autoframe-label">Auto-Framing Zoom</span>
-                  <p class="control-hint">Keeps your face centered with smooth digital pan and zoom.</p>
-                </div>
-                <button
-                  type="button"
-                  class="switch-btn"
-                  id="lab-autoframe-toggle"
-                  role="switch"
-                  aria-checked="false"
-                  aria-labelledby="autoframe-label"
-                >
-                  <span class="switch-thumb" aria-hidden="true"></span>
-                </button>
-              </div>
-              <div class="framing-subcontrols">
-                <button type="button" class="btn-outline-sm" id="lab-reset-framing">Reset Framing (1.0x)</button>
-                <span class="mono framing-lock-pill" id="lab-lock-indicator">Tracking: Unlocked</span>
-              </div>
-            </div>
-
-            <div class="control-block">
-              <div class="control-header">
-                <span class="control-label">Hand Gestures (Opt-In)</span>
-                <span class="mono control-val">0.5s hold</span>
-              </div>
-              <div class="gesture-grid">
-                <button type="button" class="gesture-card" data-gesture="palm">
-                  <svg class="gesture-svg" viewBox="0 0 32 32" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M9 17V9a1.5 1.5 0 013 0v5m0-7a1.5 1.5 0 013 0v7m0-6a1.5 1.5 0 013 0v6m0-4a1.5 1.5 0 013 0v8c0 4.2-3 7-7 7h-2c-3.5 0-6-2.5-6-6v-4a1.5 1.5 0 013 0v2"/>
-                  </svg>
-                  <span class="gesture-title">Open Palm</span>
-                  <span class="gesture-action">Lock / Unlock</span>
-                </button>
-
-                <button type="button" class="gesture-card" data-gesture="peace">
-                  <svg class="gesture-svg" viewBox="0 0 32 32" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M12 16V6a1.5 1.5 0 013 0v9m1.5-8.5a1.5 1.5 0 013 0V16m0 0h2.5a1.5 1.5 0 011.5 1.5V20c0 4.2-3 7-7 7h-1.5c-3.2 0-5.5-2.3-5.5-5.5v-4a1.5 1.5 0 013 0"/>
-                  </svg>
-                  <span class="gesture-title">Peace / V-Sign</span>
-                  <span class="gesture-action">Toggle 2.0x Zoom</span>
-                </button>
-
-                <button type="button" class="gesture-card" data-gesture="shaka">
-                  <svg class="gesture-svg" viewBox="0 0 32 32" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M8 14l-3-3a1.5 1.5 0 012.2-2l4.8 4.5h7l4-4.5a1.5 1.5 0 012.2 2l-3.2 4.2V21a6 6 0 01-6 6h-3a5 5 0 01-5-5v-8z"/>
-                  </svg>
-                  <span class="gesture-title">Shaka</span>
-                  <span class="gesture-action">Reset to 1.0x</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- SINGLE-DECODE ARCHITECTURE PIPELINE -->
-    <section class="section" id="architecture">
-      <div class="container">
-        <div class="arch-header reveal-item">
-          <div>
-            <h2 class="section-title">Single-decode pipeline</h2>
-            <p class="section-sub">
-              H.264 video decodes once inside <code>phonecam.exe</code>, so the window preview and virtual camera stay in sync.
-            </p>
-          </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="arch-autoplay-btn" aria-pressed="false">
-            Step Through Pipeline
-          </button>
+        <div class="hero-media" style="margin-bottom: 28px;">
+          <img src="assets/optics-compare.png" alt="Split comparison showing raw webcam feed on the left versus Warm Studio 3D LUT and Portrait Bokeh on the right" style="width: 100%; height: auto; border-radius: 12px; display: block;" />
         </div>
 
-        <ol class="pipeline-track reveal-item" role="tablist" aria-label="Single-decode pipeline stages">
-          <li class="pipeline-step">
-            <button type="button" class="pipeline-node is-active" role="tab" aria-selected="true" data-stage="0">
-              <span class="node-index mono">01</span>
-              <span class="node-title">Android Capture</span>
-              <span class="node-sub mono">Camera2 + PCM</span>
-            </button>
-          </li>
-          <li class="pipeline-step">
-            <button type="button" class="pipeline-node" role="tab" aria-selected="false" data-stage="1">
-              <span class="node-index mono">02</span>
-              <span class="node-title">USB or Wi-Fi Link</span>
-              <span class="node-sub mono">TLS 1.3 · Port 48721</span>
-            </button>
-          </li>
-          <li class="pipeline-step">
-            <button type="button" class="pipeline-node" role="tab" aria-selected="false" data-stage="2">
-              <span class="node-index mono">03</span>
-              <span class="node-title">Single CPU Decode</span>
-              <span class="node-sub mono">openh264 + SIMD</span>
-            </button>
-          </li>
-          <li class="pipeline-step">
-            <button type="button" class="pipeline-node" role="tab" aria-selected="false" data-stage="3">
-              <span class="node-index mono">04</span>
-              <span class="node-title">Shared Frame Bus</span>
-              <span class="node-sub mono">68-byte seqlock SHM</span>
-            </button>
-          </li>
-          <li class="pipeline-step">
-            <button type="button" class="pipeline-node" role="tab" aria-selected="false" data-stage="4">
-              <span class="node-index mono">05</span>
-              <span class="node-title">Virtual Camera</span>
-              <span class="node-sub mono">Win10 DS / Win11 MF</span>
-            </button>
-          </li>
-        </ol>
-
-        <div class="pipeline-inspector reveal-item" id="pipeline-inspector" aria-live="polite">
-          <div class="inspector-main">
-            <span class="mono inspector-kicker" id="arch-stage-kicker">STAGE 01 · ANDROID CAPTURE</span>
-            <h3 id="arch-stage-title">Android Camera2 + Hardware MediaCodec</h3>
-            <p id="arch-stage-desc">
-              Captures YUV_420_888 sensor frames via Camera2 with dynamic hardware capability checks, hardware-encodes H.264 video, and streams 16-bit PCM audio through phonecam-android-core Rust JNI.
-            </p>
-          </div>
-          <dl class="inspector-specs">
-            <div>
-              <dt>Primary crate / app</dt>
-              <dd class="mono" id="arch-stage-module">apps/android + phonecam-android-core</dd>
-            </div>
-            <div>
-              <dt>Wire / memory contract</dt>
-              <dd class="mono" id="arch-stage-contract">Role 2 Video + Role 3 PCM Audio</dd>
-            </div>
-          </dl>
+        <div class="lab-tabs" role="tablist" aria-label="Studio Lab capabilities">
+          <button class="lab-tab" role="tab" aria-selected="true" aria-controls="panel-luts" id="tab-luts">3D Color LUTs</button>
+          <button class="lab-tab" role="tab" aria-selected="false" aria-controls="panel-vision" id="tab-vision">Auto-Framing &amp; Backgrounds</button>
+          <button class="lab-tab" role="tab" aria-selected="false" aria-controls="panel-eco" id="tab-eco">Eco Mode &amp; Gestures</button>
         </div>
-      </div>
-    </section>
 
-    <!-- COMPETITOR COMPARISON & FAQ -->
-    <section class="section section-alt" id="comparison">
-      <div class="container">
-        <div class="section-head reveal-item">
-          <h2 class="section-title">How PhoneCam compares</h2>
-          <p class="section-sub">
-            Factual architecture and licensing comparison against common webcam bridges.
+        <div class="lab-panel" id="panel-luts" role="tabpanel" aria-labelledby="tab-luts">
+          <h3 class="card-title">17×17×17 Tetrahedral 3D LUT Engine</h3>
+          <p class="card-body">
+            Choose from 5 built-in presets (Natural, Warm Studio, Cool Corporate, Vibrant Streamer, Monochrome) or load any standard <code>.cube</code> file with 0–100% strength blending and optional Studio Vignette.
           </p>
         </div>
 
-        <div class="table-scroll reveal-item">
-          <table class="compare-table">
+        <div class="lab-panel" id="panel-vision" role="tabpanel" aria-labelledby="tab-vision" hidden>
+          <h3 class="card-title">One-Euro Auto-Framing &amp; Local Backgrounds</h3>
+          <p class="card-body">
+            Smooth PTZ face tracking keeps you centered. Enable Blur, Studio Dark, Green Key (<code>#00B140</code>), or custom image backdrops locally via optional ONNX Runtime (CPU or DirectML).
+          </p>
+        </div>
+
+        <div class="lab-panel" id="panel-eco" role="tabpanel" aria-labelledby="tab-eco" hidden>
+          <h3 class="card-title">Eco Preview &amp; Opt-In Hand Gestures</h3>
+          <p class="card-body">
+            Toggle Eco Preview to cap the desktop preview window at 960p30 while keeping your virtual camera at full native resolution. Experimental hand gestures (Lock, 2x Zoom, Reset) can be enabled in Settings.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="benchmarks">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title">Measured CPU benchmarks (v1.6.4).</h2>
+          <p class="section-subtitle">
+            Recorded from <code>publish_bench</code> and <code>vision_bench</code> compiled with <code>--release</code>. Core YUV conversion stays under 2 ms at 1080p; heavy CPU portrait bokeh exceeds the 16.67 ms 60 fps budget, so Eco Preview caps the window preview at 960p30.
+          </p>
+        </div>
+        <div class="hero-media">
+          <img src="assets/benchmarks-v1.6.4.svg" alt="PhoneCam v1.6.4 single-threaded release CPU benchmark chart showing 1080p conversion, LUT, auto-framing, and portrait bokeh timings against the 16.67 ms 60 fps budget" style="width: 100%; height: auto; border-radius: 12px; display: block;" />
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="comparison">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker">Honest Comparison</div>
+          <h2 class="section-title">How PhoneCam compares.</h2>
+          <p class="section-subtitle">
+            No hidden paywalls, no ads, and no forced accounts.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
             <thead>
               <tr>
-                <th scope="col">Capability</th>
-                <th scope="col" class="col-phonecam">PhoneCam</th>
-                <th scope="col">DroidCam</th>
-                <th scope="col">Iriun</th>
-                <th scope="col">Camo</th>
+                <th>Capability</th>
+                <th class="col-highlight">PhoneCam</th>
+                <th>DroidCam</th>
+                <th>Iriun</th>
+                <th>Camo</th>
+                <th>Phone Link</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <th scope="row">100% Open Source (incl. VCam)</th>
-                <td class="col-phonecam"><strong>Yes (MIT / Apache-2.0)</strong></td>
-                <td>Partial (proprietary driver/client)</td>
+                <td>100% Open Source (incl. VCam)</td>
+                <td class="col-highlight">Yes (MIT / Apache-2.0)</td>
+                <td>Partial</td>
+                <td>No</td>
                 <td>No</td>
                 <td>No</td>
               </tr>
               <tr>
-                <th scope="row">Windows 10 &amp; 11 Virtual Camera</th>
-                <td class="col-phonecam"><strong>Win10 DirectShow + Win11 MF (User-mode)</strong></td>
-                <td>Kernel / OBS plugin</td>
-                <td>Closed driver</td>
-                <td>Closed driver</td>
-              </tr>
-              <tr>
-                <th scope="row">Free Tier Limits</th>
-                <td class="col-phonecam"><strong>No watermarks up to 1080p60 / 4K30</strong></td>
-                <td>480p free; HD/60fps paid</td>
+                <td>1080p60 &amp; 4K30 Free</td>
+                <td class="col-highlight">Always free, no watermark</td>
+                <td>480p free; HD paid</td>
                 <td>Paid for unwatermarked HD</td>
                 <td>720p free; 1080p/4K paid</td>
+                <td>Auto quality only</td>
               </tr>
               <tr>
-                <th scope="row">Desktop Architecture</th>
-                <td class="col-phonecam"><strong>Single native Rust + GPUI binary</strong></td>
-                <td>Native / OBS plugin</td>
-                <td>Light native</td>
-                <td>Heavy desktop studio</td>
-              </tr>
-              <tr>
-                <th scope="row">Manual Camera2 &amp; 3D LUTs</th>
-                <td class="col-phonecam"><strong>EV, WB, Focus, Anti-Flicker, .cube LUTs</strong></td>
-                <td>Pro / limited</td>
+                <td>Manual Camera2 &amp; .cube LUTs</td>
+                <td class="col-highlight">EV, WB, Focus, .cube LUTs</td>
+                <td>Pro tier / limited</td>
                 <td>Limited</td>
                 <td>Pro tier</td>
+                <td>No</td>
               </tr>
               <tr>
-                <th scope="row">Audio Routing</th>
-                <td class="col-phonecam"><strong>VU Meter + WinMM waveOut / VB-Cable</strong></td>
-                <td>Built-in virtual mic</td>
-                <td>Built-in virtual mic</td>
-                <td>Built-in virtual mic</td>
-              </tr>
-              <tr>
-                <th scope="row">Telemetry &amp; Ads</th>
-                <td class="col-phonecam"><strong>Zero (offline-first)</strong></td>
-                <td>Ads on free tier</td>
-                <td>Ads on free tier</td>
+                <td>Offline / Air-Gapped Mode</td>
+                <td class="col-highlight">Yes (USB ADB or LAN)</td>
+                <td>Yes</td>
+                <td>Yes</td>
                 <td>Account / telemetry</td>
+                <td>Requires Microsoft account</td>
               </tr>
             </tbody>
           </table>
         </div>
-
-        <div class="section-head reveal-item" style="margin-top: 2.5rem;">
-          <h3 class="faq-heading">PhoneCam vs. Microsoft Phone Link</h3>
-          <p class="section-sub">
-            Where Windows 11's built-in Phone Link is simpler, and where PhoneCam's offline studio pipeline pulls ahead.
-          </p>
-        </div>
-
-        <div class="table-scroll reveal-item">
-          <table class="compare-table">
-            <thead>
-              <tr>
-                <th scope="col">Dimension</th>
-                <th scope="col" class="col-phonecam">PhoneCam</th>
-                <th scope="col">Microsoft Phone Link</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <th scope="row">Native Windows Continuity</th>
-                <td class="col-phonecam">Webcam &amp; audio only (no SMS, calls, or notifications)</td>
-                <td><strong>Built-in SMS, calls, notifications, photo sync, and Win11 camera bridge</strong></td>
-              </tr>
-              <tr>
-                <th scope="row">Driver &amp; Store Trust</th>
-                <td class="col-phonecam">Open-source user-mode DirectShow (Win10) &amp; Media Foundation (Win11) DLLs</td>
-                <td><strong>Signed Microsoft Store app; zero extra driver install</strong> on supported phones</td>
-              </tr>
-              <tr>
-                <th scope="row">Account &amp; Offline Privacy</th>
-                <td class="col-phonecam"><strong>100% open source, offline-first, TLS 1.3 over USB/LAN, zero telemetry</strong></td>
-                <td>Requires Microsoft account and cloud services; no air-gapped mode</td>
-              </tr>
-              <tr>
-                <th scope="row">Pro Camera2 &amp; Studio Effects</th>
-                <td class="col-phonecam"><strong>Manual WB, EV, Focus, 60 fps unlock, 3D .cube LUTs, Auto-Frame, Virtual Background, 2D overlays, Hand Gestures</strong></td>
-                <td>Basic auto-exposure stream; no manual Camera2, LUTs, or vision effects</td>
-              </tr>
-              <tr>
-                <th scope="row">OS &amp; Device Compatibility</th>
-                <td class="col-phonecam"><strong>Windows 10 (1809+) &amp; Windows 11; any Android 8.0+ phone</strong></td>
-                <td>Camera bridge limited to Windows 11 + supported Link to Windows builds</td>
-              </tr>
-              <tr>
-                <th scope="row">Decode &amp; Audio Routing</th>
-                <td class="col-phonecam"><code>openh264</code> CPU decode (Eco Preview available); 48 kHz PCM + WinMM <code>waveOut</code> (uses VB-Cable for virtual mic)</td>
-                <td>OS-managed video bridge and system call audio integration</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="faq-block reveal-item" id="faq">
-          <h3 class="faq-heading">Technical questions</h3>
-          <div class="faq-list">
-            <details class="faq-item" open>
-              <summary>Does PhoneCam work on Windows 10, or only Windows 11?</summary>
-              <p>
-                Both. On Windows 11 (22H2+), <code>phonecam-vcam-register.exe</code> registers the open-source Media Foundation virtual camera (<code>PhoneCamVirtualCamera.dll</code>). On Windows 10 (1809+), it registers the open-source user-mode DirectShow camera (<code>PhoneCamDirectShowCam.dll</code>) with zero kernel drivers.
-              </p>
-            </details>
-
-            <details class="faq-item">
-              <summary>How do wireless QR pairing and USB ADB reverse differ?</summary>
-              <p>
-                Both use the same TCP port <code>48721</code> protocol and <code>HMAC-SHA256</code> auth. Over Wi-Fi, PhoneCam listens on UDP <code>48720</code> and displays a single-use QR token (5-minute lifetime). Over USB, PhoneCam runs <code>adb reverse tcp:48721 tcp:48721</code> so your phone dials <code>127.0.0.1:48721</code> without Wi-Fi jitter.
-              </p>
-            </details>
-
-            <details class="faq-item">
-              <summary>How do I use my phone's mic in Zoom, Discord, or OBS?</summary>
-              <p>
-                PhoneCam streams uncompressed 48 kHz or 16 kHz PCM audio and routes via WinMM <code>waveOut</code>. Install VB-Audio Virtual Cable, pick <code>CABLE Input</code> in PhoneCam's Output tab, and choose <code>CABLE Output</code> as your microphone in OBS, Zoom, or Discord.
-              </p>
-            </details>
-
-            <details class="faq-item">
-              <summary>Does PhoneCam use hardware H.264 decode or transparent backgrounds?</summary>
-              <p>
-                H.264 decoding runs on CPU via <code>openh264</code>, and the Windows Virtual Camera outputs opaque NV12 frames without an alpha channel. Use Green Key mode for chroma keying in OBS. On slower PCs, switch AI compute to Built-in CPU or ONNX CPU and enable Eco Preview.
-              </p>
-            </details>
-
-            <details class="faq-item">
-              <summary>Does PhoneCam send video, audio, or telemetry to any server?</summary>
-              <p>
-                Never. Decoding, color grading, auto-framing, virtual backgrounds, and virtual camera streaming stay on your PC and phone. The GitHub update check only connects to <code>api.github.com</code> when you click Check for Updates.
-              </p>
-            </details>
-          </div>
-        </div>
       </div>
     </section>
 
-    <!-- SETUP WALKTHROUGH (Timeline Rail layout, distinct from feature cards) -->
-    <section class="section" id="usage">
+    <section class="section" id="setup">
       <div class="container">
-        <div class="section-head reveal-item">
-          <h2 class="section-title">Setup in five minutes</h2>
-          <p class="section-sub">
-            From download to live video in OBS, Zoom, or Discord over USB or Wi-Fi.
-          </p>
+        <div class="section-header">
+          <h2 class="section-title">Three steps to live video.</h2>
         </div>
 
-        <ol class="setup-timeline reveal-item">
-          <li class="setup-step">
-            <span class="setup-num mono">01</span>
-            <div class="setup-body">
-              <h3>Install on Windows</h3>
-              <p>
-                Run the Windows installer from the Download section below. It installs <code>phonecam.exe</code>, the Windows 10/11 virtual camera DLLs, and <code>adb.exe</code>, and registers <code>PhoneCam Camera</code> for you. Portable ZIP users: run <code>phonecam-vcam-register.exe --register</code> as Administrator once.
-              </p>
-            </div>
-          </li>
-
-          <li class="setup-step">
-            <span class="setup-num mono">02</span>
-            <div class="setup-body">
-              <h3>Pair your phone</h3>
-              <p>
-                Install <code>PhoneCam.apk</code> on Android 8.0+ from GitHub Releases. Scan the desktop QR code in the app and approve on your PC. Each QR code works once and binds your PC's TLS 1.3 certificate fingerprint.
-              </p>
-            </div>
-          </li>
-
-          <li class="setup-step">
-            <span class="setup-num mono">03</span>
-            <div class="setup-body">
-              <h3>Connect by USB or Wi-Fi</h3>
-              <p>
-                For USB, enable USB debugging and plug in a data cable; PhoneCam sets up <code>adb reverse</code> automatically. For Wi-Fi, keep both devices on the same network. Both transports share the encrypted TCP <code>48721</code> link.
-              </p>
-            </div>
-          </li>
-
-          <li class="setup-step">
-            <span class="setup-num mono">04</span>
-            <div class="setup-body">
-              <h3>Pick PhoneCam Camera in your app</h3>
-              <p>
-                Open OBS Studio, Zoom, Discord, Teams, or Google Meet and select <code>PhoneCam Camera</code>. If a running app does not list it right away, restart that app so it rescans cameras.
-              </p>
-            </div>
-          </li>
-
-          <li class="setup-step">
-            <span class="setup-num mono">05</span>
-            <div class="setup-body">
-              <h3>Tune look and lens</h3>
-              <p>
-                In the Camera tab, set resolution and frame rate independently, switch lenses (<code>0.5x</code>, <code>1.0x</code>, <code>3.0x</code>, <code>Front</code>), and adjust exposure, white balance, focus, or 3D <code>.cube</code> LUTs without dropping the call.
-              </p>
-            </div>
-          </li>
-        </ol>
-      </div>
-    </section>
-
-    <!-- DEVELOPMENT (2-Column Terminal + Env Reference, distinct from feature cards & timeline) -->
-    <section class="section section-alt" id="development">
-      <div class="container">
-        <div class="section-head reveal-item">
-          <h2 class="section-title">Build from source</h2>
-          <p class="section-sub">
-            Requires Rust 1.85+ (MSVC on Windows). Android builds require JDK 17 and Android SDK/NDK.
-          </p>
-        </div>
-
-        <div class="dev-workbench reveal-item">
-          <div class="dev-commands-panel">
-            <div class="dev-cmd-group">
-              <h3>Desktop (Rust + GPUI)</h3>
-              <ul class="guide-commands">
-                <li><code>cargo run -p phonecam-app</code></li>
-                <li><code>cargo build --release -p phonecam-app</code></li>
-              </ul>
-            </div>
-
-            <div class="dev-cmd-group">
-              <h3>Test Suites</h3>
-              <ul class="guide-commands">
-                <li><code>cargo test --workspace</code></li>
-                <li><code>ctest --test-dir target/vcam-build -C Release --output-on-failure</code></li>
-                <li><code>cd apps\android &amp;&amp; .\gradlew.bat test lint</code></li>
-              </ul>
-            </div>
-
-            <div class="dev-cmd-group">
-              <h3>Android JNI &amp; APK</h3>
-              <ul class="guide-commands">
-                <li><code>.\scripts\build-android-core.ps1</code></li>
-                <li><code>cd apps\android &amp;&amp; .\gradlew.bat assembleRelease</code></li>
-              </ul>
-            </div>
-          </div>
-
-          <div class="dev-env-panel">
-            <h3>Environment overrides</h3>
-            <dl class="env-list">
-              <div class="env-row">
-                <dt><code>PHONECAM_PORT</code></dt>
-                <dd>Override the TCP service port (default <code>48721</code>).</dd>
-              </div>
-              <div class="env-row">
-                <dt><code>ANDROID_SERIAL</code></dt>
-                <dd>Target Android device serial for ADB when multiple phones are attached.</dd>
-              </div>
-              <div class="env-row">
-                <dt><code>PHONECAM_ADB_PATH</code></dt>
-                <dd>Custom <code>adb.exe</code> path; falls back to <code>dist/unpacked/adb.exe</code>, <code>PATH</code>, or SDK folders.</dd>
-              </div>
-            </dl>
-            <p class="guide-note">
-              Repository docs: <code>docs/architecture.md</code>, <code>docs/benchmarks.md</code>, <code>SECURITY.md</code>, <code>CONTRIBUTING.md</code>
-            </p>
-          </div>
+        <div class="grid-3">
+          <article class="card">
+            <div class="step-num">1</div>
+            <h3 class="card-title">Install Desktop App</h3>
+            <p class="card-body">Run <code>PhoneCam-Setup-&lt;version&gt;.exe</code> on Windows 10 (1809+) or Windows 11. It registers the virtual camera automatically.</p>
+          </article>
+          <article class="card">
+            <div class="step-num">2</div>
+            <h3 class="card-title">Install Android App</h3>
+            <p class="card-body">Install <code>PhoneCam.apk</code> (Android 8.0+) via Obtainium, GitHub Releases, or the one-click USB installer inside PhoneCam.</p>
+          </article>
+          <article class="card">
+            <div class="step-num">3</div>
+            <h3 class="card-title">Connect &amp; Select Camera</h3>
+            <p class="card-body">Plug in USB or scan the QR code over Wi-Fi, then choose <strong>PhoneCam Camera</strong> in OBS, Zoom, Discord, or Teams.</p>
+          </article>
         </div>
       </div>
     </section>
 
-    <!-- DOWNLOAD & LIVE GITHUB RELEASE -->
     <section class="section" id="download">
       <div class="container">
-        <div class="download-card reveal-item">
-          <div class="download-card-head">
-            <div>
-              <h2 class="section-title">Download PhoneCam</h2>
-              <p class="section-sub">
-                Windows 10 (1809+) &amp; Windows 11 (22H2+) x64, Android 8.0+ (API 26+), and Linux <code>v4l2loopback</code> source builds.
-              </p>
-            </div>
-            <div class="release-status-wrap">
-              <span class="mono release-tag-pill" id="dl-release-tag">v1.6.1</span>
-              <button type="button" class="btn-outline-sm" id="dl-refresh-btn">Refresh Release</button>
-            </div>
-          </div>
+        <div class="section-header">
+          <div class="section-kicker">Download</div>
+          <h2 class="section-title">Get PhoneCam <span class="mono" id="download-version-text">v1.6.4</span></h2>
+          <p class="section-subtitle">
+            Dual-licensed under MIT and Apache-2.0. Windows builds are currently unsigned on GitHub Releases and verified via SHA256SUMS.txt.
+          </p>
+        </div>
 
-          <!-- Dynamic release state container (Loading / Loaded / Error-Fallback) -->
-          <div id="release-state-panel" class="release-state-panel" aria-live="polite">
-            <div class="release-loading" id="release-loading">
-              <span class="mono">Fetching latest release assets and changelog from GitHub API...</span>
+        <div class="grid-3">
+          <article class="card">
+            <h3 class="card-title">Windows 10 &amp; 11 (x64)</h3>
+            <p class="card-body" style="margin-bottom: 16px;">Includes native Rust + GPUI desktop app, Win10/11 user-mode virtual cameras, and ADB.</p>
+            <div class="hero-ctas" style="margin-bottom: 0;">
+              <a class="btn btn-primary btn-sm" id="dl-win-exe" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-Setup-1.6.4.exe" download>Installer (.exe)</a>
+              <a class="btn btn-secondary btn-sm" id="dl-win-zip" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-v1.6.4-windows-x64.zip" download>Portable (.zip)</a>
             </div>
+          </article>
 
-            <div class="release-assets-grid" id="release-assets-grid">
-              <a class="asset-download-btn is-primary" id="dl-win-installer" href="https://github.com/primahagantha/phonecam/releases/latest">
-                <div>
-                  <strong>Windows Installer (.exe)</strong>
-                  <span class="mono asset-sub" id="dl-win-installer-meta">PhoneCam-Setup.exe · Auto-registers Win10/11 VCam</span>
-                </div>
-                <span class="mono asset-action">Download</span>
-              </a>
-
-              <a class="asset-download-btn" id="dl-win-zip" href="https://github.com/primahagantha/phonecam/releases/latest">
-                <div>
-                  <strong>Windows Portable (.zip)</strong>
-                  <span class="mono asset-sub" id="dl-win-zip-meta">phonecam.exe + DirectShow/MF DLLs + ADB</span>
-                </div>
-                <span class="mono asset-action">Download</span>
-              </a>
-
-              <a class="asset-download-btn" id="dl-android-apk" href="https://github.com/primahagantha/phonecam/releases/latest">
-                <div>
-                  <strong>Android Companion (.apk)</strong>
-                  <span class="mono asset-sub" id="dl-android-apk-meta">PhoneCam.apk · Android 8.0+ (API 26+)</span>
-                </div>
-                <span class="mono asset-action">Download</span>
-              </a>
+          <article class="card">
+            <h3 class="card-title">Android 8.0+ (API 26+)</h3>
+            <p class="card-body" style="margin-bottom: 16px;">Camera2 companion app with manual Pro controls, 60fps unlock, and OLED blackout.</p>
+            <div class="hero-ctas" style="margin-bottom: 0;">
+              <a class="btn btn-primary btn-sm" id="dl-android-apk" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam.apk" download>Universal APK</a>
+              <a class="btn btn-secondary btn-sm" href="https://github.com/primahagantha/phonecam/blob/master/packaging/obtainium.json" target="_blank" rel="noopener noreferrer">Obtainium</a>
             </div>
+          </article>
 
-            <div class="release-notes-box" id="release-notes-box">
-              <div class="release-notes-head">
-                <strong id="release-notes-title">Release v1.6.1 Highlights</strong>
-                <span class="mono" id="release-notes-date">Latest GitHub Release</span>
-              </div>
-              <ul class="release-notes-list" id="release-notes-list">
-                <li>Virtual background modes (Blur, Studio Dark, Green Key, custom Image) with a solid privacy slate fallback when background cutout fails, plus 2D face overlays and Studio Vignette.</li>
-                <li>Custom hand gesture calibration, multi-person group framing, and an ONNX Runtime crash fix.</li>
-                <li>Low-end PC options: selectable AI CPU/GPU modes, 15/30 fps AI caps, and Eco Preview that keeps the virtual camera at full resolution.</li>
-              </ul>
+          <article class="card">
+            <h3 class="card-title">Linux (Experimental)</h3>
+            <p class="card-body" style="margin-bottom: 16px;">Tarball build with v4l2loopback virtual camera support. See Docs for setup notes.</p>
+            <div class="hero-ctas" style="margin-bottom: 0;">
+              <a class="btn btn-secondary btn-sm" id="dl-linux-tar" href="https://github.com/primahagantha/phonecam/releases/latest" target="_blank" rel="noopener noreferrer">Linux Releases</a>
+              <a class="btn btn-secondary btn-sm" href="docs.html#getting-started">Setup Guide</a>
             </div>
-          </div>
+          </article>
         </div>
       </div>
     </section>
   </main>
 
-  <footer class="site-footer" aria-label="Footer">
+  <footer class="site-footer">
     <div class="container footer-inner">
-      <div class="footer-brand">
-        <img src="assets/logo.svg" alt="" width="24" height="24" />
-        <span>PhoneCam</span>
-        <span class="footer-license mono">MIT OR Apache-2.0</span>
-      </div>
-      <nav class="footer-links" aria-label="Footer links">
+      <div>PhoneCam · Open-Source Android Webcam · MIT / Apache-2.0</div>
+      <div class="footer-links">
+        <a href="docs.html">Documentation</a>
         <a href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://github.com/primahagantha/phonecam/releases" target="_blank" rel="noopener noreferrer">Releases</a>
-        <a href="https://github.com/primahagantha/phonecam/blob/master/docs/architecture.md" target="_blank" rel="noopener noreferrer">Architecture Docs</a>
-        <a href="https://github.com/primahagantha/phonecam/blob/master/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
-      </nav>
+      </div>
     </div>
   </footer>
 </body>

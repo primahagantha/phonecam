@@ -2,9 +2,10 @@
 ; Modern UI 2
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "LogicLib.nsh"
 
 Name "PhoneCam"
-OutFile "..\dist\installer\PhoneCam-Setup-1.6.3.exe"
+OutFile "..\dist\installer\PhoneCam-Setup-1.6.4.exe"
 InstallDir "$PROGRAMFILES64\PhoneCam"
 InstallDirRegKey HKLM "Software\PhoneCam" "Install_Dir"
 RequestExecutionLevel admin
@@ -29,12 +30,13 @@ RequestExecutionLevel admin
 
 Section "PhoneCam Core (required)" SecCore
   SectionIn RO
+  SetRegView 64
 
   ; Kill any running phonecam instances before installing
   DetailPrint "Checking for running instances..."
   nsExec::Exec 'taskkill /F /IM phonecam.exe'
 
-  ; Remove any pre-v1.6.1 shared-memory file/ACL so --register recreates it with IU:(GRGW) and OW:(GA)
+  ; Remove any pre-v1.6.4 shared-memory file/ACL so --register recreates it with tightened ACLs (no AU read)
   Delete "$COMMONPROGRAMDATA\PhoneCam\framebuffer-v2.bin"
 
   SetOutPath "$INSTDIR"
@@ -58,6 +60,10 @@ Section "PhoneCam Core (required)" SecCore
   ; Register Virtual Camera (auto-selects Media Foundation on Win11, DirectShow on Win10 1809+)
   DetailPrint "Registering PhoneCam virtual camera..."
   nsExec::ExecToLog '"$INSTDIR\phonecam-vcam-register.exe" --register'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "Warning: virtual camera registration exited with code $0. You can retry with phonecam-vcam-register.exe --register."
+  ${EndIf}
 
   ; Configure Windows Defender Firewall rules for Wi-Fi pairing & streaming
   DetailPrint "Configuring Windows Defender Firewall rules..."
@@ -71,7 +77,7 @@ Section "PhoneCam Core (required)" SecCore
 
   ; Write uninstaller and Add/Remove Programs entry
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayName" "PhoneCam"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayVersion" "1.6.3"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayVersion" "1.6.4"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "Publisher" "PhoneCam"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "UninstallString" '"$INSTDIR\uninstall.exe"'
@@ -88,6 +94,7 @@ Section "PhoneCam Core (required)" SecCore
 SectionEnd
 
 Section "Uninstall"
+  SetRegView 64
   ; Stop running phonecam
   nsExec::Exec 'taskkill /F /IM phonecam.exe'
 
@@ -106,15 +113,16 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\PhoneCam\Uninstall PhoneCam.lnk"
   RMDir "$SMPROGRAMS\PhoneCam"
 
-  ; Remove optional local AI vision models & ONNX Runtime
+  ; Remove optional local AI vision models, checksum sidecars & ONNX Runtime
   Delete "$INSTDIR\models\*.onnx"
+  Delete "$INSTDIR\models\*.sha256"
   Delete "$INSTDIR\models\onnxruntime*.dll"
-  RMDir "$INSTDIR\models"
+  RMDir /r "$INSTDIR\models"
 
   ; Remove shared-memory framebus backing file & ProgramData directory
-  DetailPrint "Cleaning C:\ProgramData\PhoneCam framebus..."
-  Delete "C:\ProgramData\PhoneCam\framebuffer-v2.bin"
-  RMDir /r "C:\ProgramData\PhoneCam"
+  DetailPrint "Cleaning $COMMONPROGRAMDATA\PhoneCam framebus..."
+  Delete "$COMMONPROGRAMDATA\PhoneCam\framebuffer-v2.bin"
+  RMDir /r "$COMMONPROGRAMDATA\PhoneCam"
 
   ; Remove installed files
   Delete "$INSTDIR\phonecam.exe"

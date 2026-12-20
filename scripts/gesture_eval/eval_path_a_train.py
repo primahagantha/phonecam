@@ -13,6 +13,8 @@ Tests:
 
 import argparse
 import json
+import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -23,9 +25,12 @@ CLASSES_ALL6 = ["open_palm", "peace_v", "index_point", "shaka_call", "pinch_ok",
 CLASSES_CORE3 = ["open_palm", "peace_v", "shaka_call"]
 ALL_LABELS = ["none"] + CLASSES_ALL6
 
-DEFAULT_DATA = (
-    r"C:\Users\Prima\.gemini\antigravity\brain\7811c813-472c-4f0b-81db-47ca7fcfb20d"
-    r"\scratch\gesture_eval_data\dataset"
+DEFAULT_DATA = os.path.join(
+    os.environ.get(
+        "PHONECAM_GESTURE_DATA_DIR",
+        os.path.join(tempfile.gettempdir(), "phonecam-gesture-eval"),
+    ),
+    "dataset",
 )
 YUNET_PATH = r"C:\Program Files\PhoneCam\models\yunet.onnx"
 

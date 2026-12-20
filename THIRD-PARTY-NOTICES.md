@@ -11,6 +11,7 @@ PhoneCam builds upon or redistributes the third-party software, libraries, tools
 ### Cisco OpenH264 (`openh264` / `openh264-sys2` v0.9.9)
 - **Usage**: In-process software H.264 Annex-B video decoding (`crates/phonecam-media`). Compiled from upstream C++ source at build time (`OpenH264API::from_source()`).
 - **License**: **BSD-2-Clause License**
+- **Patent Notice**: Cisco's H.264 patent license grant covers only prebuilt OpenH264 binaries distributed directly by Cisco Systems, Inc. Self-compiled builds (`from_source()`) are governed strictly by the BSD-2-Clause license; commercial redistributors should review applicable H.264 patent obligations independently.
 - **Upstream**: https://github.com/cisco/openh264
 
 ### Android SDK Platform-Tools (`adb.exe`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`)

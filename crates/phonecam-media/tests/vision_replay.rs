@@ -385,6 +385,7 @@ fn gate5_staged_hand_models_and_keypoint_pipeline_smoke() {
         img_aspect: 16.0 / 9.0,
         lm_world: world,
         confidence: 0.9,
+        handedness: 0.5,
     };
     let feats = extract_keypoint_features(&kp).expect("valid palm scale");
     let probs = compute_keypoint_mlp_probs(&feats);

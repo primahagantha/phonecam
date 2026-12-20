@@ -75,8 +75,8 @@ bool TestFrameReaderSeqlockAndSddl() {
     FrameWriter writer;
     CHECK(writer.Open(path, kWidth, kHeight));
 
-    // Verify SDDL gives Authenticated Users (AU) read-only (GR/FR), not write (GW/FW),
-    // and grants Interactive Users (IU) read+write (GRGW) without GENERIC_ALL.
+    // Verify SDDL excludes Authenticated Users (AU) to prevent cross-user eavesdropping,
+    // and grants Interactive Users (IU) and LocalService (LS) read+write (GRGW) without GENERIC_ALL.
     PSECURITY_DESCRIPTOR sd = nullptr;
     PACL dacl = nullptr;
     const DWORD secErr = GetNamedSecurityInfoW(
@@ -89,10 +89,14 @@ bool TestFrameReaderSeqlockAndSddl() {
     BYTE iuSidBuf[SECURITY_MAX_SID_SIZE] = {0};
     DWORD iuSidLen = sizeof(iuSidBuf);
     CHECK(CreateWellKnownSid(WinInteractiveSid, nullptr, iuSidBuf, &iuSidLen));
+    BYTE lsSidBuf[SECURITY_MAX_SID_SIZE] = {0};
+    DWORD lsSidLen = sizeof(lsSidBuf);
+    CHECK(CreateWellKnownSid(WinLocalServiceSid, nullptr, lsSidBuf, &lsSidLen));
     ACL_SIZE_INFORMATION aclInfo{};
     CHECK(GetAclInformation(dacl, &aclInfo, sizeof(aclInfo), AclSizeInformation));
     bool foundAuAce = false;
     bool foundIuAce = false;
+    bool foundLsAce = false;
     for (DWORD i = 0; i < aclInfo.AceCount; ++i) {
       LPVOID aceRaw = nullptr;
       if (GetAce(dacl, i, &aceRaw)) {
@@ -101,10 +105,12 @@ bool TestFrameReaderSeqlockAndSddl() {
           auto* allowed = static_cast<PACCESS_ALLOWED_ACE>(aceRaw);
           if (EqualSid(&allowed->SidStart, auSidBuf)) {
             foundAuAce = true;
-            CHECK((allowed->Mask & FILE_GENERIC_READ) == FILE_GENERIC_READ);
-            CHECK((allowed->Mask & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL)) == 0);
           } else if (EqualSid(&allowed->SidStart, iuSidBuf)) {
             foundIuAce = true;
+            CHECK((allowed->Mask & (FILE_GENERIC_READ | FILE_GENERIC_WRITE)) ==
+                  (FILE_GENERIC_READ | FILE_GENERIC_WRITE));
+          } else if (EqualSid(&allowed->SidStart, lsSidBuf)) {
+            foundLsAce = true;
             CHECK((allowed->Mask & (FILE_GENERIC_READ | FILE_GENERIC_WRITE)) ==
                   (FILE_GENERIC_READ | FILE_GENERIC_WRITE));
           }
@@ -112,8 +118,9 @@ bool TestFrameReaderSeqlockAndSddl() {
       }
     }
     LocalFree(sd);
-    CHECK(foundAuAce);
+    CHECK(!foundAuAce);
     CHECK(foundIuAce);
+    CHECK(foundLsAce);
 
     std::vector<uint8_t> payload(nv12Bytes);
     for (size_t i = 0; i < payload.size(); ++i) {
@@ -237,12 +244,167 @@ bool TestStalenessFallback3000Ms() {
   return true;
 }
 
+bool TestWriterReopenPreservesSeqAndMetadata() {
+  const std::wstring path = MakeTempShmPath() + L".reopen";
+  DeleteFileW(path.c_str());
+
+  const uint32_t cap1 = Nv12Size(64, 48);
+  std::vector<uint8_t> frame1(cap1, 0x33);
+
+  FrameWriter writer;
+  CHECK(writer.Open(path, 64, 48));
+  writer.SetTransform(true, 180);
+  writer.Publish(frame1.data(), frame1.size(), 10000ULL, FrameState::kLive);
+
+  FrameReader reader;
+  CHECK(reader.Open(path));
+  CHECK(writer.ReaderCount() == 1);
+  const FrameReader::Snapshot beforeReopen = reader.Peek();
+  CHECK(beforeReopen.frameIndex == 1);
+  CHECK(beforeReopen.mirror == true);
+  CHECK(beforeReopen.rotation == 180);
+
+  // Inspect raw seq before reopening.
+  HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  CHECK(f != INVALID_HANDLE_VALUE);
+  FrameHeader hdrBefore{};
+  DWORD readBytes = 0;
+  CHECK(ReadFile(f, &hdrBefore, sizeof(hdrBefore), &readBytes, nullptr));
+  CloseHandle(f);
+  CHECK(readBytes == sizeof(FrameHeader));
+  CHECK(hdrBefore.seq >= 2 && (hdrBefore.seq & 1u) == 0);
+
+  // Reopen at a different resolution: must NOT reset seq=0, readers, mirror, rotation, or frameIndex.
+  CHECK(writer.Open(path, 128, 96));
+  CHECK(writer.ReaderCount() == 1);
+
+  f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  CHECK(f != INVALID_HANDLE_VALUE);
+  FrameHeader hdrAfter{};
+  CHECK(ReadFile(f, &hdrAfter, sizeof(hdrAfter), &readBytes, nullptr));
+  CloseHandle(f);
+  CHECK(readBytes == sizeof(FrameHeader));
+  CHECK(hdrAfter.seq > hdrBefore.seq);
+  CHECK((hdrAfter.seq & 1u) == 0);
+  CHECK(hdrAfter.readers == 1);
+  CHECK(hdrAfter.mirror == 1);
+  CHECK(hdrAfter.rotation == 180);
+  CHECK(hdrAfter.frameIndex == 1);
+  CHECK(hdrAfter.width == 128);
+  CHECK(hdrAfter.height == 96);
+
+  reader.Close();
+  writer.Close();
+  DeleteFileW(path.c_str());
+  return true;
+}
+
+bool TestCorruptCapacityAndTruncatedHeader() {
+  // (c) <68B header file rejected by FrameReader::Open()
+  const std::wstring shortPath = MakeTempShmPath() + L".short";
+  DeleteFileW(shortPath.c_str());
+  {
+    HANDLE f = CreateFileW(shortPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    BYTE tiny[32] = {0};
+    DWORD written = 0;
+    CHECK(WriteFile(f, tiny, sizeof(tiny), &written, nullptr));
+    CloseHandle(f);
+    FrameReader r;
+    CHECK(!r.Open(shortPath));
+  }
+  DeleteFileW(shortPath.c_str());
+
+  // (b) corrupt capacity != Nv12Size(w, h) rejected without resizing/crashing
+  const std::wstring corruptPath = MakeTempShmPath() + L".corrupt";
+  DeleteFileW(corruptPath.c_str());
+  {
+    FrameWriter writer;
+    CHECK(writer.Open(corruptPath, 64, 48));
+    HANDLE f = CreateFileW(corruptPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    HANDLE map = CreateFileMappingW(f, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+    CHECK(map != nullptr);
+    auto* hdr = static_cast<FrameHeader*>(MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0));
+    CHECK(hdr != nullptr);
+    hdr->capacity = Nv12Size(64, 48) + 123;  // mismatch with 64x48
+    hdr->seq = 4;
+
+    FrameReader reader;
+    CHECK(reader.Open(corruptPath));
+    std::vector<uint8_t> out;
+    FrameReader::Snapshot snap{};
+    CHECK(!reader.Read(&out, &snap));
+    CHECK(out.empty());
+
+    reader.Close();
+    UnmapViewOfFile(hdr);
+    CloseHandle(map);
+    CloseHandle(f);
+  }
+  DeleteFileW(corruptPath.c_str());
+  return true;
+}
+
+bool TestOddSeqReturnsLastGood() {
+  const std::wstring path = MakeTempShmPath() + L".oddseq";
+  DeleteFileW(path.c_str());
+  {
+    const uint32_t cap = Nv12Size(64, 48);
+    std::vector<uint8_t> payload(cap, 0x55);
+    FrameWriter writer;
+    CHECK(writer.Open(path, 64, 48));
+    writer.Publish(payload.data(), payload.size(), 9999ULL, FrameState::kLive);
+
+    FrameReader reader;
+    CHECK(reader.Open(path));
+    std::vector<uint8_t> out;
+    FrameReader::Snapshot snap{};
+    CHECK(reader.Read(&out, &snap));
+    CHECK(out == payload);
+    CHECK(snap.ptsUs == 9999ULL);
+
+    // Force seq to odd (simulated writer mid-publish) and ensure Read() returns cached lastGood.
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    HANDLE map = CreateFileMappingW(f, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+    CHECK(map != nullptr);
+    auto* hdr = static_cast<FrameHeader*>(MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0));
+    CHECK(hdr != nullptr);
+    InterlockedIncrement(reinterpret_cast<volatile LONG*>(&hdr->seq));  // now odd
+    CHECK((hdr->seq & 1u) == 1u);
+
+    std::vector<uint8_t> out2;
+    FrameReader::Snapshot snap2{};
+    CHECK(reader.Read(&out2, &snap2));
+    CHECK(out2 == payload);
+    CHECK(snap2.ptsUs == 9999ULL);
+
+    reader.Close();
+    UnmapViewOfFile(hdr);
+    CloseHandle(map);
+    CloseHandle(f);
+  }
+  DeleteFileW(path.c_str());
+  return true;
+}
+
 }  // namespace
 
 int main() {
   if (!TestFrameHeaderLayout()) return 1;
   if (!TestFrameReaderSeqlockAndSddl()) return 1;
   if (!TestStalenessFallback3000Ms()) return 1;
+  if (!TestWriterReopenPreservesSeqAndMetadata()) return 1;
+  if (!TestCorruptCapacityAndTruncatedHeader()) return 1;
+  if (!TestOddSeqReturnsLastGood()) return 1;
   std::printf("All PhoneCam native tests passed.\n");
   return 0;
 }

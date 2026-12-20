@@ -20,7 +20,7 @@ class QrPayloadTest {
 
     private fun code(nameField: String = "", serverIdField: String = "") =
         """{"protocol":"phonecam","version":${Proto.VERSION},"host":"192.168.1.24","port":8765,""" +
-            """"token":"${"a".repeat(32)}"$nameField$serverIdField}"""
+            """"token":"${"a".repeat(32)}","tlsCertSha256":"${"f".repeat(64)}"$nameField$serverIdField}"""
 
     @Test
     fun `a code without a name is still a valid pairing code`() {

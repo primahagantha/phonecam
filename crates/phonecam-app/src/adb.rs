@@ -129,10 +129,12 @@ impl Adb {
             }
         }
 
-        if let Some(cwd) = current_dir {
-            bundled_candidates.push(cwd.join(ADB_EXE));
-            bundled_candidates.push(cwd.join("dist").join("unpacked").join(ADB_EXE));
-            bundled_candidates.push(cwd.join("platform-tools").join(ADB_EXE));
+        if std::env::var_os("PHONECAM_ALLOW_CWD_ADB").is_some_and(|v| v == "1") {
+            if let Some(cwd) = current_dir {
+                bundled_candidates.push(cwd.join(ADB_EXE));
+                bundled_candidates.push(cwd.join("dist").join("unpacked").join(ADB_EXE));
+                bundled_candidates.push(cwd.join("platform-tools").join(ADB_EXE));
+            }
         }
 
         #[cfg(windows)]
@@ -1875,12 +1877,15 @@ mod tests {
             dist_adb.canonicalize().unwrap()
         );
 
-        let found_from_workspace =
-            Adb::locate_in(None, Some(&root.0)).expect("locate from workspace current_dir");
-        assert_eq!(
-            found_from_workspace.path().canonicalize().unwrap(),
-            dist_adb.canonicalize().unwrap()
-        );
+        // CWD lookup is disabled by default (anti-hijack). It must NOT resolve to
+        // an arbitrary `cwd/dist/unpacked/adb.exe` unless PHONECAM_ALLOW_CWD_ADB=1.
+        if let Ok(found_from_workspace) = Adb::locate_in(None, Some(&root.0)) {
+            assert_ne!(
+                found_from_workspace.path().canonicalize().unwrap(),
+                dist_adb.canonicalize().unwrap(),
+                "CWD adb.exe must not be preferred without PHONECAM_ALLOW_CWD_ADB=1"
+            );
+        }
 
         // exe_dir itself stays highest priority over dist/unpacked.
         let exe_adb = target_release.join(ADB_EXE);

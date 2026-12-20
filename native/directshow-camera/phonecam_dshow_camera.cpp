@@ -1117,11 +1117,14 @@ void PhoneCamDShowPin::WorkerLoop() {
       const LONGLONG remaining = nextDue100ns - now;
       LONGLONG sleep100ns = 0;
       if (!forceTestPattern_ && shmOpened_ && frameReader_.HasNewFrame(lastDeliveredFrameIndex)) {
-        const LONGLONG minDue =
-            lastDeliveredLive
-                ? (lastDeliver100ns + (frameDur * 7LL) / 8LL)
-                : 0;
-        if (now >= minDue) break;
+        LONGLONG minDue = 0;
+        if (lastDeliveredLive) {
+          minDue = lastDeliver100ns + (frameDur * 7LL) / 8LL;
+        } else if (lastDeliver100ns > 0 &&
+                   frameReader_.Peek().state != phonecam::shm::FrameState::kLive) {
+          minDue = lastDeliver100ns + frameDur;
+        }
+        if (minDue == 0 || now >= minDue) break;
         const LONGLONG untilMin = minDue - now;
         sleep100ns = std::min(untilMin, remaining);
       } else {
@@ -1154,10 +1157,17 @@ void PhoneCamDShowPin::WorkerLoop() {
 
       if (shmOpened_) {
         phonecam::shm::FrameReader::Snapshot snap{};
-        if (frameReader_.Read(&shmBuffer_, &snap) &&
-            snap.state == phonecam::shm::FrameState::kLive &&
+        const bool readOk = frameReader_.Read(&shmBuffer_, &snap);
+        const bool stateLive =
+            readOk && snap.state == phonecam::shm::FrameState::kLive &&
             snap.width > 0 && snap.height > 0 &&
-            snap.width <= 7680u && snap.height <= 4320u) {
+            snap.width <= 7680u && snap.height <= 4320u;
+        if (readOk && !stateLive) {
+          // Track non-live/disconnected frame index so HasNewFrame() returns false
+          // on repeated disconnect reads instead of busy-spinning.
+          lastDeliveredFrameIndex = snap.frameIndex;
+        }
+        if (stateLive) {
           const uint64_t srcBytes = phonecam::shm::Nv12Size64(snap.width, snap.height);
           if (srcBytes > 0 && srcBytes <= shmBuffer_.size()) {
             // Only a genuinely new frame counts as live for the fail-safe

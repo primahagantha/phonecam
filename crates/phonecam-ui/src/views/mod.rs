@@ -380,6 +380,7 @@ pub fn modal_focus_ids(
             "prefs-auto-start-stream",
             "prefs-minimize-to-tray",
             "prefs-debug-console",
+            "prefs-preview-eco",
         ]);
     }
     None
@@ -1112,6 +1113,7 @@ mod tests {
                     "prefs-auto-start-stream",
                     "prefs-minimize-to-tray",
                     "prefs-debug-console",
+                    "prefs-preview-eco",
                 ]
                 .as_slice()
             )

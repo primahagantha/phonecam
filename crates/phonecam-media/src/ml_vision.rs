@@ -4,7 +4,7 @@
 //! `libonnxruntime.dylib`) with Windows DirectML GPU acceleration and CPU fallback for:
 //! - **YuNet Face Detection** (`yunet.onnx` / `face_detection_yunet_2023mar.onnx`, ~230 KB)
 //! - **MediaPipe Selfie Segmentation Landscape** (`selfie_segmenter.onnx` /
-//!   `selfie_segmenter_landscape.onnx`, ~250 KB, `256×144` person foreground alpha matte)
+//!   `selfie_segmenter_landscape.onnx`, ~454 KB, `256×144` person foreground alpha matte)
 //!
 //! When `onnxruntime.dll` or model files are absent (e.g. minimal install, CI, or unit tests),
 //! [`LocalVisionEngine`] initializes cleanly into [`MlBackendStatus::FastCpuFallback`] and falls
@@ -558,7 +558,12 @@ pub fn discover_model_file(explicit_dir: Option<&Path>, filenames: &[&str]) -> O
             dirs.push(exe_dir.join("models"));
         }
     }
-    dirs.push(PathBuf::from("dist/unpacked/models"));
+    if std::env::var("PHONECAM_ALLOW_CWD_ORT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        dirs.push(PathBuf::from("dist/unpacked/models"));
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -582,9 +587,13 @@ pub fn discover_model_file(explicit_dir: Option<&Path>, filenames: &[&str]) -> O
         }
         for name in filenames {
             let path = dir.join(name);
-            if path.is_file() {
-                return Some(path);
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
             }
+            return Some(path);
         }
     }
     None
@@ -713,6 +722,9 @@ struct YunetModel {
     input_h: usize,
     input_buf: Vec<f32>,
     score_threshold: f32,
+    raw_faces: Vec<YunetCandidate>,
+    kept_faces: Vec<YunetCandidate>,
+    rects_scratch: Vec<FaceRect>,
 }
 
 impl YunetModel {
@@ -726,6 +738,9 @@ impl YunetModel {
             input_h,
             input_buf,
             score_threshold: score_threshold.clamp(0.15, 0.95),
+            raw_faces: Vec::with_capacity(16),
+            kept_faces: Vec::with_capacity(8),
+            rects_scratch: Vec::with_capacity(8),
         }
     }
 
@@ -742,7 +757,8 @@ impl YunetModel {
         }
 
         // OpenCV YuNet expects NCHW `[1, 3, H, W]` in **BGR** channel order with raw `[0.0, 255.0]` values.
-        fill_nchw_bgr_255(
+        // Aspect-preserving letterbox + bilinear sampling prevents portrait-frame squashing.
+        let lb = fill_nchw_bgr_255(
             bgra,
             width,
             height,
@@ -758,7 +774,7 @@ impl YunetModel {
         .ok()?;
         let outputs = self.session.run(ort::inputs![tensor]).ok()?;
 
-        let mut raw_faces: Vec<YunetCandidate> = Vec::with_capacity(16);
+        self.raw_faces.clear();
 
         if outputs.len() >= 12 {
             // Standard OpenCV Zoo `face_detection_yunet_2023mar.onnx` layout:
@@ -810,7 +826,7 @@ impl YunetModel {
                         self.input_h,
                         stride,
                         self.score_threshold,
-                        &mut raw_faces,
+                        &mut self.raw_faces,
                     );
                 }
             }
@@ -841,7 +857,7 @@ impl YunetModel {
                                     } else {
                                         None
                                     };
-                                    raw_faces.push(YunetCandidate {
+                                    self.raw_faces.push(YunetCandidate {
                                         rect: FaceRect::new(x, y, w, h, score),
                                         landmarks,
                                     });
@@ -853,10 +869,47 @@ impl YunetModel {
             }
         }
 
-        let kept = nms_candidates(raw_faces, YUNET_NMS_IOU_THRESHOLD);
-        let rects: Vec<FaceRect> = kept.iter().map(|c| c.rect).collect();
-        let primary = select_primary_face(&rects, prev_face)?;
-        let landmarks = kept
+        // Un-letterbox candidate boxes & landmarks back into source normalized `[0, 1]` space.
+        let lb_x0 = lb.off_x as f32 / self.input_w as f32;
+        let lb_y0 = lb.off_y as f32 / self.input_h as f32;
+        let lb_sx = self.input_w as f32 / lb.w.max(1) as f32;
+        let lb_sy = self.input_h as f32 / lb.h.max(1) as f32;
+        for cand in &mut self.raw_faces {
+            let x = (cand.rect.x - lb_x0) * lb_sx;
+            let y = (cand.rect.y - lb_y0) * lb_sy;
+            let w = cand.rect.width * lb_sx;
+            let h = cand.rect.height * lb_sy;
+            cand.rect = FaceRect::new(x, y, w, h, cand.rect.confidence);
+            if let Some(ref mut pts) = cand.landmarks {
+                for pt in pts.iter_mut() {
+                    pt.0 = ((pt.0 - lb_x0) * lb_sx).clamp(0.0, 1.0);
+                    pt.1 = ((pt.1 - lb_y0) * lb_sy).clamp(0.0, 1.0);
+                }
+            }
+        }
+
+        self.raw_faces.sort_by(|a, b| {
+            b.rect
+                .confidence
+                .partial_cmp(&a.rect.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        self.kept_faces.clear();
+        for cand in self.raw_faces.iter().copied() {
+            if self
+                .kept_faces
+                .iter()
+                .all(|k| face_iou(k.rect, cand.rect) <= YUNET_NMS_IOU_THRESHOLD)
+            {
+                self.kept_faces.push(cand);
+            }
+        }
+        self.rects_scratch.clear();
+        self.rects_scratch
+            .extend(self.kept_faces.iter().map(|c| c.rect));
+        let primary = select_primary_face(&self.rects_scratch, prev_face)?;
+        let landmarks = self
+            .kept_faces
             .iter()
             .find(|c| {
                 (c.rect.x - primary.x).abs() < 1e-5
@@ -864,7 +917,7 @@ impl YunetModel {
                     && (c.rect.confidence - primary.confidence).abs() < 1e-5
             })
             .and_then(|c| c.landmarks);
-        let framed = keep_group_union_if_enabled(&rects, prev_face, group_framing)?;
+        let framed = keep_group_union_if_enabled(&self.rects_scratch, prev_face, group_framing)?;
         Some((framed, landmarks))
     }
 }
@@ -1006,6 +1059,8 @@ pub(crate) fn decode_yunet_stride_outputs(
     out.extend(cands.into_iter().map(|c| c.rect));
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn nms_candidates(
     mut candidates: Vec<YunetCandidate>,
     iou_threshold: f32,
@@ -1507,6 +1562,43 @@ pub(crate) fn decode_selfie_matte_tensor(dims: &[i64], data: &[f32], dst_matte: 
 /* Zero-Allocation Preprocessing & Upright Box-Downscale Helpers      */
 /* ------------------------------------------------------------------ */
 
+#[inline(always)]
+fn sample_bilinear_bgra(
+    bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
+    fx: f32,
+    fy: f32,
+) -> (f32, f32, f32) {
+    let x0 = fx.floor().clamp(0.0, (src_w - 1) as f32) as usize;
+    let y0 = fy.floor().clamp(0.0, (src_h - 1) as f32) as usize;
+    let x1 = (x0 + 1).min(src_w - 1);
+    let y1 = (y0 + 1).min(src_h - 1);
+    let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let wy = (fy - y0 as f32).clamp(0.0, 1.0);
+    let w00 = (1.0 - wx) * (1.0 - wy);
+    let w10 = wx * (1.0 - wy);
+    let w01 = (1.0 - wx) * wy;
+    let w11 = wx * wy;
+    let i00 = (y0 * src_w + x0) * 4;
+    let i10 = (y0 * src_w + x1) * 4;
+    let i01 = (y1 * src_w + x0) * 4;
+    let i11 = (y1 * src_w + x1) * 4;
+    let b = bgra[i00] as f32 * w00
+        + bgra[i10] as f32 * w10
+        + bgra[i01] as f32 * w01
+        + bgra[i11] as f32 * w11;
+    let g = bgra[i00 + 1] as f32 * w00
+        + bgra[i10 + 1] as f32 * w10
+        + bgra[i01 + 1] as f32 * w01
+        + bgra[i11 + 1] as f32 * w11;
+    let r = bgra[i00 + 2] as f32 * w00
+        + bgra[i10 + 2] as f32 * w10
+        + bgra[i01 + 2] as f32 * w01
+        + bgra[i11 + 2] as f32 * w11;
+    (b, g, r)
+}
+
 fn fill_nchw_bgr_255(
     bgra: &[u8],
     src_w: usize,
@@ -1514,27 +1606,31 @@ fn fill_nchw_bgr_255(
     dst_w: usize,
     dst_h: usize,
     out: &mut [f32],
-) {
+) -> LetterboxRect {
+    let rect = fit_letterbox(src_w, src_h, dst_w, dst_h);
     let plane = dst_w * dst_h;
-    if out.len() < plane * 3 {
-        return;
+    if out.len() < plane * 3 || src_w == 0 || src_h == 0 || rect.w == 0 || rect.h == 0 {
+        return rect;
     }
+    out[..plane * 3].fill(0.0);
     let (ch_b, rest) = out.split_at_mut(plane);
     let (ch_g, ch_r) = rest.split_at_mut(plane);
+    let sx_scale = src_w as f32 / rect.w as f32;
+    let sy_scale = src_h as f32 / rect.h as f32;
 
-    for dy in 0..dst_h {
-        let sy = (((dy * src_h) + (dst_h / 2)) / dst_h).min(src_h - 1);
-        let src_row = sy * src_w * 4;
-        let dst_row = dy * dst_w;
-        for dx in 0..dst_w {
-            let sx = (((dx * src_w) + (dst_w / 2)) / dst_w).min(src_w - 1);
-            let si = src_row + sx * 4;
+    for dy in 0..rect.h {
+        let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).max(0.0);
+        let dst_row = (rect.off_y + dy) * dst_w + rect.off_x;
+        for dx in 0..rect.w {
+            let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).max(0.0);
+            let (b, g, r) = sample_bilinear_bgra(bgra, src_w, src_h, fx, fy);
             let di = dst_row + dx;
-            ch_b[di] = bgra[si] as f32;
-            ch_g[di] = bgra[si + 1] as f32;
-            ch_r[di] = bgra[si + 2] as f32;
+            ch_b[di] = b;
+            ch_g[di] = g;
+            ch_r[di] = r;
         }
     }
+    rect
 }
 
 fn fill_nchw_rgb_01(
@@ -1549,25 +1645,25 @@ fn fill_nchw_rgb_01(
     if out.len() < plane * 3 || src_w == 0 || src_h == 0 {
         return;
     }
-    // Orientation-aware: letterbox the source into the model input instead of
-    // stretching (portrait frames keep their aspect; padding reads as background).
+    // Orientation-aware: letterbox + bilinear sample into the model input.
     let rect = fit_letterbox(src_w, src_h, dst_w, dst_h);
     out[..plane * 3].fill(0.0);
     let inv = 1.0f32 / 255.0;
     let (ch_r, rest) = out.split_at_mut(plane);
     let (ch_g, ch_b) = rest.split_at_mut(plane);
+    let sx_scale = src_w as f32 / rect.w.max(1) as f32;
+    let sy_scale = src_h as f32 / rect.h.max(1) as f32;
 
     for dy in 0..rect.h {
-        let sy = (((dy * src_h) + (rect.h / 2)) / rect.h).min(src_h - 1);
-        let src_row = sy * src_w * 4;
+        let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).max(0.0);
         let dst_row = (rect.off_y + dy) * dst_w + rect.off_x;
         for dx in 0..rect.w {
-            let sx = (((dx * src_w) + (rect.w / 2)) / rect.w).min(src_w - 1);
-            let si = src_row + sx * 4;
+            let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).max(0.0);
+            let (b, g, r) = sample_bilinear_bgra(bgra, src_w, src_h, fx, fy);
             let di = dst_row + dx;
-            ch_b[di] = bgra[si] as f32 * inv;
-            ch_g[di] = bgra[si + 1] as f32 * inv;
-            ch_r[di] = bgra[si + 2] as f32 * inv;
+            ch_b[di] = b * inv;
+            ch_g[di] = g * inv;
+            ch_r[di] = r * inv;
         }
     }
 }
@@ -1583,23 +1679,23 @@ fn fill_nhwc_rgb_01(
     if out.len() < dst_w * dst_h * 3 || src_w == 0 || src_h == 0 {
         return;
     }
-    // Orientation-aware: letterbox the source into the model input instead of
-    // stretching (portrait frames keep their aspect; padding reads as background).
+    // Orientation-aware: letterbox + bilinear sample into the model input.
     let rect = fit_letterbox(src_w, src_h, dst_w, dst_h);
     out[..dst_w * dst_h * 3].fill(0.0);
     let inv = 1.0f32 / 255.0;
+    let sx_scale = src_w as f32 / rect.w.max(1) as f32;
+    let sy_scale = src_h as f32 / rect.h.max(1) as f32;
 
     for dy in 0..rect.h {
-        let sy = (((dy * src_h) + (rect.h / 2)) / rect.h).min(src_h - 1);
-        let src_row = sy * src_w * 4;
+        let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).max(0.0);
         let dst_row = ((rect.off_y + dy) * dst_w + rect.off_x) * 3;
         for dx in 0..rect.w {
-            let sx = (((dx * src_w) + (rect.w / 2)) / rect.w).min(src_w - 1);
-            let si = src_row + sx * 4;
+            let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).max(0.0);
+            let (b, g, r) = sample_bilinear_bgra(bgra, src_w, src_h, fx, fy);
             let di = dst_row + dx * 3;
-            out[di] = bgra[si + 2] as f32 * inv;
-            out[di + 1] = bgra[si + 1] as f32 * inv;
-            out[di + 2] = bgra[si] as f32 * inv;
+            out[di] = r * inv;
+            out[di + 1] = g * inv;
+            out[di + 2] = b * inv;
         }
     }
 }
@@ -2036,12 +2132,23 @@ impl HandPoseModel {
             lm_world[k] = [world_data[b], world_data[b + 1], world_data[b + 2]];
         }
 
+        let handedness = outputs
+            .get("Identity_2")
+            .unwrap_or(&outputs[2])
+            .try_extract_tensor::<f32>()
+            .ok()
+            .and_then(|(_, d)| d.first().copied())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(0.5);
+
         Some(HandKeypoints {
             lm_crop,
             lm_img_norm,
             img_aspect: width as f32 * inv_h,
             lm_world,
             confidence,
+            handedness,
         })
     }
 }
@@ -2135,6 +2242,8 @@ pub struct LocalVisionEngine {
     tracked_palms: Vec<PalmDetection>,
     palm_scratch: Vec<PalmDetection>,
     hand_kp_scratch: Vec<HandKeypoints>,
+    /// Previous frame's 21 hand keypoints for jitter-suppressing EMA smoothing.
+    prev_hand_kps: Vec<HandKeypoints>,
     palm_refresh_countdown: u8,
     /// Pre-allocated upright scratch used by `detect_face_rotated` when YuNet is active.
     rotated_scratch: Vec<u8>,
@@ -2181,6 +2290,7 @@ impl LocalVisionEngine {
             tracked_palms: Vec::with_capacity(2),
             palm_scratch: Vec::with_capacity(2),
             hand_kp_scratch: Vec::with_capacity(2),
+            prev_hand_kps: Vec::with_capacity(2),
             palm_refresh_countdown: 0,
             rotated_scratch: vec![0u8; MAILBOX_MAX_BYTES],
             config: config.clone(),
@@ -2701,6 +2811,40 @@ impl LocalVisionEngine {
                 };
             } else {
                 self.palm_refresh_countdown = 0;
+            }
+
+            // Lightly smooth 21 hand keypoints with EMA (alpha = 0.65) to kill frame-to-frame
+            // jitter and stabilize 500 ms holds before MLP classification.
+            if !self.hand_kp_scratch.is_empty()
+                && self.prev_hand_kps.len() == self.hand_kp_scratch.len()
+            {
+                const KP_EMA_ALPHA: f32 = 0.65;
+                const KP_EMA_INV: f32 = 1.0 - KP_EMA_ALPHA;
+                for (cur, prev) in self
+                    .hand_kp_scratch
+                    .iter_mut()
+                    .zip(self.prev_hand_kps.iter_mut())
+                {
+                    // Jump guard: reset smoothing if the hand moved > 15% of frame width/height.
+                    let dx = cur.lm_img_norm[9][0] - prev.lm_img_norm[9][0];
+                    let dy = cur.lm_img_norm[9][1] - prev.lm_img_norm[9][1];
+                    if dx * dx + dy * dy <= 0.15 * 0.15 {
+                        for k in 0..21 {
+                            cur.lm_img_norm[k][0] = prev.lm_img_norm[k][0] * KP_EMA_INV
+                                + cur.lm_img_norm[k][0] * KP_EMA_ALPHA;
+                            cur.lm_img_norm[k][1] = prev.lm_img_norm[k][1] * KP_EMA_INV
+                                + cur.lm_img_norm[k][1] * KP_EMA_ALPHA;
+                            for c in 0..3 {
+                                cur.lm_world[k][c] = prev.lm_world[k][c] * KP_EMA_INV
+                                    + cur.lm_world[k][c] * KP_EMA_ALPHA;
+                            }
+                        }
+                    }
+                    *prev = *cur;
+                }
+            } else {
+                self.prev_hand_kps.clear();
+                self.prev_hand_kps.extend_from_slice(&self.hand_kp_scratch);
             }
 
             let event = self.gesture.detect_from_keypoints_dt(
@@ -3871,5 +4015,32 @@ mod tests {
         assert!((anchors[2015][0] - (11.5 / 12.0)).abs() < 1e-6);
         assert!((palm_iou([0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 10.0, 10.0]) - 1.0).abs() < 1e-6);
         assert!(palm_iou([0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]) < 1e-6);
+    }
+
+    #[test]
+    fn fill_nchw_bgr_255_letterboxes_portrait_without_squashing() {
+        // Portrait 18x32 frame filled with bright white into a 32x32 model input.
+        let (sw, sh) = (18usize, 32usize);
+        let (dw, dh) = (32usize, 32usize);
+        let mut bgra = vec![255u8; sw * sh * 4];
+        for px in bgra.chunks_exact_mut(4) {
+            px[0] = 100;
+            px[1] = 150;
+            px[2] = 200;
+            px[3] = 255;
+        }
+        let mut out = vec![-1.0f32; 3 * dw * dh];
+        let lb = fill_nchw_bgr_255(&bgra, sw, sh, dw, dh, &mut out);
+        assert_eq!(lb.w, 18);
+        assert_eq!(lb.h, 32);
+        assert_eq!(lb.off_x, 7);
+        assert_eq!(lb.off_y, 0);
+        // Left letterbox padding column must be zeroed.
+        assert_eq!(out[0], 0.0);
+        // Interior pixel must preserve BGR order.
+        let mid = 16 * dw + 16;
+        assert!((out[mid] - 100.0).abs() < 1e-2);
+        assert!((out[dw * dh + mid] - 150.0).abs() < 1e-2);
+        assert!((out[2 * dw * dh + mid] - 200.0).abs() < 1e-2);
     }
 }

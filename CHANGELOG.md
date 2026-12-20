@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.6.4] - 2026-12-20 — "Nice Score"
+
+### Security
+- **Framebus ACL & Reparse-Point Hardening (`phonecam-framebus`, `native/shared`, `scripts/installer.nsi`)**:
+  - Removed `AU` (Authenticated Users) read access from `BUFFER_SDDL` and `BUFFER_DIR_SDDL` across Rust and C++ so other local Windows accounts cannot read live webcam frames.
+  - Added `FILE_FLAG_OPEN_REPARSE_POINT`, reparse-point checks, RAII handle guards, and handle-based `SetKernelObjectSecurity` to prevent symlink/junction DACL overwrites during elevated registration.
+- **Protocol, Pairing, TLS & Log Redaction Hardening (`phonecam-protocol`, `phonecam-core`, `phonecam-app`, `apps/android`)**:
+  - Dropped the unused `"tls12"` feature from `rustls` in workspace `Cargo.toml` (TLS 1.3 only at both compile time and runtime).
+  - Removed `pairedDeviceIds` from serialized UDP `DesktopBeacon` payloads, enforced `tlsCertSha256` on `QrPayload::is_well_formed()`, and guarded `PairRequest` against unauthenticated nonce-poisoning DoS.
+  - Routed `DynamicConsoleWriter` through `protocol::redact()`, made hex redaction case-insensitive, guarded DPAPI `from_raw_parts` against null/empty buffers, disabled default CWD `adb.exe` and registrar lookups (gated behind `PHONECAM_ALLOW_CWD_ADB=1` / `PHONECAM_ALLOW_CWD_VCAM=1`), disabled `android:usesCleartextTraffic` in release manifest, and added SHA-256 re-verification in `scripts/fetch-ml-models.ps1`.
+- **Legal & Privacy Notices (`THIRD-PARTY-NOTICES.md`, `SECURITY.md`, `scripts/gesture_eval/`)**:
+  - Added OpenH264 source-build H.264 patent notice clarification, updated `SECURITY.md` SDDL and Android backup rules, and removed hardcoded personal paths from all 7 scripts under `scripts/gesture_eval/`.
+
+### Fixed
+- **Virtual Camera Disconnect Busy-Spin & Seqlock Compliance (`native/virtual-camera`, `native/directshow-camera`, `native/shared`)**:
+  - Fixed non-live/disconnect pacing busy-spin in both Media Foundation and DirectShow cameras by tracking delivered non-live frame indices and enforcing `frameDur` pacing.
+  - Updated C++ `FrameWriter::Open()` to keep `seq` odd on reopen without resetting `seq = 0`, `readers`, `mirror`, `rotation`, or `frameIndex`, added `mutex_` locking in `PHONECAM_SOURCE_ATTR_FWD`, broke the `Source <-> Stream` COM refcount cycle, serialized `VcamLog` writes, made `LastError()` `thread_local`, added `ComInitGuard` in `phonecam-vcam-register.exe`, and used `MFVirtualCameraAccess_AllUsers` when elevated.
+- **Desktop Runtime, Audio, UI & Accessibility (`phonecam-app`, `phonecam-ui`)**:
+  - Closed the audio socket on incomplete/corrupt `PCMA` frames instead of `continue;` desync, dropped the unused `state.lock()` held across Win32 syscalls and UDP sends in `broadcast_beacon()`, and narrowed `"not found"` error rewriting so local audio/file errors are no longer reported as Android app launch errors.
+  - Updated `DecoderFailed`/`DecoderUnsupported` copy to match single-decode reality, fixed the `ThumbsUp` HUD chip label (`Toggle zoom 1.0x / 2.0x`), and added `"prefs-preview-eco"` to the Preferences modal Tab focus trap.
+- **Android Lifecycle, Concurrency & JNI (`apps/android`, `phonecam-android-core`)**:
+  - Synchronized `DiscoveryClient` maps, bounded `ERROR_CAMERA_IN_USE` retries, serialized `CameraStreamService` teardown, added panic guards across JNI entry points, and tightened `scripts/installer.nsi` (`SetRegView 64`, exit-code checks, `$COMMONPROGRAMDATA`, `.sha256` cleanup) and `scripts/setup-linux.sh` (`0660`).
+
+### Added
+- **Protocol Foundations for Smart Face AF/AE & PLI Recovery (`phonecam-protocol`, `apps/android`)**:
+  - Added `DesktopToPhone::SetFocusRegion` (with `auto_ae` flag) and `DesktopToPhone::RequestKeyframe` wire messages on both Rust and Kotlin, wired with Android `CONTROL_AF_REGIONS`/`CONTROL_AE_REGIONS` and new unit tests (`ControlMessagesV164Test`, `DiscoveryRateLimiterTest`).
+- **Website & Visual Showcase Refresh (`assets/`, `website/`, `README.md`)**:
+  - Replaced legacy demo captures with studio-grade `assets/hero-showcase.png`, `assets/optics-compare.png`, and real measured SVG benchmark charts (`--release` data).
+
+---
+
 ## [1.6.2] - 2026-12-16 — Framebus ACL Fix, Hand Gesture Overhaul & UI Polish
 
 ### Fixed
