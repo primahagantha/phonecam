@@ -620,24 +620,39 @@ pre code {
 }
 
 /* Hero Download Split Button & Dropdown */
+[hidden] {
+  display: none !important;
+}
+
 .download-split {
   position: relative;
   display: inline-flex;
   align-items: stretch;
+  gap: 0;
+  border-radius: var(--radius-sm);
+  background: var(--accent-primary);
 }
 
-.download-split-main {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
+.download-split .download-split-main {
+  border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+  border: 0;
+  margin: 0;
   padding-right: 16px;
 }
 
-.download-split-toggle {
-  border-top-left-radius: 0;
-  border-bottom-left-radius: 0;
-  border-left: 1px solid rgba(255, 255, 255, 0.22);
+.download-split .download-split-toggle {
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  border: 0;
+  border-left: 1px solid rgba(255, 255, 255, 0.24);
+  margin: 0;
   padding: 0 11px;
   min-width: 40px;
+}
+
+.os-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .download-split-toggle[aria-expanded="true"] svg {
@@ -652,13 +667,13 @@ pre code {
   position: absolute;
   top: calc(100% + 8px);
   left: 0;
-  z-index: 200;
-  min-width: 280px;
-  max-width: min(340px, 90vw);
+  z-index: 500;
+  min-width: 310px;
+  max-width: min(360px, 92vw);
   background: var(--bg-surface-elevated);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.72);
   padding: 8px;
 }
 
@@ -669,12 +684,15 @@ pre code {
 }
 
 .download-menu-label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
   padding: 4px 10px;
   font-size: 0.72rem;
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .download-menu a {
@@ -703,6 +721,33 @@ pre code {
 
 .download-menu-footer a {
   color: var(--accent-cyan);
+}
+
+.hero-quick-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: -10px 0 22px;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+
+.hero-quick-links a {
+  color: var(--text-secondary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: rgba(154, 167, 184, 0.45);
+}
+
+.hero-quick-links a:hover,
+.hero-quick-links a:focus-visible {
+  color: var(--text-primary);
+  text-decoration-color: var(--accent-cyan);
+}
+
+.hero-quick-links .dot {
+  color: var(--text-muted);
 }
 
 @media (max-width: 960px) {
