@@ -324,27 +324,35 @@
         <div class="grid-3">
           <article class="card">
             <h3 class="card-title">Windows 10 &amp; 11 (x64)</h3>
-            <p class="card-body" style="margin-bottom: 16px;">Includes native Rust + GPUI desktop app, Win10/11 user-mode virtual cameras, and ADB.</p>
-            <div class="hero-ctas" style="margin-bottom: 0;">
-              <a class="btn btn-primary btn-sm" id="dl-win-exe" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-Setup-1.6.4.exe" download>Installer (.exe)</a>
-              <a class="btn btn-secondary btn-sm" id="dl-win-zip" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-v1.6.4-windows-x64.zip" download>Portable (.zip)</a>
+            <p class="card-body" style="margin-bottom: 16px;">Native Rust + GPUI desktop app, open-source Win11 Media Foundation and Win10 DirectShow virtual cameras, and ADB.</p>
+            <div class="hero-ctas" style="margin-bottom: 10px;">
+              <a class="btn btn-primary btn-sm" id="dl-win-exe" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-Setup-1.6.4.exe" download>Installer (.exe · 21.9 MB)</a>
+              <a class="btn btn-secondary btn-sm" id="dl-win-zip" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-v1.6.4-windows-x64.zip" download>Portable (.zip · 22.1 MB)</a>
             </div>
+            <p class="card-body" style="font-size: 0.85rem;">
+              <a id="dl-sha256" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/SHA256SUMS.txt" style="color: var(--accent-cyan); text-decoration: underline;">Verify SHA256SUMS.txt</a>
+            </p>
           </article>
 
           <article class="card">
             <h3 class="card-title">Android 8.0+ (API 26+)</h3>
-            <p class="card-body" style="margin-bottom: 16px;">Camera2 companion app with manual Pro controls, 60fps unlock, and OLED blackout.</p>
-            <div class="hero-ctas" style="margin-bottom: 0;">
-              <a class="btn btn-primary btn-sm" id="dl-android-apk" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam.apk" download>Universal APK</a>
+            <p class="card-body" style="margin-bottom: 16px;">Pick Universal for any phone, or choose your exact CPU architecture for a smaller APK.</p>
+            <div class="hero-ctas" style="margin-bottom: 10px;">
+              <a class="btn btn-primary btn-sm" id="dl-android-apk" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam.apk" download>Universal APK (3.8 MB)</a>
               <a class="btn btn-secondary btn-sm" href="https://github.com/primahagantha/phonecam/blob/master/packaging/obtainium.json" target="_blank" rel="noopener noreferrer">Obtainium</a>
+            </div>
+            <div class="hero-ctas" style="margin-bottom: 0; gap: 8px;">
+              <a class="btn btn-secondary btn-sm" id="dl-android-arm64" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-arm64-v8a.apk" download>arm64-v8a</a>
+              <a class="btn btn-secondary btn-sm" id="dl-android-armv7" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-armeabi-v7a.apk" download>armeabi-v7a</a>
+              <a class="btn btn-secondary btn-sm" id="dl-android-x86_64" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-x86_64.apk" download>x86_64</a>
             </div>
           </article>
 
           <article class="card">
             <h3 class="card-title">Linux (Experimental)</h3>
-            <p class="card-body" style="margin-bottom: 16px;">Tarball build with v4l2loopback virtual camera support. See Docs for setup notes.</p>
+            <p class="card-body" style="margin-bottom: 16px;">Tarball build with experimental <code>v4l2loopback</code> NV12 output. Audio output and tray parity are still in progress.</p>
             <div class="hero-ctas" style="margin-bottom: 0;">
-              <a class="btn btn-secondary btn-sm" id="dl-linux-tar" href="https://github.com/primahagantha/phonecam/releases/latest" target="_blank" rel="noopener noreferrer">Linux Releases</a>
+              <a class="btn btn-secondary btn-sm" id="dl-linux-tar" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-v1.6.4-linux-x64.tar.gz" download>Linux x64 (.tar.gz · 10.3 MB)</a>
               <a class="btn btn-secondary btn-sm" href="docs.html#getting-started">Setup Guide</a>
             </div>
           </article>

@@ -60,8 +60,12 @@ document.addEventListener("DOMContentLoaded", () => {
         setHref("hero-download-btn", (a) => a.name && a.name.endsWith(".exe"));
         setHref("dl-win-exe", (a) => a.name && a.name.endsWith(".exe"));
         setHref("dl-win-zip", (a) => a.name && a.name.endsWith("windows-x64.zip"));
-        setHref("dl-android-apk", (a) => a.name === "PhoneCam.apk");
+        setHref("dl-android-apk", (a) => a.name === "PhoneCam.apk" || a.name === "PhoneCam-universal.apk");
+        setHref("dl-android-arm64", (a) => a.name === "PhoneCam-arm64-v8a.apk");
+        setHref("dl-android-armv7", (a) => a.name === "PhoneCam-armeabi-v7a.apk");
+        setHref("dl-android-x86_64", (a) => a.name === "PhoneCam-x86_64.apk");
         setHref("dl-linux-tar", (a) => a.name && a.name.endsWith(".tar.gz"));
+        setHref("dl-sha256", (a) => a.name === "SHA256SUMS.txt");
       }
     })
     .catch(() => {
