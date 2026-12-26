@@ -1514,7 +1514,9 @@ pub(crate) fn decode_selfie_matte_tensor(dims: &[i64], data: &[f32], dst_matte: 
         | OutFormat::TwoChNhwc { h, w }
         | OutFormat::TwoChNchw { h, w } => (h, w),
     };
-    let plane = src_h * src_w;
+    let Some(plane) = src_h.checked_mul(src_w) else {
+        return false;
+    };
 
     let sample_prob = |sy: usize, sx: usize| -> f32 {
         let idx = sy * src_w + sx;
@@ -1554,11 +1556,12 @@ pub(crate) fn decode_selfie_matte_tensor(dims: &[i64], data: &[f32], dst_matte: 
         }
     };
 
-    let required = match fmt {
-        OutFormat::Single { .. } => plane,
-        OutFormat::TwoChNhwc { .. } | OutFormat::TwoChNchw { .. } => plane * 2,
+    let channels = if matches!(fmt, OutFormat::Single { .. }) {
+        1
+    } else {
+        2
     };
-    if data.len() < required {
+    if plane.checked_mul(channels) != Some(data.len()) || data.iter().any(|v| !v.is_finite()) {
         return false;
     }
 
@@ -4223,6 +4226,29 @@ mod tests {
         assert!((f.center_y - 0.50).abs() < 0.02);
         assert!((f.width - 0.20).abs() < 0.02);
         assert!((f.height - (80.0 / 192.0)).abs() < 0.02);
+    }
+
+    #[test]
+    fn selfie_matte_rejects_malformed_outputs_before_writing() {
+        let mut out = vec![17; MATTE_BYTES];
+        for bad in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+            assert!(!decode_selfie_matte_tensor(
+                &[1, 1, 2, 1],
+                &[0., bad],
+                &mut out
+            ));
+        }
+        assert!(!decode_selfie_matte_tensor(
+            &[1, i64::MAX, 32, 2],
+            &[0.; 32],
+            &mut out
+        ));
+        assert!(!decode_selfie_matte_tensor(
+            &[1, 2, 2, 1],
+            &[0.; 3],
+            &mut out
+        ));
+        assert!(out.iter().all(|&v| v == 17));
     }
 
     #[test]

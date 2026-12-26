@@ -3273,10 +3273,11 @@ impl Runtime {
                 });
                 let valid = snap_rot == rotation
                     && snap.source_size == (planes.width, planes.height)
-                    && snap
-                        .matte
-                        .as_ref()
-                        .is_some_and(|m| !m.as_slice().is_empty())
+                    && snap.matte.as_ref().is_some_and(|m| {
+                        m.width as usize == phonecam_media::MATTE_WIDTH
+                            && m.height as usize == phonecam_media::MATTE_HEIGHT
+                            && plausible_cutout(m.as_slice())
+                    })
                     && current;
                 let ready = scratch.matte_gate.accept(
                     std::time::Instant::now(),
@@ -8133,6 +8134,39 @@ fn verified_upgrade_never_retries_mismatch() {
     assert!(verified_upgrade(&path, Some(&hash), |_| Ok(())).is_ok());
 }
 
+// Strict mode requires evidence of both foreground and background. A saturated
+// mask or a narrow band of noise is not a trustworthy person cutout.
+fn plausible_cutout(mask: &[u8]) -> bool {
+    const MIN: usize = phonecam_media::MATTE_BYTES / 200;
+    if mask.len() != phonecam_media::MATTE_BYTES {
+        return false;
+    }
+    let (mut foreground, mut background) = (0, 0);
+    for &alpha in mask {
+        foreground += usize::from(alpha >= 192);
+        background += usize::from(alpha <= 63);
+        if foreground >= MIN && background >= MIN {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn matte_gate_rejects_uniform_uncertain_or_partial_masks() {
+    let mut mask = vec![255; phonecam_media::MATTE_BYTES];
+    assert!(!plausible_cutout(&mask));
+    mask[..10].fill(0);
+    assert!(!plausible_cutout(&mask));
+    mask[..1024].fill(0);
+    assert!(plausible_cutout(&mask));
+    assert!(!plausible_cutout(&mask[1..]));
+    mask.fill(128);
+    assert!(!plausible_cutout(&mask));
+    mask.fill(0);
+    assert!(!plausible_cutout(&mask));
+}
+
 #[derive(Default)]
 struct MatteGate {
     epoch: (u64, u64),
@@ -8166,6 +8200,10 @@ impl MatteGate {
             self.healthy = 0;
             self.epoch = epoch;
             self.last = 0;
+        }
+        if seq < self.last {
+            self.healthy = 0;
+            return false;
         }
         if self.last != seq {
             self.last = seq;
@@ -8202,4 +8240,7 @@ fn matte_gate_expires_and_requires_distinct_recovery() {
         );
     }
     assert!(!gate.accept(step(190), Some(step(190)), (1, 2), 6, true));
+    assert!(!gate.accept(step(200), Some(step(200)), (1, 2), 5, true));
+    assert!(!gate.accept(step(210), Some(step(210)), (1, 2), 7, true));
+    assert!(gate.accept(step(220), Some(step(220)), (1, 2), 8, true));
 }
