@@ -75,6 +75,15 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn(name, core)
             self.assertTrue((Path("assets") / name).read_bytes().startswith(b"BM"))
 
+    def test_no_example_or_mock_data_in_windows_payload(self):
+        from verify_windows_payload import reject_simulation
+        reject_simulation(["camwisp.exe"], b"MZ")
+        for file in ["examples/ui_only.exe", r"debug\UI_ONLY.exe", "vision_replay.exe"]:
+            with self.assertRaises(ValueError):
+                reject_simulation([file], b"MZ")
+        with self.assertRaises(ValueError):
+            reject_simulation(["camwisp.exe"], b"MZ Simulated update. No download.")
+
     def test_current(self):
         with patch.dict(os.environ, {}, clear=True):
             tag = guard()

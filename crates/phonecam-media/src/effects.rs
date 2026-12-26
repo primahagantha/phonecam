@@ -1129,6 +1129,15 @@ fn edge_alpha(old: u8, raw: u8, previous: u8, diff: u32, alpha: u32) -> u32 {
     if old.abs_diff(raw) >= 48 && raw.abs_diff(previous) <= 10 {
         return alpha.max(224);
     }
+    // Suppress alternating low-amplitude mask noise at stationary edges.
+    // Preserve real motion and remove exposed background immediately above.
+    if diff <= 2
+        && (32..=223).contains(&old)
+        && old.abs_diff(raw) <= 18
+        && ((previous < old && raw > old) || (previous > old && raw < old))
+    {
+        return alpha.div_ceil(4);
+    }
     if diff <= 2 && (32..=223).contains(&old) && old.abs_diff(raw) <= 18 {
         return alpha.div_ceil(2);
     }
@@ -3086,6 +3095,20 @@ impl AutoFramingTracker {
                 self.toggle_zoom(1.0, 2.0);
                 Some("👍 Thumbs Up: Zoom Toggled (1.0x / 2.0x)")
             }
+            crate::gesture::HandGesture::Fist => {
+                self.set_tracking_locked(false);
+                self.set_zoom(1.);
+                Some("Wide · 1×")
+            }
+            crate::gesture::HandGesture::Three => {
+                self.set_zoom(1.25);
+                Some("Three · 1.25×")
+            }
+            crate::gesture::HandGesture::Love => {
+                self.set_zoom(1.75);
+                Some("Love · 1.75×")
+            }
+            crate::gesture::HandGesture::Horns => Some("Autofocus requested"),
             crate::gesture::HandGesture::None => None,
         }
     }
@@ -3111,6 +3134,14 @@ impl AutoFramingTracker {
 
     /// Frame-rate independent One-Euro filter step with optional fresh face target
     /// and elapsed delta time in seconds.
+    pub fn step_manual_zoom(&mut self, dt: f32) {
+        if dt.is_finite() && dt > 0. {
+            self.zoom = self
+                .filter_zoom
+                .filter(self.target_zoom, dt.min(0.25))
+                .clamp(1., 2.5);
+        }
+    }
     pub fn step_with_dt(&mut self, face: Option<crate::face_detect::FaceRect>, dt_secs: f32) {
         let dt = dt_secs.clamp(0.0, 1.0);
         let dt_ms = (dt * 1000.0).round() as u32;
@@ -3921,6 +3952,11 @@ pub enum ArOverlayMode {
     CatEars,
     FocusCorners,
     Pointer,
+    Crown,
+    BearEars,
+    RoundGlasses,
+    Whiskers,
+    Headband,
 }
 
 impl ArOverlayMode {
@@ -3934,12 +3970,22 @@ impl ArOverlayMode {
             Self::CatEars,
             Self::FocusCorners,
             Self::Pointer,
+            Self::Crown,
+            Self::BearEars,
+            Self::RoundGlasses,
+            Self::Whiskers,
+            Self::Headband,
         ]
     }
 
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Pointer => "Finger pointer",
+            Self::Crown => "Crown",
+            Self::BearEars => "Bear ears",
+            Self::RoundGlasses => "Round frames",
+            Self::Whiskers => "Whiskers",
+            Self::Headband => "Headband",
             Self::Off => "Off",
             Self::StudioGlasses => "Studio Glasses",
             Self::PrivacyVisor => "Tinted Visor",
@@ -4064,6 +4110,21 @@ pub fn apply_ar_overlay_with_landmarks(
     rotation_deg: u32,
     mode: ArOverlayMode,
 ) {
+    apply_ar_styled(bgra, width, height, landmarks, rotation_deg, mode, 100);
+}
+pub fn apply_ar_styled(
+    bgra: &mut [u8],
+    width: u32,
+    height: u32,
+    landmarks: Option<[(f32, f32); 5]>,
+    rotation_deg: u32,
+    mode: ArOverlayMode,
+    opacity: u8,
+) {
+    let opacity = u32::from(opacity.min(100));
+    if opacity == 0 {
+        return;
+    }
     if mode == ArOverlayMode::Off {
         return;
     }
@@ -4083,9 +4144,26 @@ pub fn apply_ar_overlay_with_landmarks(
     // Anchor center slightly above forehead for FramingBadge, at eye center otherwise.
     let (ax, ay, half_extent_x, half_extent_y) = match mode {
         ArOverlayMode::Off | ArOverlayMode::Pointer => return,
-        ArOverlayMode::StudioGlasses => (mx, my, eye_dist * 1.15, eye_dist * 0.45),
+        ArOverlayMode::RoundGlasses | ArOverlayMode::StudioGlasses => {
+            (mx, my, eye_dist * 1.15, eye_dist * 0.45)
+        }
         ArOverlayMode::PrivacyVisor => (mx, my, eye_dist * 1.05, eye_dist * 0.36),
-        ArOverlayMode::Halo | ArOverlayMode::CatEars => (
+        ArOverlayMode::Whiskers => (
+            mx - ey.0 * eye_dist * 0.61,
+            my - ey.1 * eye_dist * 0.61,
+            eye_dist * 1.1,
+            eye_dist * 0.4,
+        ),
+        ArOverlayMode::Headband => (
+            mx + ey.0 * eye_dist * 0.61,
+            my + ey.1 * eye_dist * 0.61,
+            eye_dist * 1.1,
+            eye_dist * 0.32,
+        ),
+        ArOverlayMode::Crown
+        | ArOverlayMode::BearEars
+        | ArOverlayMode::Halo
+        | ArOverlayMode::CatEars => (
             mx + ey.0 * eye_dist * 1.20,
             my + ey.1 * eye_dist * 1.20,
             eye_dist * 1.20,
@@ -4123,8 +4201,67 @@ pub fn apply_ar_overlay_with_landmarks(
             let v = dx * ey.0 + dy * ey.1;
 
             let p = &mut bgra[row_off + px * 4..row_off + px * 4 + 4];
+            let original = [p[0], p[1], p[2]];
             match mode {
                 ArOverlayMode::Off | ArOverlayMode::Pointer => {}
+                ArOverlayMode::RoundGlasses => {
+                    let lens = ((u.abs() - half_eye).hypot(v) - eye_dist * 0.35).abs();
+                    let bridge = sd_rounded_box(u, v, eye_dist * 0.16, frame_w * 0.32, 0.5);
+                    blend_premul_bgra(
+                        p,
+                        63.,
+                        181.,
+                        248.,
+                        0.5 - (lens - frame_w * 0.48).min(bridge),
+                    );
+                }
+                ArOverlayMode::BearEars => {
+                    let r = (u.abs() - eye_dist * 0.77).hypot(v);
+                    blend_premul_bgra(p, 43., 78., 131., 0.5 + eye_dist * 0.34 - r);
+                    blend_premul_bgra(p, 151., 187., 255., 0.5 + eye_dist * 0.20 - r);
+                }
+                ArOverlayMode::Crown => {
+                    let x = u.abs() / eye_dist;
+                    let top = (0.39 - x * 1.6)
+                        .max(0.32 - (x - 0.64).abs() * 1.24)
+                        .max(-0.04);
+                    let d = (u.abs() - eye_dist * 0.73)
+                        .max(-v - eye_dist * 0.26)
+                        .max(v - top * eye_dist);
+                    blend_premul_bgra(p, 41., 193., 252., 0.5 - d);
+                    blend_premul_bgra(
+                        p,
+                        192.,
+                        223.,
+                        57.,
+                        0.5 + eye_dist * 0.10 - u.abs() - (v + eye_dist * 0.09).abs(),
+                    );
+                }
+                ArOverlayMode::Whiskers => {
+                    let x = u.abs();
+                    let h = (x - eye_dist * 0.6).abs() - eye_dist * 0.39;
+                    let d = (v.abs() - x * 0.23).abs().min(v.abs()).max(h);
+                    blend_premul_bgra(p, 232., 242., 255., 0.5 + 0.31 * frame_w - d);
+                    blend_premul_bgra(
+                        p,
+                        164.,
+                        127.,
+                        255.,
+                        0.5 - sd_rounded_box(
+                            u,
+                            v,
+                            eye_dist * 0.105,
+                            eye_dist * 0.066,
+                            eye_dist * 0.05,
+                        ),
+                    );
+                }
+                ArOverlayMode::Headband => {
+                    let y = v + u * u * 0.08 / eye_dist;
+                    let d = sd_rounded_box(u, y, eye_dist * 0.98, eye_dist * 0.155, frame_w);
+                    blend_premul_bgra(p, 147., 66., 47., 0.5 - d);
+                    blend_premul_bgra(p, 224., 253., 103., 0.5 - d.max(y.abs() - 0.6 * frame_w));
+                }
                 ArOverlayMode::Halo => {
                     let d = ((u * u + v * v * 16.).sqrt() - eye_dist * 0.92).abs();
                     blend_premul_bgra(p, 60., 192., 255., 0.32 * (1. - d / (frame_w * 2.)).max(0.));
@@ -4256,6 +4393,14 @@ pub fn apply_ar_overlay_with_landmarks(
                     if on_h || on_v {
                         blend_premul_bgra(p, 240.0, 238.0, 234.0, 0.92);
                     }
+                }
+            }
+            if opacity != 100 {
+                for c in 0..3 {
+                    p[c] = ((u32::from(original[c]) * (100 - opacity)
+                        + u32::from(p[c]) * opacity
+                        + 50)
+                        / 100) as u8;
                 }
             }
         }
@@ -5356,6 +5501,12 @@ mod tests {
     }
 
     #[test]
+    fn static_edges_reject_alternating_noise_but_release_background() {
+        assert!(edge_alpha(120, 132, 109, 1, 80) < edge_alpha(120, 132, 128, 1, 80));
+        assert_eq!(edge_alpha(120, 132, 109, 40, 220), 220);
+        assert_eq!(edge_alpha(192, 4, 210, 0, 80), 256);
+    }
+    #[test]
     fn matte_smoother_confirms_isoluminant_edges_only_on_new_masks() {
         let mut s = MatteSmoother::new();
         let y = [100; 4];
@@ -5428,6 +5579,11 @@ mod tests {
         assert_eq!(absent, base);
 
         for mode in [
+            ArOverlayMode::Crown,
+            ArOverlayMode::BearEars,
+            ArOverlayMode::RoundGlasses,
+            ArOverlayMode::Whiskers,
+            ArOverlayMode::Headband,
             ArOverlayMode::Halo,
             ArOverlayMode::CatEars,
             ArOverlayMode::FocusCorners,
@@ -5438,6 +5594,11 @@ mod tests {
                 assert_eq!(buf, base);
                 apply_ar_overlay_with_landmarks(&mut buf, w, h, lm, angle, mode);
                 assert!(buf != base, "{mode:?} {angle}");
+                let mut faint = base.clone();
+                apply_ar_styled(&mut faint, w, h, lm, angle, mode, 0);
+                assert_eq!(faint, base);
+                apply_ar_styled(&mut faint, w, h, lm, angle, mode, 50);
+                assert!(faint != base && faint != buf);
                 assert_eq!(&buf[..4], &base[..4]);
             }
         }

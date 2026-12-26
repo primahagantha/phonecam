@@ -73,7 +73,6 @@ impl Controller {
     fn start(&mut self, device: Device, mut settings: phonecam_ui::views::Settings) {
         settings.preview_enabled = true;
         settings.vcam_enabled = true;
-        settings.hand_gestures = false;
         settings.person_focus = false;
         let runtime = Runtime::new(&settings);
         let stop = Arc::new(AtomicBool::new(false));
@@ -228,7 +227,19 @@ impl Controller {
                     s.stop();
                 }
             }
-            SideEffect::ToggleAbout
+            SideEffect::ResetAutoFraming if self.local => {
+                if let Some(s) = &self.session {
+                    s.runtime.reset_auto_framing();
+                }
+            }
+            SideEffect::SetHandGestures(_)
+            | SideEffect::SetGestureMode(_)
+            | SideEffect::SetAutoFraming(_)
+            | SideEffect::SetArOverlayMode(_)
+            | SideEffect::SetArOpacity(_)
+            | SideEffect::SetPortraitBlur(..)
+            | SideEffect::SetBackgroundMode(_)
+            | SideEffect::ToggleAbout
             | SideEffect::CheckForUpdates
             | SideEffect::InstallUpdate
             | SideEffect::SetAutoUpdateCheck(_)
@@ -241,6 +252,12 @@ impl Controller {
             _ => return self.local,
         }
         true
+    }
+    pub fn sync_effects(&self, rt: &Runtime) {
+        if let Some(s) = &self.session {
+            let settings = rt.state.lock().settings.clone();
+            s.runtime.sync_local_effects(&settings);
+        }
     }
     pub fn tick(&mut self, window: &WindowHandle<AppView>, cx: &mut AsyncApp) {
         if self.scan.as_ref().is_some_and(|t| t.is_finished()) {
@@ -274,6 +291,7 @@ impl Controller {
                 let _ = window.update(cx, |app, w, cx| {
                     app.clear_preview_in(Some(w));
                     if let Some(i) = &mut app.inputs {
+                        i.feedback = None;
                         i.selected = None;
                         i.preview_only = false;
                         i.stopping = false;
@@ -296,6 +314,10 @@ impl Controller {
                         s.runtime.return_buffer(buf);
                     }
                     if let Some(i) = &mut app.inputs {
+                        let state = s.runtime.state.lock();
+                        if i.feedback != state.gesture_action {
+                            i.feedback = state.gesture_action.clone();
+                        }
                         i.published = !i.preview_only && s.published.load(Ordering::Acquire);
                     }
                     cx.notify();

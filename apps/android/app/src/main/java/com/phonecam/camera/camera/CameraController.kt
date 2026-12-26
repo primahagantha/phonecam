@@ -1356,6 +1356,19 @@ class CameraController(private val context: Context) {
      * When [diopters] is provided, sets CONTROL_AF_MODE to OFF and applies LENS_FOCUS_DISTANCE.
      * When [diopters] is null, returns CONTROL_AF_MODE to CONTINUOUS_PICTURE or best supported AF mode.
      */
+    // A START trigger must never enter the repeating request. Continuous video
+    // refocuses on its own. Devices advertising only AUTO need a single capture.
+    private fun requestAutoScan(builder: CaptureRequest.Builder, mode: Int) {
+        val current = session ?: return
+        if (!needsAutoScan(mode, isHighSpeedSession, afLocked, manualFocusDistance)) return
+        try {
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+            current.capture(builder.build(), captureCallback, handler)
+        } finally {
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+        }
+    }
+
     fun setFocusDistance(diopters: Float?) {
         // An explicit manual/auto focus request supersedes an AF lock: the
         // lock froze the previous distance, this call sets a new one.
@@ -1367,6 +1380,19 @@ class CameraController(private val context: Context) {
         runCatching {
             if (diopters == null) {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, defaultAfMode)
+                builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, null)
+                if (!isHighSpeedSession && defaultAfMode != CaptureRequest.CONTROL_AF_MODE_OFF) {
+                    // Release any prior locked scan before returning to automatic mode.
+                    try {
+                        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                        session?.capture(builder.build(), captureCallback, handler)
+                    } finally {
+                        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                        applyRequest(builder)
+                    }
+                    requestAutoScan(builder, defaultAfMode)
+                    return
+                }
             } else {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 val maxFocus = characteristics?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f
@@ -1501,6 +1527,7 @@ class CameraController(private val context: Context) {
             if (writeAf) builder.set(CaptureRequest.CONTROL_AF_REGIONS, af?.let { arrayOf(it.toMeteringRectangle()) })
             if (writeAe) builder.set(CaptureRequest.CONTROL_AE_REGIONS, ae?.let { arrayOf(it.toMeteringRectangle()) })
             applyRequest(builder)
+            if (writeAf && af != null) requestAutoScan(builder, selectAfMode(characteristics))
             if (writeAf) {
                 tapAfRegion = af
                 remoteAf = af != null
@@ -2155,6 +2182,9 @@ class CameraController(private val context: Context) {
             "off" -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF
             else -> CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
         }
+
+        fun needsAutoScan(mode: Int, highSpeed: Boolean, locked: Boolean, manual: Float?): Boolean =
+            mode == CaptureRequest.CONTROL_AF_MODE_AUTO && !highSpeed && !locked && manual == null
 
         fun selectAfModeFromModes(modes: IntArray): Int = when {
             modes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) -> CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.6.7] — Local candidate
+
+- Choose Android, a compatible Windows webcam or NVIDIA Broadcast in one desktop window. Pause output independently, hide the panel with Ctrl+B and toggle full-screen video with F11 or Esc.
+- Added accent and font preferences, About, optional startup checks and verified Windows installer downloads. USB monitoring now requires opt-in, including after upgrading. Android platform tools are optional in Setup.
+- Studio 10 is the default gesture set for new profiles. Gesture recognition stays off until enabled. Desktop zoom keeps the uncropped input for hand detection. Four new poses require hand landmarks. The Android autofocus gesture requests automatic focus on supported lenses.
+- Added five face accessories, opacity control and reduced alternating matte edge noise. The Windows camera path is experimental and requires Media Foundation NV12.
+- Validated using fixtures. Physical cameras, NVIDIA Broadcast, Android autofocus convergence, live calls, gesture accuracy across users and installer upgrade behavior still need hardware checks. The UI simulator is excluded from packages.
+
 ## [1.6.6]
 
 - Windows recognizes CamWisp Camera when Media Foundation omits the transform ID. Output now distinguishes delayed detection from a missing registration.

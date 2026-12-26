@@ -32,6 +32,18 @@ def verify_icon(icon, executable):
         raise ValueError("Incomplete Windows icon sizes")
 
 
+def reject_simulation(paths, desktop):
+    for path in paths:
+        leaf = path.replace(chr(92), "/").rsplit("/", 1)[-1].lower()
+        if leaf.startswith(("ui_only", "ui-only", "vision_replay")):
+            raise ValueError("Test fixture in Windows package")
+    if any(marker in desktop for marker in (
+        b"Simulated update. No download.", b"fullscreen simulation",
+        b"Camera (NVIDIA Broadcast)", b"open CamWisp UI",
+    )):
+        raise ValueError("UI example compiled into desktop executable")
+
+
 def verify(installer, portable):
     with tempfile.TemporaryDirectory() as directory, zipfile.ZipFile(portable) as archive:
         root = Path(directory)
@@ -44,7 +56,12 @@ def verify(installer, portable):
         icon = Path("assets/camwisp.ico").read_bytes()
         if (root / "camwisp.ico").read_bytes() != icon:
             raise ValueError("Stale Windows icon")
-        verify_icon(icon, (root / "camwisp.exe").read_bytes())
+        desktop = (root / "camwisp.exe").read_bytes()
+        listing = subprocess.run(["7z", "l", "-slt", installer], check=True, stdout=subprocess.PIPE)
+        files = [line[7:] for line in listing.stdout.decode(errors="replace").splitlines()
+                 if line.startswith("Path = ")]
+        reject_simulation([*entries, *files], desktop)
+        verify_icon(icon, desktop)
         print(f"Verified {len(FILES)} installer and portable files, including embedded icons")
 
 

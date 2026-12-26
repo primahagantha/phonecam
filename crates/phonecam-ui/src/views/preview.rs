@@ -801,6 +801,7 @@ pub(crate) fn resolved_gesture_chip_label(state: &AppState) -> Option<String> {
             Some("Thumbs up: Toggle zoom (1.0x / 2.0x)".to_string())
         }
         phonecam_media::HandGesture::None => None,
+        pose => Some(pose.display_name().into()),
     })
 }
 

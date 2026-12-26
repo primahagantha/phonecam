@@ -10,6 +10,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProCameraControlsTest {
+    @Test
+    fun singleScanIsOnlyForUnlockedNormalAutoSessions() {
+        val auto = android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_AUTO
+        assertTrue(CameraController.needsAutoScan(auto, false, false, null))
+        assertFalse(CameraController.needsAutoScan(auto, true, false, null))
+        assertFalse(CameraController.needsAutoScan(auto, false, true, null))
+        assertFalse(CameraController.needsAutoScan(auto, false, false, 0f))
+        assertFalse(CameraController.needsAutoScan(android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO, false, false, null))
+        assertFalse(CameraController.needsAutoScan(android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_OFF, false, false, null))
+    }
+
 
     @Test
     fun `kelvinToRggb computes correct color gains across temperature spectrum`() {

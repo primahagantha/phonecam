@@ -154,6 +154,7 @@ struct SettingsFile {
     #[serde(default)]
     gesture_mode: Option<phonecam_media::GestureMode>,
     #[serde(default)]
+    ar_opacity: Option<u8>,
     ar_overlay_mode: Option<phonecam_media::ArOverlayMode>,
     #[serde(default)]
     vision_compute_mode: Option<phonecam_media::VisionComputeMode>,
@@ -328,6 +329,7 @@ fn coerce(file: SettingsFile) -> Settings {
         group_framing: file.group_framing.unwrap_or(defaults.group_framing),
         hand_gestures: file.hand_gestures.unwrap_or(defaults.hand_gestures),
         gesture_mode: file.gesture_mode.unwrap_or(defaults.gesture_mode),
+        ar_opacity: file.ar_opacity.unwrap_or(100).clamp(20, 100),
         ar_overlay_mode: file.ar_overlay_mode.unwrap_or(defaults.ar_overlay_mode),
         vision_compute_mode: file
             .vision_compute_mode
@@ -535,6 +537,7 @@ fn save_at(
         group_framing: Some(settings.group_framing),
         hand_gestures: Some(settings.hand_gestures),
         gesture_mode: Some(settings.gesture_mode),
+        ar_opacity: Some(settings.ar_opacity),
         ar_overlay_mode: Some(settings.ar_overlay_mode),
         vision_compute_mode: Some(settings.vision_compute_mode),
         vision_max_fps: Some(settings.vision_max_fps.clamp(5, 60)),

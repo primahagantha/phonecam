@@ -2372,6 +2372,7 @@ enum GesturePoseDiagram {
     Index,
     Pinch,
     Thumb,
+    Fingers(u8),
 }
 
 /// Renders a crisp 44x44 pure-GPUI vector hand-pose silhouette (zero Unicode/emoji font issues).
@@ -2456,7 +2457,10 @@ fn gesture_pose_diagram(kind: GesturePoseDiagram, highlighted: bool) -> AnyEleme
                     .bg(palm_bg),
             )
             .into_any_element(),
-        GesturePoseDiagram::Index | GesturePoseDiagram::Pinch | GesturePoseDiagram::Thumb => {
+        GesturePoseDiagram::Index
+        | GesturePoseDiagram::Pinch
+        | GesturePoseDiagram::Thumb
+        | GesturePoseDiagram::Fingers(_) => {
             let mut fingers = div().flex().flex_row().items_end().gap(px(2.0));
             if matches!(kind, GesturePoseDiagram::Pinch) {
                 fingers = fingers.child(
@@ -2471,9 +2475,13 @@ fn gesture_pose_diagram(kind: GesturePoseDiagram, highlighted: bool) -> AnyEleme
                     fingers = fingers.child(bar(3., height, fg));
                 }
             } else {
-                let raised = usize::from(matches!(kind, GesturePoseDiagram::Index));
+                let raised = match kind {
+                    GesturePoseDiagram::Fingers(mask) => mask,
+                    GesturePoseDiagram::Index => 2,
+                    _ => 1,
+                };
                 for n in 0..5 {
-                    fingers = fingers.child(if n == raised {
+                    fingers = fingers.child(if raised & (1 << n) != 0 {
                         bar(4., 18., fg)
                     } else {
                         bar(3., 4., curled)
@@ -2541,73 +2549,18 @@ fn gesture_pose_diagram(kind: GesturePoseDiagram, highlighted: bool) -> AnyEleme
         .into_any_element()
 }
 
-/// Hand gesture toggle and collapsible 3-pose (`CoreThree`) visual reference inside Labs.
-pub fn hand_gesture_guide_card(state: &AppState) -> AnyElement {
-    hand_gesture_guide_card_with_ui(state, true, None, None)
+struct GestureInfo {
+    diagram: GesturePoseDiagram,
+    name: &'static str,
+    pose_instruction: &'static str,
+    pose_detail: &'static str,
+    action: &'static str,
+    requires_auto_framing: bool,
+    gesture: phonecam_media::HandGesture,
 }
 
-fn hand_gesture_guide_card_with_ui(
-    state: &AppState,
-    ref_expanded: bool,
-    on_toggle_ref: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
-    mut focus: Option<&mut FocusContext<'_>>,
-) -> AnyElement {
-    let gestures_enabled = state.settings.hand_gestures;
-    let is_all_six = state.settings.gesture_mode == phonecam_media::GestureMode::AllSix;
-    let mode_label = if is_all_six {
-        "Active (6 poses)"
-    } else {
-        "Active (3 poses)"
-    };
-
-    let active_status_chip = if gestures_enabled {
-        if let Some(gesture) = state.active_gesture {
-            match gesture {
-                phonecam_media::HandGesture::OpenPalm => chip("Open Palm detected", Tone::Ok),
-                phonecam_media::HandGesture::PeaceV => chip("V-Sign detected", Tone::Ok),
-                phonecam_media::HandGesture::ShakaCall => chip("Shaka detected", Tone::Ok),
-                phonecam_media::HandGesture::IndexPoint => chip("Index detected", Tone::Ok),
-                phonecam_media::HandGesture::PinchOk => chip("Pinch detected", Tone::Ok),
-                phonecam_media::HandGesture::ThumbsUp => chip("Thumbs Up detected", Tone::Ok),
-                phonecam_media::HandGesture::None => chip(mode_label, Tone::Ok),
-            }
-        } else {
-            chip(mode_label, Tone::Ok)
-        }
-    } else {
-        chip("Experimental", Tone::Neutral)
-    };
-
-    let master_toggle = Toggle::new("Enable Hand Gestures", gestures_enabled)
-        .id("labs-hand-gestures")
-        .focus_with(focus.as_deref_mut(), "labs-hand-gestures")
-        .detail(Some(
-            if state.settings.ar_overlay_mode == phonecam_media::ArOverlayMode::Pointer {
-                "Gesture commands paused while Finger pointer is on."
-            } else if gestures_enabled {
-                if is_all_six {
-                    "With Face Tracking, hold two L shapes beside your face for 0.5s. Spread to zoom in, bring closer to zoom out. Lower both hands to finish."
-                } else {
-                    "Hold Palm (Lock), V-Sign (2.0x Zoom), or Shaka (Reset) for 0.5s"
-                }
-            } else {
-                "Off. Enable to trigger zoom or tracking lock with hand poses"
-            },
-        ))
-        .on_change(|enabled, _window, _cx| push_effect(SideEffect::SetHandGestures(enabled)))
-        .into_element();
-
-    struct GestureInfo {
-        diagram: GesturePoseDiagram,
-        name: &'static str,
-        pose_instruction: &'static str,
-        pose_detail: &'static str,
-        action: &'static str,
-        requires_auto_framing: bool,
-        gesture: phonecam_media::HandGesture,
-    }
-
-    let gesture_catalog = [
+fn gesture_catalog() -> [GestureInfo; 10] {
+    [
         GestureInfo {
             diagram: GesturePoseDiagram::OpenPalm,
             name: "Open Palm",
@@ -2662,7 +2615,145 @@ fn hand_gesture_guide_card_with_ui(
             requires_auto_framing: false,
             gesture: phonecam_media::HandGesture::ThumbsUp,
         },
-    ];
+        GestureInfo {
+            diagram: GesturePoseDiagram::Fingers(0),
+            name: "Fist",
+            pose_instruction: "Close all fingers",
+            pose_detail: "Fold your thumb across your fingers. Keep the wrist visible.",
+            action: "Return to 1× and unlock",
+            requires_auto_framing: false,
+            gesture: phonecam_media::HandGesture::Fist,
+        },
+        GestureInfo {
+            diagram: GesturePoseDiagram::Fingers(14),
+            name: "Three",
+            pose_instruction: "Raise index, middle and ring",
+            pose_detail: "Fold your thumb and little finger.",
+            action: "Zoom to 1.25×",
+            requires_auto_framing: false,
+            gesture: phonecam_media::HandGesture::Three,
+        },
+        GestureInfo {
+            diagram: GesturePoseDiagram::Fingers(18),
+            name: "Horns",
+            pose_instruction: "Raise index and little finger",
+            pose_detail: "Fold your thumb over the two middle fingers. Switches from manual to continuous AF on supported phones.",
+            action: "Restore autofocus",
+            requires_auto_framing: false,
+            gesture: phonecam_media::HandGesture::Horns,
+        },
+        GestureInfo {
+            diagram: GesturePoseDiagram::Fingers(19),
+            name: "Love",
+            pose_instruction: "Extend thumb, index and little finger",
+            pose_detail: "Keep the middle and ring fingers folded. Spread the thumb wide.",
+            action: "Zoom to 1.75×",
+            requires_auto_framing: false,
+            gesture: phonecam_media::HandGesture::Love,
+        },
+    ]
+}
+
+pub(super) fn local_guide(mode: phonecam_media::GestureMode) -> impl IntoElement {
+    let count = match mode {
+        phonecam_media::GestureMode::StudioTen => 10,
+        phonecam_media::GestureMode::AllSix => 6,
+        phonecam_media::GestureMode::CoreThree => 3,
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .children(gesture_catalog().into_iter().take(count).map(|pose| {
+            let action = if pose.gesture == phonecam_media::HandGesture::Horns {
+                "Android focus only"
+            } else {
+                pose.action
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(gesture_pose_diagram(pose.diagram, false))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(action)
+                        .child(
+                            div()
+                                .text_color(Text::MUTED)
+                                .text_size(px(Type::XS))
+                                .child(pose.pose_instruction),
+                        ),
+                )
+        }))
+}
+
+/// Hand gesture toggle and illustrated reference for the selected mode.
+pub fn hand_gesture_guide_card(state: &AppState) -> AnyElement {
+    hand_gesture_guide_card_with_ui(state, true, None, None)
+}
+
+fn hand_gesture_guide_card_with_ui(
+    state: &AppState,
+    ref_expanded: bool,
+    on_toggle_ref: Option<Rc<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>>,
+    mut focus: Option<&mut FocusContext<'_>>,
+) -> AnyElement {
+    let gestures_enabled = state.settings.hand_gestures;
+    let is_all_six = state.settings.gesture_mode == phonecam_media::GestureMode::AllSix;
+    let studio = state.settings.gesture_mode == phonecam_media::GestureMode::StudioTen;
+    let mode_label = if studio {
+        "Studio · 10 poses"
+    } else if is_all_six {
+        "Active (6 poses)"
+    } else {
+        "Active (3 poses)"
+    };
+
+    let active_status_chip = if gestures_enabled {
+        if let Some(gesture) = state.active_gesture {
+            match gesture {
+                phonecam_media::HandGesture::OpenPalm => chip("Open Palm detected", Tone::Ok),
+                phonecam_media::HandGesture::PeaceV => chip("V-Sign detected", Tone::Ok),
+                phonecam_media::HandGesture::ShakaCall => chip("Shaka detected", Tone::Ok),
+                phonecam_media::HandGesture::IndexPoint => chip("Index detected", Tone::Ok),
+                phonecam_media::HandGesture::PinchOk => chip("Pinch detected", Tone::Ok),
+                phonecam_media::HandGesture::ThumbsUp => chip("Thumbs Up detected", Tone::Ok),
+                phonecam_media::HandGesture::None => chip(mode_label, Tone::Ok),
+                pose => chip(pose.display_name(), Tone::Ok),
+            }
+        } else {
+            chip(mode_label, Tone::Ok)
+        }
+    } else {
+        chip("Experimental", Tone::Neutral)
+    };
+
+    let master_toggle = Toggle::new("Enable Hand Gestures", gestures_enabled)
+        .id("labs-hand-gestures")
+        .focus_with(focus.as_deref_mut(), "labs-hand-gestures")
+        .detail(Some(
+            if state.settings.ar_overlay_mode == phonecam_media::ArOverlayMode::Pointer {
+                "Gesture commands paused while Finger pointer is on."
+            } else if gestures_enabled {
+                if studio {
+                    "Hold for 0.5 s away from your face. Lower your hand between poses. Fist returns to wide view. Four extra poses need hand models."
+                } else if is_all_six {
+                    "With Face Tracking, hold two L shapes beside your face for 0.5s. Spread to zoom in, bring closer to zoom out. Lower both hands to finish."
+                } else {
+                    "Hold Palm (Lock), V-Sign (2.0x Zoom), or Shaka (Reset) for 0.5s"
+                }
+            } else {
+                "Off. Enable to trigger zoom or tracking lock with hand poses"
+            },
+        ))
+        .on_change(|enabled, _window, _cx| push_effect(SideEffect::SetHandGestures(enabled)))
+        .into_element();
 
     let mut container = div()
         .w_full()
@@ -2701,9 +2792,17 @@ fn hand_gesture_guide_card_with_ui(
                 .flex_wrap()
                 .gap(px(Space::XS))
                 .child(pill_button_compact(
+                    "gesture-studio",
+                    "Studio 10",
+                    studio,
+                    false,
+                    focus.as_deref_mut(),
+                    |_, _| push_effect(SideEffect::SetGestureMode(phonecam_media::GestureMode::StudioTen)),
+                ))
+                .child(pill_button_compact(
                     "gesture-mode-core3",
-                    "3 Core Gestures",
-                    !is_all_six,
+                    "Core 3",
+                    !is_all_six && !studio,
                     false,
                     focus.as_deref_mut(),
                     move |_window, _cx| {
@@ -2714,7 +2813,7 @@ fn hand_gesture_guide_card_with_ui(
                 ))
                 .child(pill_button_compact(
                     "gesture-mode-all6",
-                    "All 6 Gestures",
+                    "All 6",
                     is_all_six,
                     false,
                     focus.as_deref_mut(),
@@ -2737,6 +2836,7 @@ fn hand_gesture_guide_card_with_ui(
                 phonecam_media::HandGesture::PinchOk => "Pinch",
                 phonecam_media::HandGesture::ThumbsUp => "Thumbs Up",
                 phonecam_media::HandGesture::None => "Pose",
+                pose => pose.display_name(),
             });
             let mut row = div()
                 .w_full()
@@ -2866,7 +2966,9 @@ fn hand_gesture_guide_card_with_ui(
                         .text_size(px(Type::XS))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(Text::BODY)
-                        .child(if is_all_six {
+                        .child(if studio {
+                            "Pose guide · 10"
+                        } else if is_all_six {
                             "Supported gestures (6)"
                         } else {
                             "Supported gestures (3)"
@@ -2889,9 +2991,15 @@ fn hand_gesture_guide_card_with_ui(
         );
 
     if ref_expanded {
-        let gesture_cards = gesture_catalog
-            .iter()
-            .take(if is_all_six { 6 } else { 3 })
+        let gesture_cards = gesture_catalog()
+            .into_iter()
+            .take(if studio {
+                10
+            } else if is_all_six {
+                6
+            } else {
+                3
+            })
             .map(|item| {
                 let is_detected = gestures_enabled
                     && state
@@ -2957,6 +3065,15 @@ fn hand_gesture_guide_card_with_ui(
                                             )
                                             .child(if is_detected {
                                                 chip("Detected", Tone::Ok)
+                                            } else if matches!(
+                                                item.gesture,
+                                                phonecam_media::HandGesture::Three
+                                                    | phonecam_media::HandGesture::Love
+                                                    | phonecam_media::HandGesture::Horns
+                                                    | phonecam_media::HandGesture::Fist
+                                            ) && state.keypoint_gestures != Some(true)
+                                            {
+                                                chip("Models needed", Tone::Warn)
                                             } else if gestures_enabled {
                                                 chip("Ready", Tone::Neutral)
                                             } else {
@@ -4721,6 +4838,21 @@ pub fn capture_panel_with_ui(
                             )
                         })),
                 )
+                .when(!matches!(ar_mode, phonecam_media::ArOverlayMode::Pointer | phonecam_media::ArOverlayMode::Off), |el| {
+                    el.child(div().text_color(Text::MUTED).child("Accessory opacity"))
+                        .child(div().flex().flex_wrap().gap(px(6.)).children(
+                            [35u8, 60, 80, 100].into_iter().map(|level| {
+                                pill_button_compact(
+                                    format!("ar-level-{level}"),
+                                    format!("{level}%"),
+                                    level == state.settings.ar_opacity,
+                                    false,
+                                    focus.as_deref_mut(),
+                                    move |_, _| push_effect(SideEffect::SetArOpacity(level)),
+                                )
+                            })
+                        ))
+                })
                 .into_any_element(),
             Some(if ar_mode==phonecam_media::ArOverlayMode::Pointer {
                 "Point with one index finger. The ring appears in your call. Zoom and lock gestures pause. Requires local hand models."

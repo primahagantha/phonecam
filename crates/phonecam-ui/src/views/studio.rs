@@ -18,6 +18,7 @@ pub struct Inputs {
     pub stopping: bool,
     pub published: bool,
     pub preview_only: bool,
+    pub feedback: Option<String>,
 }
 
 pub fn mark(size: f32) -> impl IntoElement {
@@ -344,13 +345,20 @@ pub fn toolbar(view: &AppView, focus: &mut FocusContext<'_>) -> AnyElement {
     bar.into_any_element()
 }
 
-pub fn output_panel(view: &AppView, focus: &mut FocusContext<'_>) -> AnyElement {
+pub fn output_panel(
+    view: &AppView,
+    focus: &mut FocusContext<'_>,
+    entity: gpui::Entity<AppView>,
+) -> AnyElement {
     let preview_only = view.inputs.as_ref().is_some_and(|i| i.preview_only);
+    let settings = &view.state.settings;
     let live = view
         .inputs
         .as_ref()
         .is_some_and(|s| s.published && !s.stopping);
     div()
+        .id("local-output-panel")
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap(px(18.))
@@ -401,6 +409,124 @@ pub fn output_panel(view: &AppView, focus: &mut FocusContext<'_>) -> AnyElement 
             SideEffect::LocalOutput(preview_only),
             focus,
         ))
+        .child(div().h(px(1.)).bg(SHELL.border))
+        .child(
+            div()
+                .text_size(px(17.))
+                .font(Fonts::display())
+                .child("Framing"),
+        )
+        .child(button(
+            Button::new(if settings.auto_framing {
+                "Stop face tracking"
+            } else {
+                "Track face"
+            }),
+            "local-tracking",
+            SideEffect::SetAutoFraming(!settings.auto_framing),
+            focus,
+        ))
+        .child(button(
+            Button::new(if settings.hand_gestures {
+                "Disable hand gestures"
+            } else {
+                "Enable hand gestures"
+            }),
+            "local-gestures",
+            SideEffect::SetHandGestures(!settings.hand_gestures),
+            focus,
+        ))
+        .when(settings.hand_gestures, |el| {
+            el.child(
+                div()
+                    .text_color(Text::BODY)
+                    .child("Hold V for zoom, shaka to reset. Focus stays with your webcam."),
+            )
+            .child(
+                Button::ghost(if view.gesture_ref_expanded {
+                    "Hide gesture guide"
+                } else {
+                    "Show gesture guide"
+                })
+                .id("local-guide")
+                .focus_with(Some(focus), "local-guide")
+                .on_click(move |_, app| {
+                    entity.update(app, |v, cx| {
+                        v.gesture_ref_expanded = !v.gesture_ref_expanded;
+                        cx.notify();
+                    })
+                }),
+            )
+            .when(view.gesture_ref_expanded, |el| {
+                el.child(super::panels::local_guide(settings.gesture_mode))
+            })
+            .children(
+                view.inputs
+                    .as_ref()
+                    .and_then(|i| i.feedback.clone())
+                    .map(|t| div().text_color(Accent::main()).child(t)),
+            )
+        })
+        .child(button(
+            Button::ghost("Reset framing"),
+            "local-wide",
+            SideEffect::ResetAutoFraming,
+            focus,
+        ))
+        .child(
+            div()
+                .text_size(px(17.))
+                .font(Fonts::display())
+                .child("Background"),
+        )
+        .child(
+            div().flex().flex_wrap().gap(px(8.)).children(
+                [
+                    ("Off", None),
+                    ("Blur", Some(phonecam_media::BackgroundMode::Blur)),
+                    (
+                        "Studio",
+                        Some(phonecam_media::BackgroundMode::Solid(0x163547)),
+                    ),
+                    (
+                        "Green",
+                        Some(phonecam_media::BackgroundMode::ChromaKey(0x00B140)),
+                    ),
+                ]
+                .into_iter()
+                .map(|(label, mode)| {
+                    button(
+                        Button::new(label).selected(if settings.portrait_blur {
+                            mode == Some(settings.background_mode)
+                        } else {
+                            mode.is_none()
+                        }),
+                        label,
+                        mode.map(SideEffect::SetBackgroundMode).unwrap_or(
+                            SideEffect::SetPortraitBlur(false, settings.portrait_blur_intensity),
+                        ),
+                        focus,
+                    )
+                }),
+            ),
+        )
+        .child(
+            div()
+                .text_size(px(17.))
+                .font(Fonts::display())
+                .child("Accessories"),
+        )
+        .child(div().flex().flex_wrap().gap(px(8.)).children(
+            phonecam_media::ArOverlayMode::all().iter().map(|&mode| {
+                let id = format!("local-ar-{}", mode.display_name());
+                Button::new(mode.display_name())
+                    .selected(mode == settings.ar_overlay_mode)
+                    .id(id.clone())
+                    .focus_with(Some(focus), &id)
+                    .on_click(move |_, _| push_effect(SideEffect::SetArOverlayMode(mode)))
+            }),
+        ))
+        .child(div().flex_shrink_0().h(px(20.)))
         .into_any_element()
 }
 

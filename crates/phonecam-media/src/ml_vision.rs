@@ -2219,7 +2219,7 @@ fn hand_over_face(hands: &[HandKeypoints], lm: FaceLandmarks5) -> bool {
 }
 
 // This gesture is deliberately scoped to practice. It cannot change camera settings.
-fn closed_fist(hands: &[HandKeypoints]) -> bool {
+pub(crate) fn closed_fist(hands: &[HandKeypoints]) -> bool {
     let [h] = hands else {
         return false;
     };
@@ -3780,7 +3780,7 @@ fn vision_worker_loop(
         let motion = if consumer.want_gesture
             && !training
             && engine.has_hand_models()
-            && engine.gesture.mode() == GestureMode::AllSix
+            && engine.gesture.mode() != GestureMode::CoreThree
         {
             let subject = engine.primary.filter(|_| {
                 engine.frames_without_face == 0

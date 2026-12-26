@@ -37,8 +37,10 @@ pub enum GestureMode {
     /// Full 6-gesture repertoire (OpenPalm, PeaceV, IndexPoint, ShakaCall, PinchOk, ThumbsUp).
     AllSix,
     /// High-reliability 3-gesture mode (OpenPalm, PeaceV, ShakaCall).
-    #[default]
     CoreThree,
+    /// Six learned poses plus four geometric poses on the landmark backend.
+    #[default]
+    StudioTen,
 }
 
 /// Supported hand gesture classifications.
@@ -59,11 +61,59 @@ pub enum HandGesture {
     PinchOk,
     /// Thumbs Up gesture (👍) - toggles zoom (1.0x <-> 2.0x) in `AllSix`; rejected in `CoreThree`.
     ThumbsUp,
+    Fist,
+    Three,
+    Horns,
+    Love,
+}
+
+// Strict extension/curl dead zone. Never infer additional classes from the
+// six-class silhouette model or from incomplete hand landmarks.
+fn extra_pose(hand: &HandKeypoints, f: &[f32; KP_FEATURES]) -> Option<HandGesture> {
+    if !(0.86..=1.).contains(&hand.confidence)
+        || !(0.1..=10.).contains(&hand.img_aspect)
+        || !hand
+            .lm_img_norm
+            .iter()
+            .flatten()
+            .all(|v| (0.0..=1.).contains(v))
+        || !f.iter().all(|x| x.is_finite())
+    {
+        return None;
+    }
+    let p = hand.lm_img_norm;
+    let palm = ((p[9][0] - p[0][0]) * hand.img_aspect).hypot(p[9][1] - p[0][1]);
+    if palm < 0.035 {
+        return None;
+    }
+    let mut mask = 0;
+    for j in 0..4 {
+        let k = j * 4;
+        if f[k + 2] > 1.14 && f[k + 1] < 0.25 && f[k] < 0.25 {
+            mask |= 1 << j;
+        } else if f[k + 2] > 0.92 || f[k + 1] < 0.4 {
+            return None;
+        }
+    }
+    let tucked = f[19] < 0.82 && f[18] < 0.56;
+    match mask {
+        0 if tucked && crate::ml_vision::closed_fist(std::slice::from_ref(hand)) => {
+            Some(HandGesture::Fist)
+        }
+        7 if tucked => Some(HandGesture::Three),
+        9 if tucked => Some(HandGesture::Horns),
+        9 if f[18] > 0.62 && f[19] > 0.88 && f[16] < 0.3 => Some(HandGesture::Love),
+        _ => None,
+    }
 }
 
 impl HandGesture {
     pub fn display_name(&self) -> &'static str {
         match self {
+            Self::Fist => "Fist",
+            Self::Three => "Three",
+            Self::Horns => "Horns",
+            Self::Love => "Love",
             Self::None => "None",
             Self::OpenPalm => "Open Palm (✋)",
             Self::PeaceV => "Peace / V-Sign (✌)",
@@ -1532,6 +1582,12 @@ impl GestureDetector {
             let probs = compute_keypoint_mlp_probs(&feats);
             let (mut gesture, mut confidence, ambiguous) =
                 classify_keypoint_probs(&probs, self.mode);
+            if self.mode == GestureMode::StudioTen && hands.len() == 1 {
+                if let Some(pose) = extra_pose(hand, &feats) {
+                    gesture = pose;
+                    confidence = hand.confidence;
+                }
+            }
             if gesture == HandGesture::None && probs[0] < 0.50 {
                 if let Some((proto_g, proto_sim)) = self.prototypes.classify_kp(&feats, self.mode) {
                     if proto_sim >= confidence || gesture == HandGesture::None {
@@ -1571,7 +1627,7 @@ impl GestureDetector {
         }
         let min_conf = match self.mode {
             GestureMode::CoreThree => KP_SCORE_THRESHOLD_CORE_THREE,
-            GestureMode::AllSix => KP_SCORE_THRESHOLD_ALL_SIX,
+            GestureMode::AllSix | GestureMode::StudioTen => KP_SCORE_THRESHOLD_ALL_SIX,
         };
         self.advance_temporal_state(
             best_gesture,
@@ -1674,7 +1730,7 @@ impl GestureDetector {
 
         let min_conf = match self.mode {
             GestureMode::CoreThree => SCORE_THRESHOLD_CORE_THREE,
-            GestureMode::AllSix => SCORE_THRESHOLD_ALL_SIX,
+            GestureMode::AllSix | GestureMode::StudioTen => SCORE_THRESHOLD_ALL_SIX,
         };
         self.advance_temporal_state(
             best_gesture,
@@ -2900,7 +2956,7 @@ fn classify_from_probs_with_thresholds(
     }
 
     let (score_thresh, margin_thresh) = match mode {
-        GestureMode::AllSix => (all_six_score, all_six_margin),
+        GestureMode::AllSix | GestureMode::StudioTen => (all_six_score, all_six_margin),
         GestureMode::CoreThree => (core_three_score, core_three_margin),
     };
 
@@ -3994,6 +4050,9 @@ mod tests {
         }
 
         match spec.label {
+            HandGesture::Three | HandGesture::Love | HandGesture::Horns | HandGesture::Fist => {
+                unreachable!("landmark poses use 3D fixtures")
+            }
             HandGesture::OpenPalm => {
                 // 4 splayed fingers + lateral thumb (~20-25 deg angular separation)
                 let fingers = [
@@ -4369,7 +4428,7 @@ mod tests {
                 HandGesture::PeaceV,
                 HandGesture::ShakaCall,
             ],
-            GestureMode::AllSix => &[
+            GestureMode::AllSix | GestureMode::StudioTen => &[
                 HandGesture::OpenPalm,
                 HandGesture::PeaceV,
                 HandGesture::IndexPoint,
@@ -4658,6 +4717,44 @@ mod tests {
     }
 
     #[test]
+    fn studio_ten_extra_poses_require_confident_landmarks_and_one_hold() {
+        for (pose, mask) in [
+            (HandGesture::Fist, 0),
+            (HandGesture::Three, 14),
+            (HandGesture::Horns, 18),
+            (HandGesture::Love, 19),
+        ] {
+            let mut h = make_test_hand_keypoints(
+                mask & 1 != 0,
+                mask & 2 != 0,
+                mask & 4 != 0,
+                mask & 8 != 0,
+                mask & 16 != 0,
+                false,
+                false,
+                [0.7, 0.42],
+            );
+            if mask == 0 {
+                h.lm_img_norm[8] = [0.71, 0.57];
+                h.lm_img_norm[6] = [0.70, 0.49];
+            }
+            let feats = extract_keypoint_features(&h).unwrap();
+            assert_eq!(extra_pose(&h, &feats), Some(pose), "{pose:?} {feats:?}");
+            let mut d = GestureDetector::with_mode(GestureMode::StudioTen);
+            let mut hits = 0;
+            for _ in 0..28 {
+                let e = d.detect_from_keypoints_dt(&[h], None, None, 100);
+                if e.triggered {
+                    hits += 1;
+                    assert_eq!(e.gesture, pose);
+                }
+            }
+            assert_eq!(hits, 1, "{pose:?}");
+            h.confidence = 0.42;
+            assert_eq!(extra_pose(&h, &feats), None);
+        }
+    }
+    #[test]
     fn conflicting_hands_cancel_partial_hold_regardless_of_order() {
         let palm =
             make_test_hand_keypoints(true, true, true, true, true, false, false, [0.25, 0.42]);
@@ -4858,6 +4955,12 @@ mod tests {
         ];
 
         for (name, kp, expected) in cases {
+            let mut studio = GestureDetector::with_mode(GestureMode::StudioTen);
+            let studio_event = studio.detect_from_keypoints_dt(&[kp], None, None, 33);
+            assert_eq!(
+                studio_event.gesture, expected,
+                "Studio 10 misidentified {name}"
+            );
             det.reset();
             let ev = det.detect_from_keypoints_dt(&[kp], None, None, 33);
             assert_eq!(

@@ -96,6 +96,10 @@ fn main() {
                             } else {
                                 phonecam_protocol::CoreState::default()
                             });
+                        if std::env::args().any(|s| s == "--guide") {
+                            view.state.settings.hand_gestures = true;
+                            view.gesture_ref_expanded = true;
+                        }
                         view.set_tab(phonecam_ui::views::Tab::Capture);
                         view
                     })

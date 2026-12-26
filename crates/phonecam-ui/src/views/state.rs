@@ -395,6 +395,7 @@ pub struct Settings {
     pub hand_gestures: bool,
     pub gesture_mode: phonecam_media::GestureMode,
     /// Lightweight 2D landmark AR overlay (`Off` by default).
+    pub ar_opacity: u8,
     pub ar_overlay_mode: phonecam_media::ArOverlayMode,
     /// Low-end AI compute policy: Pure-Rust (0% GPU), ONNX CPU (0% GPU), or DirectML GPU.
     pub vision_compute_mode: phonecam_media::VisionComputeMode,
@@ -467,7 +468,8 @@ impl Default for Settings {
             auto_framing: false,
             group_framing: false,
             hand_gestures: false,
-            gesture_mode: phonecam_media::GestureMode::CoreThree,
+            gesture_mode: phonecam_media::GestureMode::StudioTen,
+            ar_opacity: 100,
             ar_overlay_mode: phonecam_media::ArOverlayMode::Off,
             vision_compute_mode: phonecam_media::VisionComputeMode::CpuOnly,
             vision_max_fps: 30,

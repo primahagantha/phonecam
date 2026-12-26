@@ -488,6 +488,8 @@ fn start_effect_pump(
             }
             apply_effect(&runtime, effect, &window, &view, hwnd, &adb_tx, cx);
         }
+        #[cfg(windows)]
+        sources.sync_effects(&runtime);
     })
     .detach();
 }
@@ -856,6 +858,7 @@ fn apply_effect(
         SideEffect::CancelGesturePractice => runtime.cancel_gesture_practice(),
         SideEffect::StartGestureCalibration(gesture) => runtime.start_gesture_calibration(gesture),
         SideEffect::ClearGestureCalibration(gesture) => runtime.clear_gesture_calibration(gesture),
+        SideEffect::SetArOpacity(value) => runtime.set_ar_opacity(value),
         SideEffect::SetArOverlayMode(mode) => runtime.set_ar_overlay_mode(mode),
         SideEffect::SetGroupFraming(enabled) => runtime.set_group_framing(enabled),
         SideEffect::SetVisionComputeMode(mode) => runtime.set_vision_compute_mode(mode),

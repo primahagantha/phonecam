@@ -84,6 +84,7 @@ pub enum SideEffect {
     StartGestureCalibration(phonecam_media::HandGesture),
     CancelGesturePractice,
     ClearGestureCalibration(Option<phonecam_media::HandGesture>),
+    SetArOpacity(u8),
     SetArOverlayMode(phonecam_media::ArOverlayMode),
     SetGroupFraming(bool),
     SetVisionComputeMode(phonecam_media::VisionComputeMode),

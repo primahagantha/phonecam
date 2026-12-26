@@ -75,6 +75,11 @@ fn ar_overlay_to_u8(m: phonecam_media::ArOverlayMode) -> u8 {
         phonecam_media::ArOverlayMode::CatEars => 5,
         phonecam_media::ArOverlayMode::FocusCorners => 6,
         phonecam_media::ArOverlayMode::Pointer => 7,
+        phonecam_media::ArOverlayMode::Crown => 8,
+        phonecam_media::ArOverlayMode::BearEars => 9,
+        phonecam_media::ArOverlayMode::RoundGlasses => 10,
+        phonecam_media::ArOverlayMode::Whiskers => 11,
+        phonecam_media::ArOverlayMode::Headband => 12,
     }
 }
 
@@ -87,6 +92,11 @@ fn u8_to_ar_overlay(v: u8) -> phonecam_media::ArOverlayMode {
         5 => phonecam_media::ArOverlayMode::CatEars,
         6 => phonecam_media::ArOverlayMode::FocusCorners,
         7 => phonecam_media::ArOverlayMode::Pointer,
+        8 => phonecam_media::ArOverlayMode::Crown,
+        9 => phonecam_media::ArOverlayMode::BearEars,
+        10 => phonecam_media::ArOverlayMode::RoundGlasses,
+        11 => phonecam_media::ArOverlayMode::Whiskers,
+        12 => phonecam_media::ArOverlayMode::Headband,
         _ => phonecam_media::ArOverlayMode::Off,
     }
 }
@@ -199,6 +209,7 @@ fn gesture_candidate_label(gesture: phonecam_media::HandGesture) -> Option<&'sta
         phonecam_media::HandGesture::ShakaCall => Some("Shaka / Call"),
         phonecam_media::HandGesture::PinchOk => Some("Pinch / OK"),
         phonecam_media::HandGesture::ThumbsUp => Some("Thumbs Up"),
+        pose => Some(pose.display_name()),
     }
 }
 
@@ -356,6 +367,7 @@ pub struct PublishScratch {
     /// Last confirmed [`phonecam_media::GestureEvent::event_id`] executed by this consumer.
     pub last_gesture_event_id: u64,
     /// Generation counter matching `Runtime::auto_framing_reset_gen`.
+    local_source: bool,
     pub last_reset_gen: u64,
     /// Previous `auto_framing` toggle state so toggling off/on resets the tracker cleanly.
     pub was_auto_framing: bool,
@@ -554,6 +566,7 @@ impl Default for PublishScratch {
             background_output: None,
             last_vision_seq: 0,
             last_gesture_event_id: 0,
+            local_source: false,
             last_reset_gen: 0,
             was_auto_framing: false,
             matte_unrotated: Vec::new(),
@@ -708,6 +721,7 @@ pub struct Runtime {
     /// Atomic mirror of `settings.vignette_enabled` for creative vignette toggle.
     vignette_enabled: AtomicBool,
     /// Atomic mirror of `settings.ar_overlay_mode` (2D landmark overlays).
+    ar_opacity: AtomicU8,
     ar_overlay_mode: AtomicU8,
     /// Lock-free calibration active latch + last seen prototype generation for disk sync.
     calibrating_active: AtomicBool,
@@ -953,6 +967,7 @@ impl Runtime {
             custom_lut: Mutex::new(loaded_custom_lut),
             has_custom_lut: AtomicBool::new(has_custom_lut),
             vignette_enabled: AtomicBool::new(settings.vignette_enabled),
+            ar_opacity: AtomicU8::new(settings.ar_opacity),
             ar_overlay_mode: AtomicU8::new(ar_overlay_to_u8(settings.ar_overlay_mode)),
             calibrating_active: AtomicBool::new(false),
             last_proto_gen: AtomicU64::new(0),
@@ -2722,6 +2737,7 @@ impl Runtime {
     /// Only the local-only session calls this, without any phone listeners.
     #[cfg(windows)]
     pub fn publish_local(&self, planes: YuvPlanes<'_>, scratch: &mut PublishScratch) -> bool {
+        scratch.local_source = true;
         scratch.commit = None;
         self.publish_planes(planes, now_us() as u64, scratch);
         matches!(scratch.commit, Some(Ok(())))
@@ -2888,7 +2904,25 @@ impl Runtime {
             if gesture_event.event_id != 0 {
                 scratch.last_gesture_event_id = gesture_event.event_id;
             }
-            let msg: Option<&'static str> = if auto_framing {
+            let studio =
+                scratch.local_source || gesture_res.mode == phonecam_media::GestureMode::StudioTen;
+            let msg: Option<&'static str> = if scratch.local_source
+                && gesture_event.gesture == phonecam_media::HandGesture::Horns
+            {
+                Some("Use your webcam controls for focus")
+            } else if gesture_event.gesture == phonecam_media::HandGesture::Horns {
+                self.state.lock().settings.focus_distance = None;
+                scratch.last_af_rect = None;
+                self.queue_command(DesktopToPhone::SetFocus { distance: None });
+                self.person_focus
+                    .store(self.state.lock().settings.person_focus, Ordering::Release);
+                Some("Autofocus requested")
+            } else if studio
+                && !auto_framing
+                && gesture_event.gesture == phonecam_media::HandGesture::OpenPalm
+            {
+                Some("Enable Auto-Framing to lock tracking")
+            } else if auto_framing || studio {
                 scratch
                     .tracker
                     .handle_gesture(&gesture_event)
@@ -2917,6 +2951,10 @@ impl Runtime {
                         phonecam_media::HandGesture::IndexPoint => "Index: 1.5x Zoom",
                         phonecam_media::HandGesture::PinchOk => "Pinch: 2.2x detail",
                         phonecam_media::HandGesture::ShakaCall => "Shaka: Reset 1.0x Framing",
+                        phonecam_media::HandGesture::Fist => "Wide · 1×",
+                        phonecam_media::HandGesture::Three => "Three · 1.25×",
+                        phonecam_media::HandGesture::Love => "Love · 1.75×",
+                        phonecam_media::HandGesture::Horns => "Autofocus requested",
                         phonecam_media::HandGesture::None => "",
                     })
                     .filter(|s| !s.is_empty())
@@ -2952,7 +2990,7 @@ impl Runtime {
                     phonecam_media::HandGesture::OpenPalm => {
                         Some("Enable Auto-Framing for Tracking Lock")
                     }
-                    phonecam_media::HandGesture::None => None,
+                    _ => None,
                 }
             };
 
@@ -3115,8 +3153,12 @@ impl Runtime {
         if let Some(cmd) = scratch.meter_subject(now, person_focus, face_ae, None, false) {
             self.queue_command(cmd);
         }
-        let any_visual_fx =
-            lut_active || portrait_blur || auto_framing || vignette_enabled || ar_active;
+        let any_visual_fx = lut_active
+            || portrait_blur
+            || auto_framing
+            || vignette_enabled
+            || ar_active
+            || hand_gestures;
         let any_vision = auto_framing
             || person_focus
             || portrait_blur
@@ -3473,17 +3515,23 @@ impl Runtime {
                     tip,
                 );
             } else if ar_active && !pointer {
-                phonecam_media::apply_ar_overlay_with_landmarks(
+                phonecam_media::effects::apply_ar_styled(
                     &mut scratch.bgra,
                     planes.width,
                     planes.height,
                     snap_landmarks,
                     snap_rot,
                     ar_mode,
+                    self.ar_opacity.load(Ordering::Relaxed),
                 );
             }
 
-            if auto_framing {
+            // Always detect on the full sensor view above. A gesture crop only affects
+            // preview and output, so the user's hand can leave the visible crop.
+            if auto_framing
+                || (hand_gestures
+                    && (scratch.tracker.zoom > 1.001 || scratch.tracker.target_zoom > 1.001))
+            {
                 let dt_secs = if scratch.last_fx_us == 0 {
                     1.0 / 30.0
                 } else {
@@ -3491,12 +3539,16 @@ impl Runtime {
                 };
                 scratch.last_fx_us = now;
                 let dt_ms = (dt_secs * 1000.0).round().clamp(1.0, 250.0) as u32;
-                if is_new_vision_frame {
+                if auto_framing && is_new_vision_frame {
                     scratch
                         .tracker
                         .update_face_with_dt(snap_face, upright_face_h, dt_ms);
                 }
-                scratch.tracker.step_with_dt(None, dt_secs);
+                if auto_framing {
+                    scratch.tracker.step_with_dt(None, dt_secs);
+                } else {
+                    scratch.tracker.step_manual_zoom(dt_secs);
+                }
                 let crop = scratch
                     .tracker
                     .compute_crop_f32(planes.width, planes.height);
@@ -4430,6 +4482,9 @@ impl Runtime {
 
     /// Configures OBSBOT hand gesture recognition.
     pub fn set_hand_gestures(&self, enabled: bool) {
+        if !enabled {
+            self.auto_framing_reset_gen.fetch_add(1, Ordering::AcqRel);
+        }
         self.hand_gestures.store(enabled, Ordering::Relaxed);
         if !enabled {
             self.gesture_action_expires_at_ms
@@ -4452,8 +4507,46 @@ impl Runtime {
         self.broadcast_state();
     }
 
-    /// Configures gesture repertoire (`CoreThree` vs `AllSix`).
+    /// Mirror just the desktop processing preferences, never the phone transport
+    /// or preview/output settings, into the isolated capture session.
+    pub fn sync_local_effects(&self, settings: &phonecam_ui::views::Settings) {
+        let mut state = self.state.lock();
+        let mode_changed = state.settings.gesture_mode != settings.gesture_mode;
+        let reset = mode_changed
+            || state.settings.auto_framing != settings.auto_framing
+            || state.settings.hand_gestures != settings.hand_gestures
+            || state.settings.ar_overlay_mode != settings.ar_overlay_mode;
+        state.settings.gesture_mode = settings.gesture_mode;
+        state.settings.hand_gestures = settings.hand_gestures;
+        state.settings.auto_framing = settings.auto_framing;
+        state.settings.portrait_blur = settings.portrait_blur;
+        state.settings.portrait_blur_intensity = settings.portrait_blur_intensity;
+        state.settings.background_mode = settings.background_mode;
+        state.settings.ar_overlay_mode = settings.ar_overlay_mode;
+        state.settings.ar_opacity = settings.ar_opacity;
+        self.sync_cached_settings_from_state(&state);
+        drop(state);
+        *self.background_mode.lock() = settings.background_mode;
+        self.ar_overlay_mode.store(
+            ar_overlay_to_u8(settings.ar_overlay_mode),
+            Ordering::Release,
+        );
+        self.ar_opacity
+            .store(settings.ar_opacity, Ordering::Release);
+        if reset {
+            self.auto_framing_reset_gen.fetch_add(1, Ordering::AcqRel);
+            if let Some(v) = self.vision.get() {
+                v.reset();
+                if mode_changed {
+                    v.set_gesture_mode(settings.gesture_mode);
+                }
+            }
+        }
+    }
+
+    /// Switch between the core and expanded gesture sets.
     pub fn set_gesture_mode(&self, mode: phonecam_media::GestureMode) {
+        self.auto_framing_reset_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(vision) = self.vision.get() {
             vision.set_gesture_mode(mode);
         }
@@ -4494,6 +4587,17 @@ impl Runtime {
     }
 
     /// Configures 2D facial-landmark AR overlays (`Off` by default).
+    pub fn set_ar_opacity(&self, value: u8) {
+        let value = value.clamp(20, 100);
+        self.ar_opacity.store(value, Ordering::Release);
+        let settings = {
+            let mut state = self.state.lock();
+            state.settings.ar_opacity = value;
+            state.settings.clone()
+        };
+        let _ = crate::settings::save(&settings);
+        self.bump_state_version();
+    }
     pub fn set_ar_overlay_mode(&self, mode: phonecam_media::ArOverlayMode) {
         let previous = u8_to_ar_overlay(
             self.ar_overlay_mode
@@ -7910,6 +8014,41 @@ LUT_3D_SIZE 2
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn studio_ten_zoom_keeps_wide_source_and_restores_focus() {
+        use phonecam_media::{GestureEvent, GestureMode, GestureResult, HandGesture};
+        let runtime = Runtime::new(&phonecam_ui::views::Settings::default());
+        let mut scratch = PublishScratch::default();
+        for (id, gesture) in [HandGesture::PeaceV, HandGesture::Fist, HandGesture::Horns]
+            .into_iter()
+            .enumerate()
+        {
+            let action = GestureResult {
+                event: GestureEvent {
+                    gesture,
+                    triggered: true,
+                    event_id: id as u64 + 1,
+                    ..Default::default()
+                },
+                hold_progress: 1.,
+                mode: GestureMode::StudioTen,
+            };
+            runtime.process_async_gesture(&mut scratch, action, true, false);
+            if id < 2 {
+                assert!(runtime.outbox.lock().is_empty());
+                assert_eq!(scratch.tracker.target_zoom, if id == 0 { 2. } else { 1. });
+                for _ in 0..180 {
+                    scratch.tracker.step_manual_zoom(1. / 30.);
+                }
+                assert!((scratch.tracker.zoom - scratch.tracker.target_zoom).abs() < 0.01);
+            } else {
+                assert!(matches!(
+                    runtime.outbox.lock().last(),
+                    Some(DesktopToPhone::SetFocus { distance: None })
+                ));
+            }
+        }
+    }
     #[test]
     fn standalone_hand_gesture_routes_zoom_and_expires_hud_chip() {
         let runtime = Runtime::new(&phonecam_ui::views::state::Settings::default());

@@ -803,7 +803,6 @@ impl Render for AppView {
 
             let stage: gpui::AnyElement = if self.focus_preview {
                 div()
-                    .group("cinema")
                     .flex_1()
                     .size_full()
                     .relative()
@@ -816,10 +815,11 @@ impl Render for AppView {
                     .child(
                         div()
                             .absolute()
-                            .top(px(16.))
-                            .right(px(16.))
-                            .opacity(0.6)
-                            .group_hover("cinema", |s| s.opacity(1.))
+                            .top(px(0.))
+                            .right(px(0.))
+                            .p(px(20.))
+                            .opacity(0.)
+                            .hover(|s| s.opacity(1.))
                             .child(studio::button(
                                 widgets::Button::new("Exit full screen"),
                                 "exit-full",
@@ -903,7 +903,7 @@ impl Render for AppView {
                 input
                     .selected
                     .as_ref()
-                    .map(|_| studio::output_panel(self, &mut focus_ctx))
+                    .map(|_| studio::output_panel(self, &mut focus_ctx, view.clone()))
             } else {
                 let handle = &self.scroll_handles[self.tab.index()];
                 Some(panels::rail_with_ui(

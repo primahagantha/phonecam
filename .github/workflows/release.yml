@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag or release version (e.g. v1.6.6)'
+        description: 'Tag or release version (e.g. v1.6.7)'
         required: false
-        default: 'v1.6.6'
+        default: 'v1.6.7'
       force_release:
         description: 'Build a dry run with the gate closed. Never publish.'
         required: false

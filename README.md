@@ -27,13 +27,31 @@ Windows desktop UI in offline mode and Android 16 in BlueStacks. [View Android c
 
 Start at 720p30. Higher frame rates depend on the encoder, Windows camera backend and receiving app. For phone audio in a call use a separate route such as VB-Cable. Linux support, hand gestures, face tracking and background replacement are experimental.
 
-### Windows webcam input (development builds only)
+### Windows webcam input (1.6.7 candidate)
 
 Open the Windows desktop app and choose **Start camera** beside a webcam or a virtual camera such as NVIDIA Broadcast. Select **CamWisp Camera** in the receiving app. **Stop camera** returns to the input list. To use Android, choose **Connect phone**. When switching from Android, disconnect the phone and select **Switch input**. Windows inputs are video-only and require a compatible Media Foundation source.
 
 Use **Ctrl+B** to hide the panel and **F11** for full-screen video. **Esc** returns to the studio. **Appearance** previews an accent color and interface font before saving. These controls are in the source build after 1.6.6.
 
 This experimental mode is absent from the 1.6.6 installer. It needs a Windows Media Foundation source that can deliver NV12. Saved desktop effects apply. Physical webcam and NVIDIA Broadcast compatibility still need live testing. Avoid routing CamWisp Camera back into the selected source.
+
+### Studio 10 gesture guide (1.6.7 candidate)
+
+Turn on **Hand gestures** to use the default Studio 10 set. Hold a pose beside your face for half a second, then lower your hand. The illustrated guide shows each finger position. On Windows webcam input, the source app controls optical zoom and focus.
+
+| Pose | Action |
+| --- | --- |
+| Open palm | Lock or unlock face tracking when enabled |
+| V sign or thumbs up | Toggle 1× and 2× |
+| Shaka | Reset framing |
+| Index | 1.5× |
+| OK | 2.2× detail |
+| Fist | Return to 1× and unlock |
+| Three fingers | 1.25× |
+| Thumb, index and little finger | 1.75× |
+| Index and little finger | Request Android autofocus |
+
+The last four poses require the local hand landmark models. Studio 10 reads the full incoming frame before zoom. You can signal outside the visible crop if your hand is still inside the source camera view. Lower the source camera zoom first if necessary. The pointer effect pauses commands. Existing profiles retain their chosen set.
 
 ### Setup and updates in development builds
 
