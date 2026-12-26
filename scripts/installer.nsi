@@ -5,15 +5,15 @@
 !include "LogicLib.nsh"
 
 Name "CamWisp"
-OutFile "..\dist\installer\PhoneCam-Setup-1.6.5.exe"
+OutFile "..\dist\installer\PhoneCam-Setup-1.6.6.exe"
 InstallDir "$PROGRAMFILES64\PhoneCam"
 InstallDirRegKey HKLM "Software\PhoneCam" "Install_Dir"
 RequestExecutionLevel admin
 
 ; UI Configuration
 !define MUI_ABORTWARNING
-!define MUI_ICON "..\dist\unpacked\icon.ico"
-!define MUI_UNICON "..\dist\unpacked\icon.ico"
+!define MUI_ICON "..\assets\camwisp.ico"
+!define MUI_UNICON "..\assets\camwisp.ico"
 
 ; Pages
 !insertmacro MUI_PAGE_WELCOME
@@ -53,7 +53,7 @@ Section "CamWisp Core (required)" SecCore
   File "..\dist\unpacked\adb.exe"
   File "..\dist\unpacked\AdbWinApi.dll"
   File "..\dist\unpacked\AdbWinUsbApi.dll"
-  File "..\dist\unpacked\icon.ico"
+  File "..\assets\camwisp.ico"
   File "..\dist\unpacked\PhoneCam.apk"
 
   ; Install local offline AI vision models and ONNX Runtime DirectML (if staged)
@@ -95,9 +95,9 @@ Section "CamWisp Core (required)" SecCore
 
   ; Write uninstaller and Add/Remove Programs entry
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayName" "CamWisp"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayVersion" "1.6.5"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayVersion" "1.6.6"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "Publisher" "CamWisp"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayIcon" "$INSTDIR\icon.ico"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayIcon" "$INSTDIR\camwisp.ico"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "NoModify" 1
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "NoRepair" 1
@@ -109,11 +109,12 @@ Section "CamWisp Core (required)" SecCore
   RMDir "$SMPROGRAMS\PhoneCam"
   Delete "$INSTDIR\phonecam.exe"
 
+  ; Use a new icon path to invalidate stale Explorer shortcut cache entries.
   ; Shortcuts
   CreateDirectory "$SMPROGRAMS\CamWisp"
-  CreateShortcut "$SMPROGRAMS\CamWisp\CamWisp.lnk" "$INSTDIR\camwisp.exe" "" "$INSTDIR\icon.ico" 0
-  CreateShortcut "$SMPROGRAMS\CamWisp\Uninstall CamWisp.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\icon.ico" 0
-  CreateShortcut "$DESKTOP\CamWisp.lnk" "$INSTDIR\camwisp.exe" "" "$INSTDIR\icon.ico" 0
+  CreateShortcut "$SMPROGRAMS\CamWisp\CamWisp.lnk" "$INSTDIR\camwisp.exe" "" "$INSTDIR\camwisp.ico" 0
+  CreateShortcut "$SMPROGRAMS\CamWisp\Uninstall CamWisp.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\camwisp.ico" 0
+  CreateShortcut "$DESKTOP\CamWisp.lnk" "$INSTDIR\camwisp.exe" "" "$INSTDIR\camwisp.ico" 0
 
 SectionEnd
 
@@ -166,6 +167,7 @@ Section "Uninstall"
   Delete "$INSTDIR\adb.exe"
   Delete "$INSTDIR\AdbWinApi.dll"
   Delete "$INSTDIR\AdbWinUsbApi.dll"
+  Delete "$INSTDIR\camwisp.ico"
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\PhoneCam.apk"
   Delete "$INSTDIR\uninstall.exe"

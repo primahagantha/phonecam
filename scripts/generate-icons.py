@@ -1103,10 +1103,10 @@ def main() -> None:
     play_512.save(assets_dir / "playstore-icon-512.png", format="PNG", optimize=True)
     print("Wrote assets/playstore-icon-512.png (512x512)")
 
-    # 4. Multi-size Windows ICO (assets + dist/unpacked)
-    ordered_frames = [ico_frames[s] for s in ico_sizes]
-    write_multi_size_ico(assets_dir / "icon.ico", ordered_frames)
-    write_multi_size_ico(dist_unpacked / "icon.ico", ordered_frames)
+    # Keep Windows assets owned by build-camwisp-icons.ps1.
+    for destination in (assets_dir, dist_unpacked):
+        (destination / "icon.ico").write_bytes((assets_dir / "camwisp.ico").read_bytes())
+
     print("Wrote assets/icon.ico & dist/unpacked/icon.ico")
 
     # 5. Android Adaptive + Monochrome VectorDrawables

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.6.6]
+
+- Windows recognizes CamWisp Camera when Media Foundation omits the transform ID. Output now distinguishes delayed detection from a missing registration.
+- Windows shortcuts and Installed Apps use a dedicated CamWisp icon. Quit the app from the tray before upgrading.
+- Conflicting hand commands cancel pending gestures. Short face occlusions hold framing without carrying over focus or decorative landmarks. Background masks respond to consistent edge motion even at similar brightness.
+- Vision checks used synthetic frames. Real call quality, physical lens behavior, USB upgrades, cross-session access and accessibility testing remain open.
+
 ## [1.6.5] — Live Score
 
 - PhoneCam becomes CamWisp. The desktop executable is `camwisp.exe` and the Windows device is **CamWisp Camera**. Existing Android package identity, data directories and download filenames are retained.

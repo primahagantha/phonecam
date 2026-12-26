@@ -66,6 +66,10 @@ try {
     foreach ($img in $images) { $writer.Write($img.Data) }
 } finally { $writer.Dispose() }
 
+foreach ($aliasPath in "assets/icon.ico", "dist/unpacked/icon.ico") {
+    Copy-Item -LiteralPath "$root/assets/camwisp.ico" -Destination "$root/$aliasPath" -Force
+}
+
 $dir = "$root/apps/android/app/src/main/res/drawable"
 $head = '<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="128" android:viewportHeight="128">'
 foreach ($kind in 'foreground','monochrome') {

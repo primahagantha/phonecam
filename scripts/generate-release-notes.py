@@ -137,6 +137,13 @@ def generate_markdown(version, commits):
         md.append("- Windows multi-user sessions, upgrades and end-to-end video call compatibility remain unverified. Windows packages may be unsigned.")
         md.append("- Cargo audit during release preparation reported 14 unmaintained dependency warnings and one soundness warning for rustix 1.1.5. These remain under review.")
         md.append("- The 20-run call lab, eight-person setup study and screen reader checks are pending. Live Score is the release name, not a measured performance score.\n")
+    if version.lstrip("v") == "1.6.6":
+        md.append("### Windows camera and vision fixes")
+        md.append("- Windows 11 can now recognize CamWisp Camera when Media Foundation omits the transform ID. Output distinguishes delayed detection from missing registration.")
+        md.append("- Quit CamWisp from the tray before installing. Shortcuts now use the CamWisp icon path. If an old taskbar pin persists, unpin it and pin the updated Start menu entry.")
+        md.append("- Conflicting hand commands cancel the hold. Brief face loss keeps framing without reusing stale focus. Background edges react to repeated mask changes. Decorative AR hides when tracked hands cover the eyes or nose.")
+        md.append("### Validation limits")
+        md.append("Vision tests used synthetic inputs. Real gesture accuracy, fine hair, autofocus on physical lenses, USB upgrades, multi-user Windows sessions, live calls, screen readers and the user study remain unverified. The camera input is still Android.\n")
     raw_ver = version.lstrip('v')
     md.append("[Windows and Android screenshots](https://github.com/primahagantha/camwisp#readme)\n")
     # Highlights / Summary table

@@ -50,6 +50,19 @@ class ReleaseTests(unittest.TestCase):
             strings = Path(f"apps/android/app/src/main/res/{locale}/strings.xml")
             self.assertNotIn("PhoneCam", strings.read_text(encoding="utf-8"))
 
+    def test_windows_brand_assets(self):
+        from verify_windows_payload import verify_icon
+        icon = Path("assets/camwisp.ico").read_bytes()
+        for path in ("assets/icon.ico", "dist/unpacked/icon.ico"):
+            self.assertEqual(Path(path).read_bytes(), icon)
+        installer = Path("scripts/installer.nsi").read_text(encoding="utf-8")
+        for line in installer.splitlines():
+            if "CreateShortcut " in line or '"DisplayIcon"' in line:
+                self.assertIn(r"$INSTDIR\camwisp.ico", line)
+        verify_icon(icon, icon)
+        with self.assertRaises(ValueError):
+            verify_icon(icon, b"missing resources")
+
     def test_current(self):
         with patch.dict(os.environ, {}, clear=True):
             tag = guard()

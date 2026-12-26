@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag or release version (e.g. v1.6.5)'
+        description: 'Tag or release version (e.g. v1.6.6)'
         required: false
-        default: 'v1.6.5'
+        default: 'v1.6.6'
       force_release:
         description: 'Build a dry run with the gate closed. Never publish.'
         required: false
@@ -400,7 +400,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/unpacked
-          Copy-Item assets/camwisp.ico -Destination dist/unpacked/icon.ico -Force
+          Copy-Item assets/camwisp.ico -Destination dist/unpacked/camwisp.ico -Force
           Copy-Item target/release/camwisp.exe -Destination dist/unpacked/camwisp.exe -Force
           if (-not (Test-Path "dist/android/PhoneCam.apk" -PathType Leaf)) {
             throw "Required Android APK 'dist/android/PhoneCam.apk' is missing; refusing to bundle an empty placeholder APK."
@@ -578,6 +578,11 @@ jobs:
             Get-ChildItem -Path (Join-Path $portableDir "models") | ForEach-Object { Write-Host "  - $($_.Name) ($($_.Length) bytes)" }
           }
           Compress-Archive -Path "$portableDir/*" -DestinationPath "dist/PhoneCam-$tag-windows-x64.zip" -Force
+
+      - name: Verify desktop, registrar, camera DLLs, icon and vision payloads
+        shell: pwsh
+        run: |
+          python scripts/verify_windows_payload.py "${{ steps.build-installer.outputs.installer_path }}" (Get-Item dist/PhoneCam-*-windows-x64.zip).FullName
 
       - name: Upload Windows Installer artifact
         uses: actions/upload-artifact@v4
