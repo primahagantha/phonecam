@@ -13,12 +13,12 @@
   <meta property="og:description" content="Connect an Android phone to a Windows PC and select it as a camera in your call. Open source, with local effects and no watermark." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://primahagantha.github.io/camwisp/" />
-  <meta property="og:image" content="https://primahagantha.github.io/camwisp/assets/camwisp-preview.png" />
-  <meta property="og:image:alt" content="CamWisp desktop and Android interface illustration" />
+  <meta property="og:image" content="https://primahagantha.github.io/camwisp/assets/camwisp-desktop.png" />
+  <meta property="og:image:alt" content="CamWisp on Windows with pairing, lens, resolution and frame rate controls" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="CamWisp | Android webcam for Windows over USB or Wi-Fi" />
   <meta name="twitter:description" content="Turn your Android phone into a 1080p60/4K30 Windows webcam over USB or Wi-Fi. TLS 1.3 encrypted, 3D .cube LUTs, local effects, zero telemetry." />
-  <meta name="twitter:image" content="https://primahagantha.github.io/camwisp/assets/camwisp-preview.png" />
+  <meta name="twitter:image" content="https://primahagantha.github.io/camwisp/assets/camwisp-desktop.png" />
   <meta name="theme-color" content="#080B10" />
   <script type="application/ld+json">
   {
@@ -29,7 +29,7 @@
     "description": "Free Android webcam for Windows over USB and Wi-Fi with local video processing.",
     "softwareVersion": "1.6.5",
     "mainEntityOfPage": "https://primahagantha.github.io/camwisp/",
-    "image": "https://primahagantha.github.io/camwisp/assets/camwisp-preview.png",
+    "image": "https://primahagantha.github.io/camwisp/assets/camwisp-desktop.png",
     "featureList": ["USB and Wi-Fi", "Local background blur", "Windows virtual camera", "Desktop focus and framing controls", "3D LUT color presets", "No watermark"],
     "operatingSystem": "Windows 10, Windows 11, Android 10+ (TLS 1.3)",
     "applicationCategory": "MultimediaApplication",
@@ -199,9 +199,18 @@
           </div>
         </div>
 
-        <figure class="hero-media" aria-label="Illustration of the CamWisp desktop preview">
-          <img fetchpriority="high" src="assets/camwisp-preview.png" alt="Illustration of the CamWisp desktop preview and Android pairing controls" width="1200" height="680" />
-          <figcaption>Desktop and Android preview · Illustrated interface</figcaption>
+        <figure class="hero-media screens">
+          <div class="screen-options" role="group" aria-label="Select a screenshot">
+            <label><input type="radio" name="screen" value="desktop" checked><span>Windows</span></label>
+            <label><input type="radio" name="screen" value="android"><span>Android</span></label>
+            <label><input type="radio" name="screen" value="android-camera"><span>Camera</span></label>
+          </div>
+          <div class="screen-view">
+            <a href="assets/camwisp-desktop.png"><img src="assets/camwisp-desktop.png" alt="CamWisp on Windows with pairing, lens, resolution and frame rate controls" width="1080" height="720" /></a>
+            <a href="assets/camwisp-android.png"><img src="assets/camwisp-android.png" alt="CamWisp on Android with Wi-Fi pairing and USB connection options" width="515" height="755" /></a>
+            <a href="assets/camwisp-android-camera.png"><img src="assets/camwisp-android-camera.png" alt="Android camera selection with exposure and autofocus locks" width="515" height="755" /></a>
+          </div>
+          <figcaption>Windows desktop and Android 16 in BlueStacks. Select a screenshot to open it full size.</figcaption>
         </figure>
       </div>
     </section>
@@ -264,7 +273,7 @@
             <label><input type="radio" name="grade" value="mono">Monochrome</label>
             <label class="strength">Strength <input type="range" min="0" max="100" value="100" id="strength"><output for="strength">100%</output></label>
           </fieldset>
-          <figcaption>Illustrative browser preview with a sample photo. The desktop app applies a 3D LUT to your video.</figcaption>
+          <figcaption>Browser color demo using a generated sample photo. The desktop app applies a 3D LUT to your video.</figcaption>
         </figure>
 
         <figure class="gesture-demo" id="gesture-demo">

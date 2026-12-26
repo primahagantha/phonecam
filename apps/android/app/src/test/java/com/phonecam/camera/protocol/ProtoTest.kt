@@ -47,7 +47,7 @@ class ProtoTest {
             Framing.readGreeting(DataInputStream(ByteArrayInputStream(bytes)))
             throw AssertionError("expected a foreign magic to be rejected")
         } catch (expected: IOException) {
-            assertTrue(expected.message!!.contains("PhoneCam"))
+            assertTrue(expected.message!!.contains("CamWisp"))
         }
     }
 

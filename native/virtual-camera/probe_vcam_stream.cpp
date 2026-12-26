@@ -1,7 +1,7 @@
 /**
- * PhoneCam virtual camera probe.
+ * CamWisp virtual camera probe.
  *
- * Enumerates the system's video capture devices, then activates the PhoneCam
+ * Enumerates the system's video capture devices, then activates the CamWisp
  * virtual camera and reads frames through a source reader — exactly the path
  * OBS, Chrome or the Windows Camera app take.
  *
@@ -37,8 +37,6 @@
 #pragma comment(lib, "ole32.lib")
 
 namespace {
-
-constexpr const wchar_t* kDeviceNameMatch = L"PhoneCam";
 
 void PrintHr(const char* what, HRESULT hr) {
   std::printf("  %-42s 0x%08lX\n", what, static_cast<unsigned long>(hr));
@@ -102,25 +100,29 @@ int main(int argc, char** argv) {
 
   std::printf("Video capture devices: %u\n", deviceCount);
   IMFActivate* target = nullptr;
+  IMFActivate* legacy = nullptr;
   for (UINT32 i = 0; i < deviceCount; ++i) {
     WCHAR* name = nullptr;
     UINT32 nameLength = 0;
     devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &nameLength);
     std::printf("  [%u] %ls\n", i, name ? name : L"<unnamed>");
-    if (name != nullptr && std::wcsstr(name, kDeviceNameMatch) != nullptr && target == nullptr) {
+    if (name && !target && std::wcsstr(name, L"CamWisp Camera")) {
       target = devices[i];
-      target->AddRef();
+    } else if (name && !legacy && std::wcsstr(name, L"PhoneCam Camera")) {
+      legacy = devices[i];
     }
     CoTaskMemFree(name);
   }
+  if (!target) target = legacy;
+  if (target) target->AddRef();
 
   int exitCode = 0;
   if (target == nullptr) {
-    std::printf("\nRESULT: no PhoneCam camera found.\n"
+    std::printf("\nRESULT: no CamWisp Camera found.\n"
                 "Register it first: phonecam-vcam-register.exe --register (elevated).\n");
     exitCode = 1;
   } else if (listOnly) {
-    std::printf("\nRESULT: PhoneCam camera present.\n");
+    std::printf("\nRESULT: CamWisp Camera present.\n");
   } else {
     std::printf("\nActivating CamWisp Camera...\n");
 

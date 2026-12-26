@@ -634,7 +634,7 @@ int DoStatus() {
 }
 
 void PrintUsage() {
-  std::cout << "PhoneCam Virtual Camera Registrar (Windows 10 DirectShow & Windows 11 Media Foundation)\n"
+  std::cout << "CamWisp Virtual Camera Registrar (Windows 10 DirectShow & Windows 11 Media Foundation)\n"
                "Usage:\n"
                "  phonecam-vcam-register.exe --register [--directshow]\n"
                "  phonecam-vcam-register.exe register [--directshow]\n"

@@ -11,6 +11,24 @@ SITE = Path(__file__).resolve().parents[1] / "website"
 
 
 class PagesTests(unittest.TestCase):
+    def test_published_screenshots(self):
+        home = (SITE / "index.html").read_text(encoding="utf-8")
+        readme = (SITE.parent / "README.md").read_text(encoding="utf-8")
+        deploy = (SITE.parent / ".github/workflows/pages.yml").read_text(encoding="utf-8")
+        for page in (home, readme, deploy, (SITE / "docs.html").read_text(encoding="utf-8")):
+            self.assertNotIn("camwisp-preview.png", page)
+        for screen in ("desktop", "android", "android-camera"):
+            path = f"assets/camwisp-{screen}.png"
+            self.assertIn(path, readme)
+            self.assertIn(path, deploy)
+            self.assertIn(f'href="{path}"', home)
+            self.assertIn(f'src="{path}"', home)
+            data = (SITE.parent / path).read_bytes()
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+            width, height = (int.from_bytes(data[i:i+4], "big") for i in (16, 20))
+            self.assertEqual(width > height, screen == "desktop")
+            self.assertIn(f'width="{width}" height="{height}"', home)
+
     def test_discovery_and_local_links(self):
         urls = {node.text for node in ET.parse(SITE / "sitemap.xml").iterfind(".//{*}loc")}
         for file, kind in (("index.html", "SoftwareApplication"), ("docs.html", "TechArticle")):

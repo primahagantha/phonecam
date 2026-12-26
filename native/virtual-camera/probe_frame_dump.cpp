@@ -1,5 +1,5 @@
 /**
- * Saves one frame from the PhoneCam virtual camera as a PNG.
+ * Saves one frame from the CamWisp virtual camera as a PNG.
  *
  * Used to check what a consumer actually sees — specifically that the
  * disconnected placeholder carries readable text rather than a blank rectangle.
@@ -173,17 +173,21 @@ int main(int argc, char** argv) {
   if (FAILED(hr)) { std::printf("enumeration failed\n"); return 1; }
 
   IMFActivate* target = nullptr;
+  IMFActivate* legacy = nullptr;
   for (UINT32 i = 0; i < count; ++i) {
     WCHAR* name = nullptr;
     UINT32 nameLength = 0;
     devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &nameLength);
-    if (name != nullptr && std::wcsstr(name, L"PhoneCam") != nullptr && target == nullptr) {
+    if (name && !target && std::wcsstr(name, L"CamWisp Camera")) {
       target = devices[i];
-      target->AddRef();
+    } else if (name && !legacy && std::wcsstr(name, L"PhoneCam Camera")) {
+      legacy = devices[i];
     }
     CoTaskMemFree(name);
   }
-  if (target == nullptr) { std::printf("PhoneCam camera not found\n"); return 1; }
+  if (!target) target = legacy;
+  if (target) target->AddRef();
+  if (target == nullptr) { std::printf("CamWisp Camera not found\n"); return 1; }
 
   IMFMediaSource* source = nullptr;
   hr = target->ActivateObject(IID_PPV_ARGS(&source));

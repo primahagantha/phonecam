@@ -72,16 +72,22 @@ Section "CamWisp Core (required)" SecCore
   ; Configure Windows Defender Firewall rules for Wi-Fi pairing & streaming
   DetailPrint "Configuring Windows Defender Firewall rules..."
   nsExec::Exec 'netsh advfirewall firewall delete rule name="PhoneCam TCP"'
+  Pop $0
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="CamWisp TCP"'
+  Pop $0
   nsExec::Exec 'netsh advfirewall firewall delete rule name="PhoneCam UDP"'
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="PhoneCam TCP" dir=in action=allow program="$INSTDIR\camwisp.exe" protocol=TCP localport=48721 remoteip=localsubnet profile=private'
+  Pop $0
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="CamWisp UDP"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="CamWisp TCP" dir=in action=allow program="$INSTDIR\camwisp.exe" protocol=TCP localport=48721 remoteip=localsubnet profile=private'
   Pop $0
   ${If} $0 != 0
-    DetailPrint "Warning: failed to add PhoneCam TCP firewall rule (exit $0)."
+    DetailPrint "Warning: failed to add CamWisp TCP firewall rule (exit $0)."
   ${EndIf}
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="PhoneCam UDP" dir=in action=allow program="$INSTDIR\camwisp.exe" protocol=UDP localport=48720 remoteip=localsubnet profile=private'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="CamWisp UDP" dir=in action=allow program="$INSTDIR\camwisp.exe" protocol=UDP localport=48720 remoteip=localsubnet profile=private'
   Pop $0
   ${If} $0 != 0
-    DetailPrint "Warning: failed to add PhoneCam UDP firewall rule (exit $0)."
+    DetailPrint "Warning: failed to add CamWisp UDP firewall rule (exit $0)."
   ${EndIf}
 
   ; Write installation path into registry
@@ -127,7 +133,13 @@ Section "Uninstall"
   ; Remove Windows Defender Firewall rules
   DetailPrint "Removing Windows Defender Firewall rules..."
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="PhoneCam TCP"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="CamWisp TCP"'
+  Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="PhoneCam UDP"'
+  Pop $0
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="CamWisp UDP"'
+  Pop $0
 
   ; Remove shortcuts
   Delete "$DESKTOP\CamWisp.lnk"
@@ -142,7 +154,7 @@ Section "Uninstall"
   RMDir /r "$INSTDIR\models"
 
   ; Remove shared-memory framebus backing file & ProgramData directory
-  DetailPrint "Cleaning $COMMONPROGRAMDATA\PhoneCam framebus..."
+  DetailPrint "Cleaning the CamWisp frame buffer..."
   Delete "$COMMONPROGRAMDATA\PhoneCam\framebuffer-v2.bin"
   RMDir "$COMMONPROGRAMDATA\PhoneCam"
 

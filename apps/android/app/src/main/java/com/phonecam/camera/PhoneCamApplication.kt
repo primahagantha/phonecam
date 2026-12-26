@@ -19,7 +19,7 @@ class PhoneCamApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         Log.configure(this, LogLevel.INFO)
-        Log.i("PhoneCam ${BuildConfig.VERSION_NAME} starting on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT})")
+        Log.i("CamWisp ${BuildConfig.VERSION_NAME} starting on ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT})")
         installCrashLogger()
     }
 

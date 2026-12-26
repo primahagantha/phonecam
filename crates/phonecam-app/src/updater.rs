@@ -402,7 +402,7 @@ fn fetch_latest_release_json(current_version: &str) -> Result<String, String> {
             .collect()
     }
 
-    let user_agent = to_wide_null(&format!("PhoneCam-Desktop/{current_version}"));
+    let user_agent = to_wide_null(&format!("CamWisp-Desktop/{current_version}"));
     let host = to_wide_null(GITHUB_API_HOST);
     let path = to_wide_null(GITHUB_API_PATH);
 
@@ -592,7 +592,7 @@ fn fetch_latest_release_json(current_version: &str) -> Result<String, String> {
 
 #[cfg(not(windows))]
 fn fetch_latest_release_json(current_version: &str) -> Result<String, String> {
-    let user_agent = format!("User-Agent: PhoneCam-Desktop/{current_version}");
+    let user_agent = format!("User-Agent: CamWisp-Desktop/{current_version}");
     let output = std::process::Command::new("curl")
         .args([
             "-fsSL",

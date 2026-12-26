@@ -35,6 +35,21 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(f'repository = "{metadata["repository"]}"', read("Cargo.toml"))
         self.assertIn('id="vision-controls"', read("website/docs.html"))
 
+    def test_camwisp_display_names_and_legacy_cleanup(self):
+        installer = Path("scripts/installer.nsi").read_text(encoding="utf-8")
+        for protocol in ("TCP", "UDP"):
+            self.assertIn(f'add rule name="CamWisp {protocol}"', installer)
+            self.assertNotIn(f'add rule name="PhoneCam {protocol}"', installer)
+            for brand in ("CamWisp", "PhoneCam"):
+                self.assertEqual(installer.count(f'delete rule name="{brand} {protocol}"'), 2)
+        for probe in ("probe_frame_dump.cpp", "probe_vcam_stream.cpp"):
+            source = (Path("native/virtual-camera") / probe).read_text(encoding="utf-8")
+            self.assertIn('L"CamWisp Camera"', source)
+            self.assertIn('L"PhoneCam Camera"', source)
+        for locale in ("values", "values-in"):
+            strings = Path(f"apps/android/app/src/main/res/{locale}/strings.xml")
+            self.assertNotIn("PhoneCam", strings.read_text(encoding="utf-8"))
+
     def test_current(self):
         with patch.dict(os.environ, {}, clear=True):
             tag = guard()

@@ -18,7 +18,7 @@ Shipping unsigned Windows installers (`.exe`) and virtual camera `.dll` files tr
 2. Submit an Open Source application at [signpath.org](https://signpath.org/) pointing to `https://github.com/primahagantha/camwisp`.
 3. Once approved, create a SignPath project (`phonecam`), a release signing policy (`release-signing`), and two artifact configurations:
    - `windows-binaries-zip`: signs `phonecam.exe`, `PhoneCamVirtualCamera.dll`, `PhoneCamDirectShowCam.dll`, and `phonecam-vcam-register.exe`.
-   - `windows-installer-exe`: signs the final `PhoneCam-Setup-<version>.exe` NSIS installer.
+   - `windows-installer-exe`: signs the final `CamWisp-Setup-<version>.exe` NSIS installer.
 
 ### Enabling Automatic Signing in `.github/workflows/release.yml`
 The release workflow already includes gated SignPath.io steps that remain silent/green until secrets are added, and activate automatically once configured:
@@ -78,7 +78,7 @@ Manifest templates live in:
 - [`packaging/winget/PhoneCam.PhoneCam.locale.en-US.yaml`](../packaging/winget/PhoneCam.PhoneCam.locale.en-US.yaml)
 
 **Submission workflow (after publishing a GitHub Release):**
-1. Copy the SHA-256 hash of `PhoneCam-Setup-<version>.exe` from the release `SHA256SUMS.txt` into `InstallerSha256` and update `PackageVersion` / `InstallerUrl` / `ReleaseNotesUrl`.
+1. Copy the SHA-256 hash of `CamWisp-Setup-<version>.exe` from the release `SHA256SUMS.txt` into `InstallerSha256` and update `PackageVersion` / `InstallerUrl` / `ReleaseNotesUrl`.
 2. Validate locally on Windows:
    ```powershell
    winget validate --manifest packaging\winget
@@ -89,7 +89,7 @@ Manifest templates live in:
 ### 3.2 Scoop (`ScoopInstaller/Extras` or Personal Bucket)
 Manifest template: [`packaging/scoop/phonecam.json`](../packaging/scoop/phonecam.json).
 
-- Targets the portable archive (`PhoneCam-v<version>-windows-x64.zip`).
+- Targets the portable archive (`CamWisp-v<version>-windows-x64.zip`).
 - Includes `checkver` (GitHub Releases) and `autoupdate` pointing directly at `$baseurl/SHA256SUMS.txt` so bucket bots update hashes automatically.
 - **Test locally:**
   ```powershell
@@ -100,7 +100,7 @@ Manifest template: [`packaging/scoop/phonecam.json`](../packaging/scoop/phonecam
 ### 3.3 Obtainium (Android — Works Immediately)
 Config template: [`packaging/obtainium.json`](../packaging/obtainium.json).
 
-- Points to `https://github.com/primahagantha/camwisp` with `autoApkFilterByArch: true` so Obtainium automatically selects `PhoneCam-arm64-v8a.apk`, `PhoneCam-armeabi-v7a.apk`, `PhoneCam-x86_64.apk`, or `PhoneCam.apk`.
+- Points to `https://github.com/primahagantha/camwisp` with `autoApkFilterByArch: true` so Obtainium automatically selects `CamWisp-arm64-v8a.apk`, `CamWisp-armeabi-v7a.apk`, `CamWisp-x86_64.apk`, or `CamWisp.apk`.
 - Users can either:
   1. Open Obtainium -> **Add App** -> paste `https://github.com/primahagantha/camwisp`, or
   2. Download/import `packaging/obtainium.json` via **Import/Export**.
@@ -132,14 +132,14 @@ Run through this checklist before public announcement posts to maximize trust an
 ### Pre-Launch Gates
 - [ ] Persistent Android release keystore configured (`setup-android-signing.ps1 -ApplyGitHubSecrets`) and verified on a live release tag.
 - [ ] SignPath.io (or Authenticode) Windows signing active, or clear SHA-256 verification instructions in release notes.
-- [ ] `assets/hero-showcase.png` captured in **100% English** on both Desktop and Android.
-- [ ] Short 15-second demo clip showing live 1080p60 USB streaming + Task Manager CPU/RSS sampled per [`docs/benchmarks.md`](benchmarks.md) + OBS Studio receiving `PhoneCam Camera`.
+- [ ] Capture `assets/camwisp-desktop.png`, `assets/camwisp-android.png` and `assets/camwisp-android-camera.png` in English. Use the GPUI UI-only example and BlueStacks with the published APK. Keep pairing codes, addresses and personal data out of the frame.
+- [ ] Short 15-second demo clip showing live 1080p60 USB streaming + Task Manager CPU/RSS sampled per [`docs/benchmarks.md`](benchmarks.md) + OBS Studio receiving `CamWisp Camera`.
 - [ ] Populate real measured stopwatch glass-to-glass latency, CPU %, and RSS numbers following [`docs/benchmarks.md`](benchmarks.md).
 - [ ] Tag 3–5 approachable issues as `good first issue` / `help wanted` (e.g. Linux `v4l2loopback` live testing, native OBS source plugin, macOS CoreMediaIO, DXVA2/D3D11VA hardware decode).
 
 ### Launch Channels (Ordered by Signal-to-Noise)
 1. **Show HN (`news.ycombinator.com`)**
-   - *Suggested title:* `Show HN: PhoneCam – Open-source Android webcam in Rust + GPUI + C++ Win10/11 VCam`
+   - *Suggested title:* `Show HN: CamWisp – Open-source Android webcam in Rust + GPUI + C++ Win10/11 VCam`
    - *Comment angle:* Lead with the engineering story — single-process Rust + Zed's GPUI (zero Electron/Chromium bloat), TLS 1.3 + certificate pinning, 68-byte seqlock shared memory framebus, and why we wrote 100% open-source user-mode virtual cameras for both Windows 11 (`MFCreateVirtualCamera`) and Windows 10 (DirectShow COM) instead of unsigned kernel drivers.
 2. **`r/rust` & *This Week in Rust***
    - Highlight production Windows GPUI usage, zero-allocation AVX2/SSE2 color conversion, tetrahedral 3D `.cube` LUTs, and Rust JNI (`phonecam-android-core`).

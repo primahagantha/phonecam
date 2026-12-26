@@ -262,7 +262,7 @@ object GitHubUpdateChecker {
                 instanceFollowRedirects = true
                 useCaches = false
                 setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "PhoneCam-Android/$currentVersion")
+                setRequestProperty("User-Agent", "CamWisp-Android/$currentVersion")
             }
 
             val code = connection.responseCode

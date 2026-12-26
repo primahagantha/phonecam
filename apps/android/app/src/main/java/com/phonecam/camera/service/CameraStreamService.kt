@@ -589,8 +589,8 @@ class CameraStreamService : Service() {
         private const val NOTIFICATION_ID = 4201
         private const val REQUEST_OPEN = 10
         private const val REQUEST_STOP = 11
-        private const val WAKE_LOCK_TAG = "PhoneCam::StreamWakeLock"
-        private const val WIFI_LOCK_TAG = "PhoneCam::WifiLock"
+        private const val WAKE_LOCK_TAG = "CamWisp::StreamWakeLock"
+        private const val WIFI_LOCK_TAG = "CamWisp::WifiLock"
 
         internal fun computeForegroundServiceType(
             sdkInt: Int,

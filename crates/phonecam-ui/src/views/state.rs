@@ -747,7 +747,7 @@ impl AppState {
                         let lower = e.message.to_lowercase();
                         let clean = if lower.contains("no service started")
                             || lower.contains("component class") && lower.contains("not found")
-                            || lower.contains("phonecam app") && lower.contains("not found")
+                            || (lower.contains("camwisp app") || lower.contains("phonecam app")) && lower.contains("not found")
                             || lower.contains("service") && lower.contains("not found")
                         {
                             "Could not start CamWisp on the phone. Please open the CamWisp app on your phone and try again.".to_string()

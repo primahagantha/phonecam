@@ -138,8 +138,7 @@ def generate_markdown(version, commits):
         md.append("- Cargo audit during release preparation reported 14 unmaintained dependency warnings and one soundness warning for rustix 1.1.5. These remain under review.")
         md.append("- The 20-run call lab, eight-person setup study and screen reader checks are pending. Live Score is the release name, not a measured performance score.\n")
     raw_ver = version.lstrip('v')
-    if raw_ver == "1.6.5":
-        md.append("![CamWisp desktop and Android interface illustration](https://raw.githubusercontent.com/primahagantha/camwisp/v1.6.5/assets/camwisp-preview.png)\n")
+    md.append("[Windows and Android screenshots](https://github.com/primahagantha/camwisp#readme)\n")
     # Highlights / Summary table
     md.append("### Release Assets & Artifacts")
     md.append(f"- **Windows 10/11 x64 Installer**: `CamWisp-Setup-{raw_ver}.exe` (NSIS installer including desktop app, open-source Win11 Media Foundation & Win10 DirectShow virtual camera binaries, bundled ADB, firewall rules, and Android APK)")

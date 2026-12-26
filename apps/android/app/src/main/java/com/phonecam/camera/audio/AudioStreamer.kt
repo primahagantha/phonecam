@@ -81,7 +81,7 @@ class AudioStreamer(
                 running.set(true)
                 val thread = Thread({
                     runAudioLoop(host, port, generation)
-                }, "PhoneCam-AudioStreamer")
+                }, "CamWisp-AudioStreamer")
                 thread.isDaemon = true
                 workerThread = thread
                 thread.start()

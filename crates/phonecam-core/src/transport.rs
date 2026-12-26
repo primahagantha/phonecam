@@ -43,7 +43,7 @@ pub enum ReadResult {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
-    #[error("port {port} is already in use. Another PhoneCam instance may be running.")]
+    #[error("port {port} is already in use. Another CamWisp instance may be running.")]
     PortInUse { port: u16 },
     #[error("could not bind {address}: {source}")]
     Bind {

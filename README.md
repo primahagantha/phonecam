@@ -12,7 +12,12 @@ Mount your phone once. Change focus, switch lenses and frame your shot from the 
 
 **1.6.5 · Live Score** · Formerly PhoneCam. See the [changes and known limits](CHANGELOG.md).
 
-![CamWisp desktop and Android interface illustration](assets/camwisp-preview.png)
+<p align="center">
+  <a href="assets/camwisp-desktop.png"><img src="assets/camwisp-desktop.png" width="66%" alt="CamWisp Windows camera settings and pairing controls"></a>
+  <a href="assets/camwisp-android.png"><img src="assets/camwisp-android.png" width="30%" alt="CamWisp Android pairing over Wi-Fi or USB"></a>
+</p>
+
+Windows desktop UI in offline mode and Android 16 in BlueStacks. [View Android camera controls](assets/camwisp-android-camera.png).
 
 ## First call
 

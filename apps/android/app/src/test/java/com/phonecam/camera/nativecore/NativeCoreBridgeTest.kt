@@ -55,14 +55,14 @@ class NativeCoreBridgeTest {
             NativeCore.decodeServerGreeting(badMagic)
             fail("expected IOException on bad greeting magic")
         } catch (expected: IOException) {
-            assertTrue(expected.message.orEmpty().contains("PhoneCam"))
+            assertTrue(expected.message.orEmpty().contains("CamWisp"))
         }
 
         try {
             NativeCore.decodeServerGreeting(ByteArray(12))
             fail("expected IOException on truncated greeting")
         } catch (expected: IOException) {
-            assertTrue(expected.message.orEmpty().contains("PhoneCam"))
+            assertTrue(expected.message.orEmpty().contains("CamWisp"))
         }
     }
 

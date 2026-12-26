@@ -88,14 +88,14 @@ pub fn compute_pair_request_auth(
 pub fn decode_server_greeting(bytes: &[u8]) -> Result<[u8; 34], NativeError> {
     if bytes.len() != SERVER_GREETING_SIZE {
         return Err(NativeError::Io(format!(
-            "not a PhoneCam peer (greeting length={}, expected {})",
+            "not a CamWisp peer (greeting length={}, expected {})",
             bytes.len(),
             SERVER_GREETING_SIZE
         )));
     }
     let greeting = ServerGreeting::parse(bytes).map_err(|_| {
         let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        NativeError::Io(format!("not a PhoneCam peer (magic=0x{magic:08X})"))
+        NativeError::Io(format!("not a CamWisp peer (magic=0x{magic:08X})"))
     })?;
     let mut out = [0u8; 34];
     out[0] = greeting.proto_version;
@@ -536,7 +536,7 @@ pub fn parse_discovery_beacon(json_bytes: &[u8]) -> Option<String> {
     let name = raw
         .name
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "PhoneCam Desktop".to_string());
+        .unwrap_or_else(|| "CamWisp Desktop".to_string());
     let paired_device_ids: Vec<String> = raw
         .paired_device_ids
         .into_iter()
@@ -800,10 +800,10 @@ pub extern "system" fn Java_com_phonecam_camera_nativecore_NativeCore_decodeServ
             let raw = read_exact_jbyte_array::<SERVER_GREETING_SIZE>(
                 env,
                 &bytes,
-                || NativeError::Io("not a PhoneCam peer (greeting is null)".into()),
+                || NativeError::Io("not a CamWisp peer (greeting is null)".into()),
                 |len| {
                     NativeError::Io(format!(
-                        "not a PhoneCam peer (greeting length={len}, expected {SERVER_GREETING_SIZE})"
+                        "not a CamWisp peer (greeting length={len}, expected {SERVER_GREETING_SIZE})"
                     ))
                 },
             )?;
@@ -1265,17 +1265,17 @@ mod tests {
         assert_eq!(decoded[1], HandshakeStatus::Ok as u8);
         assert_eq!(&decoded[2..34], nonce.as_slice());
 
-        // Bad magic throws IOException containing "PhoneCam".
+        // Bad magic throws IOException containing "CamWisp".
         let mut bad_magic = raw.clone();
         bad_magic[0] = b'X';
         match decode_server_greeting(&bad_magic) {
-            Err(NativeError::Io(msg)) => assert!(msg.contains("PhoneCam"), "msg={msg}"),
+            Err(NativeError::Io(msg)) => assert!(msg.contains("CamWisp"), "msg={msg}"),
             other => panic!("unexpected: {other:?}"),
         }
 
-        // Bad length throws IOException containing "PhoneCam".
+        // Bad length throws IOException containing "CamWisp".
         match decode_server_greeting(&raw[..39]) {
-            Err(NativeError::Io(msg)) => assert!(msg.contains("PhoneCam"), "msg={msg}"),
+            Err(NativeError::Io(msg)) => assert!(msg.contains("CamWisp"), "msg={msg}"),
             other => panic!("unexpected: {other:?}"),
         }
     }

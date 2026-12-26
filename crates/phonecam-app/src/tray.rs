@@ -574,7 +574,7 @@ pub fn save_diagnostics_dialog(hwnd: Option<isize>) -> SaveDialogResult {
     };
 
     let mut file_buf = [0u16; 1024];
-    let default_name: Vec<u16> = "phonecam-diagnostics.txt\0".encode_utf16().collect();
+    let default_name: Vec<u16> = "camwisp-diagnostics.txt\0".encode_utf16().collect();
     file_buf[..default_name.len()].copy_from_slice(&default_name);
 
     let filter: Vec<u16> = "Text files (*.txt)\0*.txt\0All files (*.*)\0*.*\0\0"

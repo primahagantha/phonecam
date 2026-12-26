@@ -36,7 +36,7 @@ enum class LogLevel(val order: Int, val label: String) {
 object Log {
     private const val MAX_MEMORY_LINES = 500
     private const val MAX_FILE_BYTES = 512L * 1024L
-    private const val TAG = "PhoneCam"
+    private const val TAG = "CamWisp"
 
     private val lines = ArrayDeque<String>(MAX_MEMORY_LINES)
     private val fileLock = Any()

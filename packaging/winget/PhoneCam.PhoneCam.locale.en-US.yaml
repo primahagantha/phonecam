@@ -1,24 +1,24 @@
-# Created with PhoneCam packaging template
+# Created with CamWisp packaging template
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 
 PackageIdentifier: PhoneCam.PhoneCam
-PackageVersion: 1.6.1
+PackageVersion: 1.6.5
 PackageLocale: en-US
-Publisher: PhoneCam
+Publisher: CamWisp
 PublisherUrl: https://github.com/primahagantha/camwisp
 PublisherSupportUrl: https://github.com/primahagantha/camwisp/issues
-Author: PhoneCam Contributors
-PackageName: PhoneCam
+Author: CamWisp Contributors
+PackageName: CamWisp
 PackageUrl: https://github.com/primahagantha/camwisp
 License: MIT OR Apache-2.0
 LicenseUrl: https://github.com/primahagantha/camwisp/blob/master/LICENSE
 ShortDescription: Free, open-source native Rust Android-to-PC webcam with user-mode Windows 10/11 virtual camera.
 Description: |-
-  PhoneCam turns your Android phone into a low-latency PC webcam over USB or Wi-Fi
+  CamWisp turns your Android phone into a low-latency PC webcam over USB or Wi-Fi
   with no resolution paywalls, no watermarks, and zero telemetry. Built as a single
   native Rust + GPUI desktop binary paired with a 100% open-source
   C++17 user-mode virtual camera for Windows 10 (DirectShow) and Windows 11 (Media Foundation).
-Moniker: phonecam
+Moniker: camwisp
 Tags:
   - android
   - camera
@@ -28,6 +28,6 @@ Tags:
   - streaming
   - virtual-camera
   - webcam
-ReleaseNotesUrl: https://github.com/primahagantha/camwisp/releases/tag/v1.6.1
+ReleaseNotesUrl: https://github.com/primahagantha/camwisp/releases/tag/v1.6.5
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

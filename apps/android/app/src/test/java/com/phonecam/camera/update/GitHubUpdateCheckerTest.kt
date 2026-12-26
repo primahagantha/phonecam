@@ -280,7 +280,7 @@ class GitHubUpdateCheckerTest {
             )
 
             assertEquals("application/vnd.github+json", server.lastAcceptHeader.get())
-            assertEquals("PhoneCam-Android/1.4.0", server.lastUserAgentHeader.get())
+            assertEquals("CamWisp-Android/1.4.0", server.lastUserAgentHeader.get())
             assertTrue("expected UpdateAvailable, got $result", result is UpdateCheckState.UpdateAvailable)
             val available = result as UpdateCheckState.UpdateAvailable
             assertEquals("v1.5.0", available.release.tagName)

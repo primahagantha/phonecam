@@ -830,3 +830,18 @@ pre code {
 .strength input { grid-column: 1/-1; grid-row: 2; width: 100%; height: 28px; }
 .grade figcaption { grid-column: 1/-1; }
 @media (max-width: 800px) { .grade { grid-template-columns: 1fr; } .grade fieldset { display: flex; flex-wrap: wrap; gap: 0 16px; } .grade .strength { width: 100%; } }
+
+.screens { padding: 12px; }
+.screen-options { display: flex; gap: 4px; margin-bottom: 12px; }
+.screen-options label { position: relative; flex: 1; text-align: center; cursor: pointer; }
+.screen-options input { position: absolute; opacity: 0; inset: 0; width: 100%; height: 100%; cursor: pointer; }
+.screen-options span { display: block; padding: 11px 2px; font-size: 14px; border-radius: 8px; color: var(--text-secondary); }
+.screen-options input:checked + span { color: var(--text-primary); background: var(--bg-surface-elevated); box-shadow: inset 0 -2px #51e5c2; }
+.screen-options input:focus-visible + span { outline: 2px solid #51e5c2; }
+.screen-view { display: grid; justify-items: center; }
+.screen-view a { display: none; }
+.screen-view a:not(:first-child) { width: min(100%, 302px); }
+.screens:not(:has(input:not([value="desktop"]):checked)) .screen-view a:first-child,
+.screens:has([value="android"]:checked) .screen-view a:nth-child(2),
+.screens:has([value="android-camera"]:checked) .screen-view a:nth-child(3) { display: block; }
+.screens figcaption { padding-bottom: 0; }
