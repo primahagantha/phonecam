@@ -12,7 +12,7 @@ use gpui::prelude::*;
 use gpui::{div, px, AnyElement, Hsla, ScrollHandle, SharedString};
 
 use crate::theme::rules;
-use crate::theme::{hsla_from_hex, Accent, Fonts, Radius, Space, Status, Text, Tone, Type, SHELL};
+use crate::theme::{Accent, Fonts, Radius, Space, Status, Text, Tone, Type, SHELL};
 use crate::views::effects::{push_effect, SideEffect, Tab};
 use crate::views::state::{
     camera_facing_label, forget_button_label, format_battery, format_log_time,
@@ -252,7 +252,7 @@ pub fn status_strip_with_ui(
         rules::vcam_consumer_summary(state.vcam_state(), streaming, state.vcam_consumers());
     let vcam_pill_text = match vcam_consumers {
         Some(c) => format!("{vcam_label} · {c}"),
-        None => vcam_label,
+        None => format!("Output · {vcam_label}"),
     };
     let vcam_dot_tone = if state.vcam_state() == Some("error") {
         Some(Tone::Danger)
@@ -286,11 +286,6 @@ pub fn status_strip_with_ui(
         .flex_shrink_0()
         .items_center()
         .gap(px(Space::MD))
-        .rounded(px(Radius::PILL))
-        .border_1()
-        .border_color(tone.border())
-        .bg(tone.fill())
-        .px(px(10.0))
         .py(px(4.0));
 
     if show_real_state_dot {
@@ -346,11 +341,6 @@ pub fn status_strip_with_ui(
         .flex_shrink_0()
         .items_center()
         .gap(px(Space::MD))
-        .rounded(px(Radius::PILL))
-        .border_1()
-        .border_color(SHELL.border)
-        .bg(SHELL.control)
-        .px(px(10.0))
         .py(px(4.0));
     if let Some(dot_tone) = vcam_dot_tone {
         vcam_pill = vcam_pill.child(status_dot(dot_tone));
@@ -389,12 +379,12 @@ pub fn status_strip_with_ui(
         .rounded(px(Radius::SM))
         .border_1()
         .border_color(if ui.show_updates {
-            Accent::DEFAULT.alpha(0.75)
+            Accent::main().alpha(0.75)
         } else {
             SHELL.control_border
         })
         .bg(if ui.show_updates {
-            Accent::DEFAULT.alpha(0.14)
+            Accent::main().alpha(0.14)
         } else {
             SHELL.control
         })
@@ -402,7 +392,7 @@ pub fn status_strip_with_ui(
         .py(px(5.0))
         .cursor_pointer()
         .hover(|s| s.border_color(SHELL.control_border_hover).bg(SHELL.hover))
-        .focus(|s| s.border_color(Accent::HOVER))
+        .focus(|s| s.border_color(Accent::hover()))
         .font(Fonts::sans())
         .text_size(px(Type::XS))
         .font_weight(gpui::FontWeight::MEDIUM)
@@ -432,7 +422,7 @@ pub fn status_strip_with_ui(
                 .w(px(6.0))
                 .h(px(6.0))
                 .rounded(px(Radius::PILL))
-                .bg(Accent::DEFAULT),
+                .bg(Accent::main()),
         );
     }
     if let Some(ctx) = focus.as_deref_mut() {
@@ -444,7 +434,7 @@ pub fn status_strip_with_ui(
     // Preferences button
     let toggle_prefs_cb = callbacks.on_toggle_preferences.clone();
     right_cluster = right_cluster.child(
-        Button::new("Preferences")
+        Button::ghost("Preferences")
             .id("top-preferences-gear")
             .selected(ui.show_preferences)
             .focus_with(focus, "top-preferences-gear")
@@ -459,7 +449,7 @@ pub fn status_strip_with_ui(
         .flex()
         .flex_row()
         .flex_shrink_0()
-        .h(px(54.0))
+        .h(px(48.0))
         .items_center()
         .justify_between()
         .gap(px(16.0))
@@ -653,7 +643,7 @@ pub fn toast(message: &str) -> AnyElement {
             div()
                 .rounded(px(Radius::MD))
                 .border_1()
-                .border_color(Accent::DEFAULT.alpha(0.6))
+                .border_color(Accent::main().alpha(0.6))
                 .bg(SHELL.hover)
                 .px(px(Space::PAD))
                 .py(px(Space::LG))
@@ -868,24 +858,18 @@ pub fn rail_with_ui(
         .flex_shrink_0()
         .border_b_1()
         .border_color(SHELL.border)
-        .px(px(14.0))
-        .py(px(12.0))
+        .px(px(8.0))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
-                .rounded(px(Radius::PILL))
-                .border_1()
-                .border_color(SHELL.border)
-                .bg(SHELL.recessed)
-                .p(px(3.0))
                 .children(Tab::ALL.iter().map(|entry| {
                     let selected = *entry == tab;
                     let target = *entry;
                     let hint_text = entry.hint();
-                    let active_bg = hsla_from_hex(0x1a2330);
+
                     let mut tab_el = div()
                         .id(gpui::ElementId::Name(SharedString::from(format!(
                             "tab-{}",
@@ -896,25 +880,23 @@ pub fn rail_with_ui(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(Radius::PILL))
                         .px(px(8.0))
-                        .py(px(7.0))
+                        .py(px(16.0))
                         .font(Fonts::sans())
-                        .text_size(px(Type::XS))
+                        .text_size(px(Type::TWO_SM))
                         .font_weight(if selected {
                             gpui::FontWeight::SEMIBOLD
                         } else {
                             gpui::FontWeight::MEDIUM
                         })
-                        .text_color(if selected { Text::PRIMARY } else { Text::MUTED })
-                        .bg(if selected {
-                            active_bg
+                        .text_color(if selected {
+                            Accent::main()
                         } else {
-                            gpui::transparent_black()
+                            Text::MUTED
                         })
-                        .border_1()
+                        .border_b_2()
                         .border_color(if selected {
-                            SHELL.control_border
+                            Accent::main()
                         } else {
                             gpui::transparent_black()
                         })
@@ -926,7 +908,7 @@ pub fn rail_with_ui(
                                 style.text_color(Text::HEADING).bg(SHELL.hover.alpha(0.55))
                             }
                         })
-                        .focus(|style| style.border_color(Accent::HOVER))
+                        .focus(|style| style.border_color(Accent::hover()))
                         .tooltip(move |_window, cx| {
                             let tip = hint_text;
                             cx.new(|_| TooltipText(SharedString::from(tip))).into()
@@ -1026,7 +1008,7 @@ pub fn rail_with_ui(
                         .overflow_y_scroll()
                         .track_scroll(scroll_handle)
                         .gap(px(14.0))
-                        .p(px(14.0))
+                        .p(px(6.0))
                         // The bottom padding is what stops the last panel being clipped
                         // by the viewport edge.
                         .pb(px(Space::RAIL_BOTTOM))
@@ -1111,8 +1093,8 @@ pub fn connect_panel_with_ui(
                 .min_w(px(0.0))
                 .rounded(px(Radius::MD))
                 .border_1()
-                .border_color(Accent::DEFAULT.alpha(0.45))
-                .bg(Accent::DEFAULT.alpha(0.08))
+                .border_color(Accent::main().alpha(0.45))
+                .bg(Accent::main().alpha(0.08))
                 .p(px(14.0))
                 .flex()
                 .flex_col()
@@ -1122,7 +1104,7 @@ pub fn connect_panel_with_ui(
                         .font(Fonts::sans())
                         .text_size(px(Type::XS))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(Accent::HOVER)
+                        .text_color(Accent::hover())
                         .child("QR code ready on stage"),
                 )
                 .child(
@@ -1284,7 +1266,7 @@ pub fn connect_panel_with_ui(
                                     gpui::FontWeight::BOLD,
                                 ))
                                 .text_size(px(Type::XS))
-                                .text_color(if done { Status::OK } else { Accent::HOVER })
+                                .text_color(if done { Status::OK } else { Accent::hover() })
                                 .child(step),
                         )
                         .child(
@@ -1447,7 +1429,7 @@ fn wifi_step_row(num: &'static str, text: &'static str) -> AnyElement {
                     gpui::FontWeight::BOLD,
                 ))
                 .text_size(px(Type::XS))
-                .text_color(Accent::HOVER)
+                .text_color(Accent::hover())
                 .child(num),
         )
         .child(
@@ -1588,7 +1570,7 @@ fn wireless_adb_text_input(
         .rounded(px(Radius::SM))
         .border_1()
         .border_color(if is_active {
-            Accent::DEFAULT
+            Accent::main()
         } else {
             SHELL.control_border
         })
@@ -1597,7 +1579,7 @@ fn wireless_adb_text_input(
         .py(px(6.0))
         .cursor_text()
         .hover(|s| s.border_color(SHELL.control_border_hover))
-        .focus(|s| s.border_color(Accent::HOVER))
+        .focus(|s| s.border_color(Accent::hover()))
         .child(
             div()
                 .w_full()
@@ -2247,7 +2229,7 @@ pub fn usb_debugging_guide() -> AnyElement {
                         .flex_shrink_0()
                         .w(px(16.0))
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(Accent::HOVER)
+                        .text_color(Accent::hover())
                         .child(format!("{}.", i + 1)),
                 )
                 .child(div().flex_1().min_w(px(0.0)).child(*step))
@@ -2394,13 +2376,13 @@ fn gesture_pose_diagram(kind: GesturePoseDiagram, highlighted: bool) -> AnyEleme
     let fg = if highlighted {
         Status::OK
     } else {
-        Accent::HOVER
+        Accent::hover()
     };
     let curled = SHELL.control_border.alpha(0.55);
     let palm_bg = if highlighted {
         Status::OK.alpha(0.28)
     } else {
-        Accent::DEFAULT.alpha(0.22)
+        Accent::main().alpha(0.22)
     };
     let tile_bg = if highlighted {
         Status::OK.alpha(0.12)
@@ -2985,7 +2967,7 @@ fn hand_gesture_guide_card_with_ui(
                                             .font(Fonts::sans())
                                             .text_size(px(Type::XS))
                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(Accent::HOVER)
+                                            .text_color(Accent::hover())
                                             .child(item.action),
                                     )
                                     .child(
@@ -3103,55 +3085,17 @@ pub fn capture_panel_with_ui(
             .on_click(|_window, _cx| push_effect(SideEffect::StartStream))
             .into_any_element()
     } else {
-        chip("No phone", Tone::Neutral)
+        div().into_any_element()
     };
     let panel = Panel::new("Phone camera").action(action_control);
 
     let not_connected = !state.status.connected || !state.has_device();
-    let probed_cameras = state
+    let cameras = state
         .capabilities
         .as_ref()
-        .map(|c| c.cameras.clone())
+        .filter(|_| !not_connected)
+        .map(|c| c.cameras.as_slice())
         .unwrap_or_default();
-    let cameras = if probed_cameras.is_empty() {
-        vec![
-            phonecam_protocol::CameraCapability {
-                id: "0".to_string(),
-                facing: phonecam_protocol::CameraFacing::Back,
-                resolutions: vec!["1920x1080".into(), "1280x720".into(), "640x480".into()],
-                fps: vec![24, 30, 60],
-                torch: true,
-                focus: true,
-                zoom: true,
-                exposure: true,
-                white_balance: true,
-                min_zoom: 1.0,
-                max_zoom: 10.0,
-                orientation_degrees: 90,
-                resolution_max_fps: Default::default(),
-                high_speed_sizes: Default::default(),
-            },
-            phonecam_protocol::CameraCapability {
-                id: "1".to_string(),
-                facing: phonecam_protocol::CameraFacing::Front,
-                resolutions: vec!["1920x1080".into(), "1280x720".into(), "640x480".into()],
-                fps: vec![24, 30],
-                torch: false,
-                focus: true,
-                zoom: true,
-                exposure: true,
-                white_balance: true,
-                min_zoom: 1.0,
-                max_zoom: 10.0,
-                orientation_degrees: 270,
-                resolution_max_fps: Default::default(),
-                high_speed_sizes: Default::default(),
-            },
-        ]
-    } else {
-        probed_cameras
-    };
-
     let selected = state
         .pending_camera_id
         .clone()
@@ -3182,21 +3126,6 @@ pub fn capture_panel_with_ui(
     let current_bitrate = state.settings.bitrate;
 
     let mut children: Vec<AnyElement> = Vec::new();
-
-    if not_connected {
-        children.push(tinted_box(
-            Tone::Neutral,
-            vec![div()
-                .font(Fonts::sans())
-                .text_size(px(Type::XS))
-                .line_height(px(Type::LINE_XS))
-                .text_color(Text::MUTED)
-                .child(
-                    "No phone connected. Settings below will apply automatically once connected.",
-                )
-                .into_any_element()],
-        ));
-    }
 
     // --- Framing (Mirror, Rotation, Auto-Rotate) ---
     let next_mirror = !state.settings.output_mirror;
@@ -3374,7 +3303,7 @@ pub fn capture_panel_with_ui(
                             gpui::FontWeight::BOLD,
                         ))
                         .text_size(px(Type::TITLE))
-                        .text_color(Accent::HOVER)
+                        .text_color(Accent::hover())
                         .child(format!("{bitrate_mbps:.1} Mbps")),
                 )
                 .child(
@@ -3479,13 +3408,12 @@ pub fn capture_panel_with_ui(
     children.push(section(
         "Source & Quality",
         vec![
-            camera_tiles(
-                &cameras,
+            if cameras.is_empty(){div().text_color(Text::MUTED).child("Lens options appear when your phone reports its cameras. You can set quality now.").into_any_element()}else{camera_tiles(
+ cameras,
                 &resolved_id,
                 state.pending_camera_id.as_deref(),
                 focus.as_deref_mut(),
-            ),
-            div().h(px(Space::SM)).into_any_element(),
+            )},
             crate::views::widgets::field(
                 "Resolution",
                 Some(res_hint),
@@ -3556,7 +3484,7 @@ pub fn capture_panel_with_ui(
     } else if latency_ms < 25.0 {
         (format!("{latency_ms:.1} ms"), "Instant", Status::OK)
     } else if latency_ms < 50.0 {
-        (format!("{latency_ms:.1} ms"), "Smooth", Accent::HOVER)
+        (format!("{latency_ms:.1} ms"), "Smooth", Accent::hover())
     } else if latency_ms < 100.0 {
         (format!("{latency_ms:.1} ms"), "Normal", Status::WARN)
     } else {
@@ -3619,7 +3547,7 @@ pub fn capture_panel_with_ui(
                                 gpui::FontWeight::BOLD,
                             ))
                             .text_size(px(Type::TWO_SM))
-                            .text_color(Accent::HOVER)
+                            .text_color(Accent::hover())
                             .child(latency_val),
                     ),
             )
@@ -3693,7 +3621,7 @@ pub fn capture_panel_with_ui(
                                 gpui::FontWeight::BOLD,
                             ))
                             .text_size(px(Type::TITLE))
-                            .text_color(Accent::HOVER)
+                            .text_color(Accent::hover())
                             .child(format!("{live_zoom:.1}x")),
                     )
                     .child(
@@ -4968,12 +4896,12 @@ fn camera_tiles(
                 .rounded(px(Radius::MD))
                 .border_1()
                 .border_color(if is_selected || is_switching {
-                    Accent::DEFAULT
+                    Accent::main()
                 } else {
                     SHELL.control_border
                 })
                 .bg(if is_selected || is_switching {
-                    Accent::DEFAULT.alpha(0.14)
+                    Accent::main().alpha(0.14)
                 } else {
                     SHELL.control
                 })
@@ -4981,7 +4909,7 @@ fn camera_tiles(
                 .py(px(9.0))
                 .cursor_pointer()
                 .hover(|s| s.border_color(SHELL.control_border_hover).bg(SHELL.hover))
-                .focus(|s| s.border_color(Accent::HOVER))
+                .focus(|s| s.border_color(Accent::hover()))
                 .child(
                     div()
                         .flex()
@@ -5484,7 +5412,7 @@ pub fn publish_panel_with_focus(
             .rounded(px(Radius::MD))
             .border_1()
             .border_color(if is_selected {
-                Accent::DEFAULT
+                Accent::main()
             } else {
                 SHELL.control_border
             })
@@ -5492,8 +5420,8 @@ pub fn publish_panel_with_focus(
             .px(px(Space::MD))
             .py(px(Space::XS))
             .cursor_pointer()
-            .hover(|s| s.border_color(Accent::HOVER).bg(SHELL.hover))
-            .focus(|s| s.border_color(Accent::HOVER))
+            .hover(|s| s.border_color(Accent::hover()).bg(SHELL.hover))
+            .focus(|s| s.border_color(Accent::hover()))
             .child(
                 div()
                     .min_w(px(0.0))
@@ -5506,7 +5434,7 @@ pub fn publish_panel_with_focus(
                         gpui::FontWeight::MEDIUM
                     })
                     .text_color(if is_selected {
-                        Accent::HOVER
+                        Accent::hover()
                     } else {
                         Text::PRIMARY
                     })
@@ -5886,7 +5814,7 @@ pub fn diagnostics_panel_with_ui(
                 .text_size(px(Type::TWO_SM))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(if state.status.connected {
-                    Accent::HOVER
+                    Accent::hover()
                 } else {
                     Status::DANGER_TEXT
                 })
@@ -6021,13 +5949,13 @@ pub fn diagnostics_panel_with_ui(
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(Radius::SM))
-                                    .bg(Accent::DEFAULT.alpha(0.10))
+                                    .bg(Accent::main().alpha(0.10))
                                     .border_1()
-                                    .border_color(Accent::DEFAULT.alpha(0.20))
+                                    .border_color(Accent::main().alpha(0.20))
                                     .py(px(1.0))
                                     .font(Fonts::mono())
                                     .text_size(px(Type::TWO_XS))
-                                    .text_color(Accent::HOVER)
+                                    .text_color(Accent::hover())
                                     .child(line.source.label()),
                             ),
                     )
@@ -6921,8 +6849,8 @@ fn pill_button(
     let id_str: SharedString = id.into();
     let (border, background, text) = if selected {
         (
-            Accent::DEFAULT.alpha(0.75),
-            Accent::DEFAULT.alpha(0.14),
+            Accent::main().alpha(0.75),
+            Accent::main().alpha(0.14),
             Text::PRIMARY,
         )
     } else {
@@ -6953,12 +6881,12 @@ fn pill_button(
         el = el.opacity(0.4).cursor_default();
     } else {
         let hover_border = if selected {
-            Accent::HOVER
+            Accent::hover()
         } else {
             SHELL.control_border_hover
         };
         let hover_bg = if selected {
-            Accent::DEFAULT.alpha(0.22)
+            Accent::main().alpha(0.22)
         } else {
             SHELL.hover
         };
@@ -6969,7 +6897,7 @@ fn pill_button(
             .cursor_pointer()
             .hover(move |style| style.border_color(hover_border).bg(hover_bg))
             .active(|style| style.opacity(0.85))
-            .focus(|style| style.border_color(Accent::HOVER))
+            .focus(|style| style.border_color(Accent::hover()))
             .on_click(move |_event, window, cx| cb(window, cx))
             .on_key_down(move |ev, window, cx| {
                 if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
@@ -6997,8 +6925,8 @@ fn pill_button_compact(
     let id_str: SharedString = id.into();
     let (border, background, text) = if selected {
         (
-            Accent::DEFAULT.alpha(0.75),
-            Accent::DEFAULT.alpha(0.14),
+            Accent::main().alpha(0.75),
+            Accent::main().alpha(0.14),
             Text::PRIMARY,
         )
     } else {
@@ -7029,12 +6957,12 @@ fn pill_button_compact(
         el = el.opacity(0.4).cursor_default();
     } else {
         let hover_border = if selected {
-            Accent::HOVER
+            Accent::hover()
         } else {
             SHELL.control_border_hover
         };
         let hover_bg = if selected {
-            Accent::DEFAULT.alpha(0.22)
+            Accent::main().alpha(0.22)
         } else {
             SHELL.hover
         };
@@ -7045,7 +6973,7 @@ fn pill_button_compact(
             .cursor_pointer()
             .hover(move |style| style.border_color(hover_border).bg(hover_bg))
             .active(|style| style.opacity(0.85))
-            .focus(|style| style.border_color(Accent::HOVER))
+            .focus(|style| style.border_color(Accent::hover()))
             .on_click(move |_event, window, cx| cb(window, cx))
             .on_key_down(move |ev, window, cx| {
                 if matches!(ev.keystroke.key.as_str(), "enter" | "space") {

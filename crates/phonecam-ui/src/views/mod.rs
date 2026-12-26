@@ -6,6 +6,7 @@ pub mod panels;
 pub mod panels_leaf;
 pub mod preview;
 pub mod state;
+pub mod studio;
 pub mod widgets;
 
 pub use actions::*;
@@ -33,6 +34,12 @@ pub struct AppView {
     pub tab: Tab,
     /// F11 gives the picture the whole window, because that is what an operator
     /// framing a shot actually wants.
+    pub inputs: Option<studio::Inputs>,
+    pub sidebar_hidden: bool,
+    pub appearance_open: bool,
+    pub draft_hue: u16,
+    pub draft_font: String,
+    pub fonts: Vec<String>,
     pub focus_preview: bool,
     /// Top-bar Preferences drawer open/closed state (UI-local).
     pub show_preferences: bool,
@@ -89,6 +96,12 @@ impl AppView {
         Self {
             state: AppState::default(),
             tab: Tab::Setup,
+            inputs: None,
+            sidebar_hidden: false,
+            appearance_open: false,
+            draft_hue: 174,
+            draft_font: "Inter".into(),
+            fonts: Vec::new(),
             focus_preview: false,
             show_preferences: false,
             show_updates: false,
@@ -126,7 +139,38 @@ impl AppView {
     }
 
     /// Space shortcut: starts/stops streaming or shows toast when no device connected.
+    pub fn fullscreen(&mut self, window: &mut Window) {
+        if self.appearance_open
+            || self.show_updates
+            || self.show_preferences
+            || self.state.pairing_prompt.is_some()
+        {
+            return;
+        }
+        if self.focus_preview || self.preview_image.is_some() {
+            self.focus_preview = !self.focus_preview;
+            if self.focus_preview != window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        }
+    }
+    pub fn toggle_appearance(&mut self) {
+        self.appearance_open = !self.appearance_open;
+        if self.appearance_open {
+            self.draft_hue = self.state.settings.accent_hue;
+            self.draft_font = self.state.settings.interface_font.clone();
+            self.fonts = [
+                "Inter", "Segoe UI", "Arial", "Verdana", "Calibri", "Tahoma", "Georgia", "Consolas",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        }
+    }
     pub fn toggle_stream(&mut self) {
+        if self.inputs.is_some() || self.appearance_open {
+            return;
+        }
         if self.state.is_streaming() {
             push_effect(SideEffect::StopStream);
         } else if self.state.has_device() {
@@ -143,6 +187,7 @@ impl AppView {
 
     /// Ctrl+1..4 shortcuts: switch tab.
     pub fn set_tab(&mut self, tab: Tab) {
+        self.sidebar_hidden = false;
         self.tab = tab;
     }
 
@@ -155,8 +200,29 @@ impl AppView {
     /// when the strip that had focus belonged to the disabled control the
     /// list just excluded.
     pub fn cycle_modal_focus(&self, window: &mut Window, forward: bool) -> bool {
-        let Some(ids) = modal_focus_ids(&self.state, self.show_updates, self.show_preferences)
-        else {
+        let Some(ids) = (if self.appearance_open {
+            Some(vec![
+                "Mint",
+                "Sky",
+                "Iris",
+                "Rose",
+                "Amber",
+                "accent-hue",
+                "font-0",
+                "font-1",
+                "font-2",
+                "font-3",
+                "font-4",
+                "font-5",
+                "font-6",
+                "font-7",
+                "appearance-reset",
+                "appearance-cancel",
+                "appearance-save",
+            ])
+        } else {
+            modal_focus_ids(&self.state, self.show_updates, self.show_preferences)
+        }) else {
             return false;
         };
         let handles: Vec<gpui::FocusHandle> = ids
@@ -195,7 +261,8 @@ impl AppView {
         // First-run onboarding: auto-arm QR pairing once when connected to core
         // with no previously paired phone so users get an immediate QR code.
         let pairing_open = state.core.as_ref().is_some_and(|c| c.pairing.open);
-        if state.status.connected
+        if self.inputs.is_none()
+            && state.status.connected
             && !state.has_device()
             && state.settings.last_device_id.is_none()
             && !pairing_open
@@ -394,6 +461,17 @@ impl Default for AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.appearance_open {
+            crate::theme::appearance(self.draft_hue, &self.draft_font)
+        } else {
+            crate::theme::appearance(
+                self.state.settings.accent_hue,
+                &self.state.settings.interface_font,
+            )
+        }
+        if self.focus_preview && self.preview_image.is_none() {
+            self.fullscreen(window);
+        }
         // GPUI re-rendering is driven on demand via cx.notify() when new frames or state updates arrive,
         // avoiding continuous spinning at 144Hz.
         let focus_handle = self
@@ -701,82 +779,126 @@ impl Render for AppView {
         ) = {
             let mut focus_ctx = widgets::FocusContext::new(&mut focus_handles, cx);
 
-            let status_strip_el = panels::status_strip_with_ui(
-                &self.state,
-                ui_state,
-                &callbacks,
-                Some(&mut focus_ctx),
-            );
+            let mut status_strip_el = div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .child(studio::toolbar(self, &mut focus_ctx));
+            if self.inputs.is_none() {
+                status_strip_el = status_strip_el.child(panels::status_strip_with_ui(
+                    &self.state,
+                    ui_state,
+                    &callbacks,
+                    Some(&mut focus_ctx),
+                ));
+            }
 
             let notice_bar_el = panels::notice_bar_with_focus(&self.state, Some(&mut focus_ctx));
 
-            let stage: gpui::AnyElement = match &content {
-                StageContent::Picture => {
-                    let picture: gpui::AnyElement = if !self.state.settings.preview_enabled {
-                        preview::preview_off_card_with_action(
-                            Some(on_open_preferences),
-                            Some(&mut focus_ctx),
-                        )
-                    } else {
-                        match &self.preview_image {
-                            // Display-only portrait handling (F-6): the same
-                            // texture is centre-cropped to 16:9 with a PiP
-                            // inset when narrower than target; the virtual
-                            // camera feed is untouched. Dimensions come from
-                            // the texture itself, so no new state is needed.
-                            Some(image) => {
-                                let (frame_w, frame_h) = if image.frame_count() > 0 {
-                                    let size = image.size(0);
-                                    (u32::from(size.width), u32::from(size.height))
-                                } else {
-                                    (0, 0)
-                                };
-                                preview::portrait_aware_picture_with_eco(
-                                    image.clone(),
-                                    frame_w,
-                                    frame_h,
-                                    self.state.settings.preview_eco_mode,
-                                )
-                            }
-                            None => preview::preview_waiting_card_with_focus(
-                                self.state.device_name().as_deref(),
+            let stage: gpui::AnyElement = if self.focus_preview {
+                div()
+                    .group("cinema")
+                    .flex_1()
+                    .size_full()
+                    .relative()
+                    .bg(gpui::black())
+                    .children(self.preview_image.as_ref().map(|f| {
+                        gpui::img(f.clone())
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Contain)
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(16.))
+                            .right(px(16.))
+                            .opacity(0.)
+                            .group_hover("cinema", |s| s.opacity(1.))
+                            .child(studio::button(
+                                widgets::Button::new("Exit full screen"),
+                                "exit-full",
+                                SideEffect::ToggleFocusPreview,
+                                &mut focus_ctx,
+                            )),
+                    )
+                    .into_any_element()
+            } else if self.inputs.is_some() {
+                studio::stage(self, &mut focus_ctx)
+            } else {
+                match &content {
+                    StageContent::Picture => {
+                        let picture: gpui::AnyElement = if !self.state.settings.preview_enabled {
+                            preview::preview_off_card_with_action(
+                                Some(on_open_preferences),
                                 Some(&mut focus_ctx),
-                            ),
-                        }
-                    };
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .min_w(px(0.0))
-                        .rounded(px(Radius::LG))
-                        .border_1()
-                        .border_color(SHELL.border)
-                        .bg(SHELL.stage)
-                        .overflow_hidden()
-                        .child(picture)
-                        .child(preview::stage_gesture_feedback(&self.state))
-                        .child(preview::live_studio_hud(
-                            &self.state,
-                            self.focus_preview,
-                            Some(&mut focus_ctx),
-                        ))
-                        .into_any_element()
-                }
-                StageContent::Pairing { .. } => preview::pairing_stage_with_context(
-                    &content,
-                    self.qr_image.as_ref(),
-                    viewport_height,
-                    Some(&mut focus_ctx),
-                ),
-                StageContent::Empty { .. } => {
-                    preview::stage_frame_with_focus(&content, Some(&mut focus_ctx))
+                            )
+                        } else {
+                            match &self.preview_image {
+                                // Display-only portrait handling (F-6): the same
+                                // texture is centre-cropped to 16:9 with a PiP
+                                // inset when narrower than target; the virtual
+                                // camera feed is untouched. Dimensions come from
+                                // the texture itself, so no new state is needed.
+                                Some(image) => {
+                                    let (frame_w, frame_h) = if image.frame_count() > 0 {
+                                        let size = image.size(0);
+                                        (u32::from(size.width), u32::from(size.height))
+                                    } else {
+                                        (0, 0)
+                                    };
+                                    preview::portrait_aware_picture_with_eco(
+                                        image.clone(),
+                                        frame_w,
+                                        frame_h,
+                                        self.state.settings.preview_eco_mode,
+                                    )
+                                }
+                                None => preview::preview_waiting_card_with_focus(
+                                    self.state.device_name().as_deref(),
+                                    Some(&mut focus_ctx),
+                                ),
+                            }
+                        };
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .min_w(px(0.0))
+                            .rounded(px(Radius::LG))
+                            .border_1()
+                            .border_color(SHELL.border)
+                            .bg(SHELL.stage)
+                            .overflow_hidden()
+                            .child(picture)
+                            .child(preview::stage_gesture_feedback(&self.state))
+                            .child(preview::live_studio_hud(
+                                &self.state,
+                                self.focus_preview,
+                                Some(&mut focus_ctx),
+                            ))
+                            .into_any_element()
+                    }
+                    StageContent::Pairing { .. } => preview::pairing_stage_with_context(
+                        &content,
+                        self.qr_image.as_ref(),
+                        viewport_height,
+                        Some(&mut focus_ctx),
+                    ),
+                    StageContent::Empty { .. } => {
+                        preview::stage_frame_with_focus(&content, Some(&mut focus_ctx))
+                    }
                 }
             };
-
-            let rail_el = if !self.focus_preview {
+            let rail_el = if self.focus_preview || self.sidebar_hidden {
+                None
+            } else if let Some(input) = &self.inputs {
+                input
+                    .selected
+                    .as_ref()
+                    .map(|_| studio::output_panel(self, &mut focus_ctx))
+            } else {
                 let handle = &self.scroll_handles[self.tab.index()];
                 Some(panels::rail_with_ui(
                     &self.state,
@@ -787,11 +909,10 @@ impl Render for AppView {
                     &callbacks,
                     Some(&mut focus_ctx),
                 ))
-            } else {
-                None
             };
-
-            let prefs_overlay_el = if self.show_preferences {
+            let prefs_overlay_el = if self.appearance_open {
+                Some(studio::appearance(self, &mut focus_ctx, view.clone()))
+            } else if self.show_preferences {
                 Some(panels::preferences_drawer(
                     &self.state,
                     Some(on_close_preferences),
@@ -841,7 +962,7 @@ impl Render for AppView {
             .min_h(px(0.0))
             .overflow_hidden()
             .gap(px(Space::PAD))
-            .p(px(Space::PAD))
+            .p(px(if self.focus_preview { 0. } else { Space::PAD }))
             .child(stage);
 
         if let Some(rail_el) = rail_el {
@@ -856,12 +977,21 @@ impl Render for AppView {
                 this.toggle_stream();
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleFocusPreview, _window, cx| {
-                this.toggle_focus_preview();
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                if !this.appearance_open {
+                    this.sidebar_hidden = !this.sidebar_hidden;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFocusPreview, window, cx| {
+                this.fullscreen(window);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ExitFocusPreview, _window, cx| {
-                if this.state.pairing_prompt.is_some() {
+            .on_action(cx.listener(|this, _: &ExitFocusPreview, window, cx| {
+                if this.appearance_open {
+                    this.appearance_open = false;
+                    cx.notify();
+                } else if this.state.pairing_prompt.is_some() {
                     push_effect(SideEffect::ResolvePair(false));
                 } else if this.show_updates {
                     this.show_updates = false;
@@ -870,7 +1000,7 @@ impl Render for AppView {
                     this.show_preferences = false;
                     cx.notify();
                 } else if this.focus_preview {
-                    this.focus_preview = false;
+                    this.fullscreen(window);
                     cx.notify();
                 }
             }))
@@ -916,8 +1046,8 @@ impl Render for AppView {
             .font(Fonts::sans())
             .text_size(px(Type::TWO_SM))
             .text_color(Text::PRIMARY)
-            .child(status_strip_el)
-            .child(notice_bar_el);
+            .children((!self.focus_preview).then_some(status_strip_el))
+            .children((!self.focus_preview && self.inputs.is_none()).then_some(notice_bar_el));
 
         root = root.child(content_row);
 
@@ -985,6 +1115,23 @@ mod tests {
         assert_eq!(view.tab, Tab::Capture);
     }
 
+    #[test]
+    fn appearance_cancel_preserves_preferences_and_picker_blocks_stream() {
+        let mut view = AppView::new();
+        view.inputs = Some(Default::default());
+        view.toggle_stream();
+        assert!(drain_effects().is_empty());
+        view.sidebar_hidden = true;
+        view.set_tab(Tab::Capture);
+        assert!(!view.sidebar_hidden);
+        view.toggle_appearance();
+        view.draft_font = "Arial".into();
+        view.draft_hue = 288;
+        view.toggle_appearance();
+        view.toggle_appearance();
+        assert_eq!(view.draft_hue, 174);
+        assert_eq!(view.draft_font, "Inter");
+    }
     #[test]
     fn f11_toggles_focus_preview() {
         let mut view = AppView::new();

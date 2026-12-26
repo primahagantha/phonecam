@@ -152,10 +152,6 @@ impl IntoElement for Panel {
             .flex_col()
             .flex_shrink_0()
             .w_full()
-            .rounded(px(Radius::MD))
-            .border_1()
-            .border_color(SHELL.border)
-            .bg(SHELL.panel_elevated)
             .child(header)
             .child(
                 div()
@@ -183,6 +179,7 @@ pub fn section(label: impl Into<SharedString>, children: Vec<AnyElement>) -> Any
         .flex()
         .flex_col()
         .mt(px(Space::SECTION))
+        .gap(px(10.0))
         .child(
             div()
                 .w_full()
@@ -298,7 +295,7 @@ pub fn unavailable_field(
 
 /// The standard focus ring style: accent border marking what is active/focused.
 pub fn focus_ring(style: gpui::StyleRefinement) -> gpui::StyleRefinement {
-    style.border_color(Accent::DEFAULT)
+    style.border_color(Accent::main())
 }
 
 /// Minimum height of every [`Button`] variant, in pixels. PM-6 sets the
@@ -427,8 +424,8 @@ impl IntoElement for Button {
 
     fn into_element(self) -> Self::Element {
         let (border, background, text) = match (self.variant, self.disabled) {
-            (ButtonVariant::Primary, true) => (Accent::SOLID, Accent::SOLID, Text::PRIMARY),
-            (ButtonVariant::Primary, false) => (Accent::SOLID, Accent::SOLID, Text::PRIMARY),
+            (ButtonVariant::Primary, true) => (Accent::solid(), Accent::solid(), Text::PRIMARY),
+            (ButtonVariant::Primary, false) => (Accent::solid(), Accent::solid(), Text::PRIMARY),
             (ButtonVariant::Danger, true) => (
                 Status::DANGER.alpha(0.55),
                 Status::DANGER.alpha(0.12),
@@ -450,8 +447,8 @@ impl IntoElement for Button {
                 Text::MUTED,
             ),
             (ButtonVariant::Default, _) if self.selected => (
-                Accent::DEFAULT.alpha(0.75),
-                Accent::DEFAULT.alpha(0.14),
+                Accent::main().alpha(0.75),
+                Accent::main().alpha(0.14),
                 Text::PRIMARY,
             ),
             (ButtonVariant::Default, true) => (SHELL.control_border, SHELL.control, Text::PRIMARY),
@@ -460,11 +457,11 @@ impl IntoElement for Button {
 
         // The hover style is what separates a control from a label.
         let (hover_border, hover_bg) = match (self.variant, self.disabled) {
-            (ButtonVariant::Primary, false) => (Accent::SOLID_HOVER, Accent::SOLID_HOVER),
+            (ButtonVariant::Primary, false) => (Accent::solid_hover(), Accent::solid_hover()),
             (ButtonVariant::Danger, false) => (Status::DANGER, Status::DANGER.alpha(0.22)),
             (ButtonVariant::Ghost, false) => (SHELL.border, SHELL.hover),
             (ButtonVariant::Default, false) if self.selected => {
-                (Accent::HOVER, Accent::DEFAULT.alpha(0.20))
+                (Accent::hover(), Accent::main().alpha(0.20))
             }
             (ButtonVariant::Default, false) => (SHELL.control_border_hover, SHELL.hover),
             (_, true) => (border, background),
@@ -511,7 +508,7 @@ impl IntoElement for Button {
                 .cursor_pointer()
                 .hover(move |style| style.border_color(hover_border).bg(hover_bg))
                 .active(|style| style.opacity(0.85))
-                .focus(|style| style.border_color(Accent::HOVER));
+                .focus(|style| style.border_color(Accent::hover()));
 
             if let Some(ref handle) = self.focus_handle {
                 element = element.track_focus(handle);
@@ -557,7 +554,11 @@ pub fn numeric_font(family: &'static str) -> gpui::Font {
 /// requested weight survives GPUI's `.font()` overwrite (see [`numeric_font`]).
 pub fn numeric_font_with_weight(family: &'static str, weight: gpui::FontWeight) -> gpui::Font {
     gpui::Font {
-        family: family.into(),
+        family: if family == Fonts::SANS {
+            Fonts::family()
+        } else {
+            family.into()
+        },
         features: gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".to_string(), 1)])),
         fallbacks: Some(Fonts::fallbacks_for(family)),
         weight,
@@ -672,12 +673,8 @@ pub fn well(children: Vec<AnyElement>) -> AnyElement {
         .min_w(px(0.0))
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .rounded(px(Radius::MD))
-        .border_1()
-        .border_color(SHELL.border)
-        .bg(SHELL.recessed)
-        .p(px(16.0))
+        .gap(px(14.0))
+        .py(px(6.0))
         .children(children)
         .into_any_element()
 }
@@ -783,12 +780,12 @@ impl IntoElement for Toggle {
     fn into_element(self) -> Self::Element {
         let checked = self.checked;
         let track_bg = if checked {
-            Accent::SOLID
+            Accent::solid()
         } else {
             SHELL.control
         };
         let track_border = if checked {
-            Accent::DEFAULT
+            Accent::main()
         } else {
             SHELL.control_border
         };
@@ -867,7 +864,7 @@ impl IntoElement for Toggle {
                 .key_context("Control")
                 .cursor_pointer()
                 .hover(|style| style.bg(SHELL.hover).border_color(SHELL.control_border))
-                .focus(|style| style.border_color(Accent::HOVER));
+                .focus(|style| style.border_color(Accent::hover()));
 
             if let Some(ref handle) = self.focus_handle {
                 row = row.track_focus(handle);
@@ -1124,7 +1121,7 @@ impl IntoElement for Slider {
                     .h_full()
                     .w(gpui::relative(ratio))
                     .rounded(px(Radius::PILL))
-                    .bg(Accent::DEFAULT),
+                    .bg(Accent::main()),
             )
             .child(
                 div()
@@ -1136,7 +1133,7 @@ impl IntoElement for Slider {
                     .h(px(15.0))
                     .rounded(px(Radius::PILL))
                     .border_2()
-                    .border_color(Accent::DEFAULT)
+                    .border_color(Accent::main())
                     .bg(Text::PRIMARY),
             )
             .child(tracker_canvas);
@@ -1161,7 +1158,7 @@ impl IntoElement for Slider {
                 .key_context("Control")
                 .cursor_pointer()
                 .hover(|s| s.border_color(SHELL.control_border))
-                .focus(|s| s.border_color(Accent::HOVER));
+                .focus(|s| s.border_color(Accent::hover()));
 
             if let Some(ref handle) = self.focus_handle {
                 container = container.track_focus(handle);
@@ -1384,11 +1381,11 @@ mod interaction_tests {
     /// The hover colours a variant resolves to, mirroring the builder.
     fn hover_target(variant: ButtonVariant, disabled: bool, selected: bool) -> (Hsla, Hsla) {
         match (variant, disabled) {
-            (ButtonVariant::Primary, false) => (Accent::SOLID_HOVER, Accent::SOLID_HOVER),
+            (ButtonVariant::Primary, false) => (Accent::solid_hover(), Accent::solid_hover()),
             (ButtonVariant::Danger, false) => (Status::DANGER, Status::DANGER.alpha(0.22)),
             (ButtonVariant::Ghost, false) => (SHELL.border, SHELL.hover),
             (ButtonVariant::Default, false) if selected => {
-                (Accent::HOVER, Accent::DEFAULT.alpha(0.20))
+                (Accent::hover(), Accent::main().alpha(0.20))
             }
             (ButtonVariant::Default, false) => (SHELL.control_border_hover, SHELL.hover),
             (_, true) => (SHELL.control_border, SHELL.control),
@@ -1474,7 +1471,7 @@ mod interaction_tests {
     #[test]
     fn the_accent_hover_step_is_lighter_than_the_resting_accent() {
         assert!(
-            Accent::HOVER.l > Accent::DEFAULT.l,
+            Accent::hover().l > Accent::main().l,
             "the hover step must be lighter than the resting accent"
         );
     }
@@ -1487,7 +1484,7 @@ mod interaction_tests {
     #[test]
     fn button_focus_ring_uses_accent_color() {
         let style = focus_ring(gpui::StyleRefinement::default());
-        assert_eq!(style.border_color, Some(Accent::DEFAULT));
+        assert_eq!(style.border_color, Some(Accent::main()));
     }
 
     #[test]

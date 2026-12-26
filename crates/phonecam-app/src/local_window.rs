@@ -1,23 +1,11 @@
-//! Opt-in camera-only window. Never starts the phone runtime or effect pumps.
-use gpui::{
-    div, img, prelude::*, px, size, App, Application, Bounds, Context, ObjectFit, Window,
-    WindowBounds, WindowOptions,
-};
+//! Windows source switching. Only a deliberate Start opens a capture device.
+use gpui::{AsyncApp, WindowHandle};
 use phonecam_app::{
     local_camera::{self, Device},
     runtime::{PublishScratch, Runtime},
-    tray,
 };
-use phonecam_ui::{
-    theme::{Fonts, Text, SHELL},
-    views::{
-        state::Settings,
-        widgets::{Button, FocusContext},
-        AppView,
-    },
-};
+use phonecam_ui::views::{studio::Inputs, AppView, SideEffect};
 use std::{
-    collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -56,40 +44,38 @@ impl Session {
     }
 }
 
-struct LocalView {
-    settings: Settings,
+pub struct Controller {
     devices: Vec<Device>,
     scan: Option<thread::JoinHandle<anyhow::Result<Vec<Device>>>>,
     session: Option<Session>,
-    preview: AppView,
-    message: String,
-    focus: HashMap<String, gpui::FocusHandle>,
+    android_started: bool,
+    local: bool,
+    generation: u64,
 }
-
-impl Drop for LocalView {
+impl Drop for Controller {
     fn drop(&mut self) {
-        if let Some(session) = &self.session {
-            session.stop();
+        if let Some(s) = &self.session {
+            s.stop();
         }
     }
 }
-
-impl LocalView {
-    fn scan(&mut self) {
-        if self.session.is_some() || self.scan.is_some() {
-            return;
+impl Controller {
+    pub fn new() -> Self {
+        Self {
+            devices: Vec::new(),
+            scan: Some(thread::spawn(local_camera::list)),
+            session: None,
+            android_started: false,
+            local: true,
+            generation: 0,
         }
-        self.devices.clear();
-        self.focus.clear();
-        self.message = "Looking for Windows cameras…".into();
-        self.scan = Some(thread::spawn(local_camera::list));
     }
-
-    fn start(&mut self, device: Device) {
-        if self.session.is_some() || self.scan.is_some() {
-            return;
-        }
-        let runtime = Runtime::new(&self.settings);
+    fn start(&mut self, device: Device, mut settings: phonecam_ui::views::Settings) {
+        settings.preview_enabled = true;
+        settings.vcam_enabled = true;
+        settings.hand_gestures = false;
+        settings.person_focus = false;
+        let runtime = Runtime::new(&settings);
         let stop = Arc::new(AtomicBool::new(false));
         let published = Arc::new(AtomicBool::new(false));
         let name = device.name.clone();
@@ -122,21 +108,151 @@ impl LocalView {
         });
     }
 
-    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.scan.as_ref().is_some_and(|scan| scan.is_finished()) {
-            if let Some(scan) = self.scan.take() {
-                self.message = match scan.join() {
-                    Ok(Ok(devices)) => {
-                        self.devices = devices;
-                        if self.devices.is_empty() {
-                            "No camera found. Connect a webcam or start a virtual camera, then refresh."
-                        } else {
-                            "Start a source to send video to CamWisp Camera. Audio stays off."
-                        }
+    pub fn handle(
+        &mut self,
+        e: &SideEffect,
+        rt: &Arc<Runtime>,
+        window: &WindowHandle<AppView>,
+        cx: &mut AsyncApp,
+    ) -> bool {
+        match e {
+            SideEffect::UseAndroid if self.local && self.session.is_none() => {
+                self.local = false;
+                self.devices.clear();
+                let _ = rt.input_slots.compare_exchange(
+                    usize::MAX,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                let _ = window.update(cx, |app, _, cx| {
+                    app.inputs = None;
+                    app.sidebar_hidden = false;
+                    app.set_tab(phonecam_ui::views::Tab::Setup);
+                    cx.notify();
+                });
+                if !self.android_started {
+                    super::start_android(rt);
+                    self.android_started = true;
+                } else {
+                    rt.refresh_usb();
+                    rt.broadcast_state();
+                }
+            }
+            SideEffect::ChooseInput if !self.local => {
+                if rt
+                    .input_slots
+                    .compare_exchange(0, usize::MAX, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    rt.state
+                        .lock()
+                        .set_toast("Disconnect your phone before switching cameras.", 3500);
+                    rt.bump_state_version();
+                    return true;
+                }
+                self.local = true;
+                rt.disarm_pairing();
+                rt.stop_track_devices();
+                rt.publish_disconnected_slate("Switching input");
+                *rt.writer.lock() = None;
+                if self.scan.is_none() {
+                    self.scan = Some(thread::spawn(local_camera::list));
+                }
+                let _ = window.update(cx, |app, w, cx| {
+                    app.clear_preview_in(Some(w));
+                    app.inputs = Some(Inputs {
+                        scanning: true,
+                        ..Default::default()
+                    });
+                    cx.notify();
+                });
+            }
+            SideEffect::RefreshInputs
+                if self.local && self.scan.is_none() && self.session.is_none() =>
+            {
+                self.devices.clear();
+                self.scan = Some(thread::spawn(local_camera::list));
+                let _ = window.update(cx, |app, _, cx| {
+                    if let Some(i) = &mut app.inputs {
+                        i.names.clear();
+                        i.scanning = true;
+                        i.message = None;
+                        cx.notify();
                     }
-                    _ => "Windows could not list cameras. Check camera permissions and refresh.",
-                }.into();
-                cx.notify();
+                });
+            }
+            SideEffect::StartLocal(index, g)
+                if self.local
+                    && *g == self.generation
+                    && self.scan.is_none()
+                    && self.session.is_none() =>
+            {
+                if let Some(device) = self.devices.get(*index).cloned() {
+                    let settings = rt.state.lock().settings.clone();
+                    self.start(device, settings);
+                    let _ = window.update(cx, |app, _, cx| {
+                        if let Some(i) = &mut app.inputs {
+                            i.selected = self.session.as_ref().map(|s| s.name.clone());
+                            i.message = None;
+                            app.sidebar_hidden = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            SideEffect::LocalOutput(enabled) => {
+                if let Some(s) = self
+                    .session
+                    .as_ref()
+                    .filter(|s| !s.stop.load(Ordering::Acquire))
+                {
+                    s.runtime.vcam_enabled.store(*enabled, Ordering::Release);
+                    if !enabled {
+                        s.runtime.publish_disconnected_slate("Local output paused");
+                        s.published.store(false, Ordering::Release);
+                    }
+                    let _ = window.update(cx, |app, _, cx| {
+                        if let Some(i) = &mut app.inputs {
+                            i.preview_only = !*enabled;
+                            i.published = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            SideEffect::StopLocal => {
+                if let Some(s) = &self.session {
+                    s.stop();
+                }
+            }
+            SideEffect::ToggleAppearance
+            | SideEffect::ToggleFocusPreview
+            | SideEffect::ToggleSidebar
+            | SideEffect::SaveAppearance(..) => return false,
+            _ => return self.local,
+        }
+        true
+    }
+    pub fn tick(&mut self, window: &WindowHandle<AppView>, cx: &mut AsyncApp) {
+        if self.scan.as_ref().is_some_and(|t| t.is_finished()) {
+            if let Some(t) = self.scan.take() {
+                let result = t.join().ok().and_then(Result::ok);
+                if self.local {
+                    self.generation = self.generation.wrapping_add(1);
+                    let failed = result.is_none();
+                    self.devices = result.unwrap_or_default();
+                    let _ = window.update(cx, |app, _, cx| {
+                        if let Some(i) = &mut app.inputs {
+                            i.generation = self.generation;
+                            i.scanning = false;
+                            i.names = self.devices.iter().map(|d| d.name.clone()).collect();
+                            i.message = failed
+                                .then(|| "Check camera permissions in Windows Settings.".into());
+                            cx.notify();
+                        }
+                    });
+                }
             }
         }
         if self
@@ -146,228 +262,59 @@ impl LocalView {
         {
             if let Some(s) = self.session.take() {
                 s.stop();
-                self.preview.clear_preview_in(Some(window));
-                self.message = match s.worker.join() {
-                    Ok(Ok(())) => "Camera stopped. Choose a source to start again.".into(),
-                    _ => {
-                        "Camera unavailable. Check camera permissions or try another source.".into()
+                let success = matches!(s.worker.join(), Ok(Ok(())));
+                let _ = window.update(cx, |app, w, cx| {
+                    app.clear_preview_in(Some(w));
+                    if let Some(i) = &mut app.inputs {
+                        i.selected = None;
+                        i.preview_only = false;
+                        i.stopping = false;
+                        i.published = false;
+                        if !success {
+                            i.message =
+                                Some("Close other camera apps and check camera access.".into());
+                        }
+                        cx.notify();
                     }
-                };
-                cx.notify();
+                });
             }
         }
         if let Some(s) = &mut self.session {
             let frame = s.runtime.frames.lock().take();
-            if let Some(frame) = frame.filter(|_| !s.stop.load(Ordering::Acquire)) {
+            if let Some(f) = frame.filter(|_| !s.stop.load(Ordering::Acquire)) {
                 s.last_frame = Instant::now();
-                if let Some(buf) =
-                    self.preview
-                        .set_preview_in(frame.bgra, frame.width, frame.height, Some(window))
-                {
-                    s.runtime.return_buffer(buf);
-                }
-                cx.notify();
-            } else if !s.stop.load(Ordering::Acquire)
-                && stalled(s.last_frame.elapsed(), self.preview.preview_image.is_some())
-            {
-                s.stop();
-                self.preview.clear_preview_in(Some(window));
-                cx.notify();
-            }
-        }
-    }
-}
-
-impl Render for LocalView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let entity = cx.weak_entity();
-        let mut focus = FocusContext::new(&mut self.focus, cx);
-        let root = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .p(px(24.))
-            .gap(px(16.))
-            .bg(SHELL.base)
-            .font(Fonts::sans())
-            .text_color(Text::BODY)
-            .text_size(px(14.));
-        if let Some(s) = &self.session {
-            let stopping = s.stop.load(Ordering::Acquire);
-            let status = if stopping {
-                "Output stopped. Close this window if the camera does not respond."
-            } else if self.preview.preview_image.is_none() {
-                "Opening camera…"
-            } else if s.published.load(Ordering::Acquire) {
-                "Video published. Select CamWisp Camera in your calling app."
-            } else {
-                "Preview only. Check virtual camera setup in Output."
-            };
-            let stage = div()
-                .flex_1()
-                .min_h_0()
-                .bg(SHELL.stage)
-                .rounded_lg()
-                .overflow_hidden();
-            let stage = match self.preview.preview_image.as_ref().filter(|_| !stopping) {
-                Some(frame) => stage.child(
-                    img(frame.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                ),
-                None => stage,
-            };
-            return root
-                .child(
-                    div()
-                        .text_size(px(20.))
-                        .text_color(Text::PRIMARY)
-                        .child(s.name.clone()),
-                )
-                .child(stage)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(status)
-                        .child(
-                            Button::primary("Stop camera")
-                                .id("local-stop")
-                                .focus_with(Some(&mut focus), "local-stop")
-                                .disabled(stopping)
-                                .on_click(move |_, cx| {
-                                    let _ = entity.update(cx, |view, cx| {
-                                        if let Some(s) = &view.session {
-                                            s.stop();
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                );
-        }
-        let refresh = entity.clone();
-        let mut list = div()
-            .id("local-camera-list")
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .overflow_y_scroll()
-            .flex_1();
-        for (index, device) in self.devices.iter().enumerate() {
-            let id = format!("camera-{index}");
-            let device = device.clone();
-            let target = entity.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(16.))
-                    .py(px(12.))
-                    .border_b_1()
-                    .border_color(SHELL.border)
-                    .child(device.name.clone())
-                    .child(
-                        Button::new("Start camera")
-                            .id(id.clone())
-                            .focus_with(Some(&mut focus), &id)
-                            .on_click(move |_, cx| {
-                                let _ = target.update(cx, |view, cx| {
-                                    view.start(device.clone());
-                                    cx.notify();
-                                });
-                            }),
-                    ),
-            );
-        }
-        let refresh_button = Button::new("Refresh")
-            .id("refresh")
-            .focus_with(Some(&mut focus), "refresh")
-            .disabled(self.scan.is_some())
-            .on_click(move |_, cx| {
-                let _ = refresh.update(cx, |view, cx| {
-                    view.scan();
+                let _ = window.update(cx, |app, w, cx| {
+                    if let Some(buf) = app.set_preview_in(f.bgra, f.width, f.height, Some(w)) {
+                        s.runtime.return_buffer(buf);
+                    }
+                    if let Some(i) = &mut app.inputs {
+                        i.published = !i.preview_only && s.published.load(Ordering::Acquire);
+                    }
                     cx.notify();
                 });
-            });
-        let title = div()
-            .text_size(px(22.))
-            .text_color(Text::PRIMARY)
-            .child("Windows cameras");
-        let hint = "Saved desktop effects apply. Reopen CamWisp normally for Android.";
-        root.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(title)
-                .child(refresh_button),
-        )
-        .child(self.message.clone())
-        .child(list)
-        .child(div().text_color(Text::MUTED).child(hint))
-    }
-}
-
-pub fn run(mut settings: Settings) {
-    settings.preview_enabled = true;
-    settings.vcam_enabled = true;
-    settings.person_focus = false;
-    settings.hand_gestures = false;
-    Application::new().run(move |cx: &mut App| {
-        let _ = cx.text_system().add_fonts(phonecam_ui::bundled_fonts());
-        phonecam_ui::bind_keys(cx);
-        let bounds = Bounds::centered(None, size(px(880.), px(620.)), cx);
-        let Ok(handle) = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(550.), px(370.))),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("CamWisp · Local camera".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            |window, cx| {
-                window.on_window_should_close(cx, |_, cx| {
-                    cx.quit();
-                    true
-                });
-                if let Some(hwnd) = tray::hwnd_of(window) {
-                    tray::set_window_icon(hwnd);
-                }
-                cx.new(|_| {
-                    let mut view = LocalView {
-                        settings,
-                        devices: Vec::new(),
-                        scan: None,
-                        session: None,
-                        preview: AppView::new(),
-                        message: String::new(),
-                        focus: HashMap::new(),
-                    };
-                    view.scan();
-                    view
-                })
-            },
-        ) else {
-            cx.quit();
-            return;
-        };
-        cx.spawn(async move |cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(30))
-                .await;
-            if handle
-                .update(cx, |view, window, cx| view.tick(window, cx))
-                .is_err()
+            } else if s.stop.load(Ordering::Acquire)
+                || s.last_frame.elapsed() >= Duration::from_secs(3)
             {
-                break;
+                let _ = window.update(cx, |app, w, cx| {
+                    let timeout = !s.stop.load(Ordering::Acquire)
+                        && stalled(s.last_frame.elapsed(), app.preview_image.is_some());
+                    if timeout {
+                        s.stop();
+                    }
+                    if s.stop.load(Ordering::Acquire)
+                        && app.inputs.as_ref().is_some_and(|i| !i.stopping)
+                    {
+                        app.clear_preview_in(Some(w));
+                        if let Some(i) = &mut app.inputs {
+                            i.stopping = true;
+                            if timeout {
+                                i.message = Some("Camera timed out. Try another source.".into());
+                            }
+                        }
+                        cx.notify();
+                    }
+                });
             }
-        })
-        .detach();
-        cx.activate(true);
-    });
+        }
+    }
 }

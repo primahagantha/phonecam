@@ -513,7 +513,7 @@ pub fn pairing_stage_with_context(
                             .rounded(px(Radius::SM))
                             .border_1()
                             .border_color(gpui::transparent_black())
-                            .focus(|s| s.border_color(crate::theme::Accent::HOVER))
+                            .focus(|s| s.border_color(crate::theme::Accent::hover()))
                             .cursor_pointer()
                             .on_click(move |_event, _window, _cx| {
                                 crate::views::effects::push_effect(
@@ -723,10 +723,6 @@ fn empty_body(content: &StageContent, mut focus: Option<&mut FocusContext<'_>>) 
         .flex_col()
         .items_center()
         .justify_center()
-        .rounded(px(Radius::LG))
-        .border_1()
-        .border_color(SHELL.border)
-        .bg(SHELL.panel)
         .p(px(24.0))
         .child(
             div()
@@ -837,7 +833,7 @@ pub fn stage_gesture_feedback(state: &AppState) -> AnyElement {
                     .max_w(px(260.0))
                     .rounded(px(Radius::MD))
                     .border_1()
-                    .border_color(crate::theme::Accent::DEFAULT.alpha(0.65))
+                    .border_color(crate::theme::Accent::main().alpha(0.65))
                     .bg(SHELL.stage.alpha(0.90))
                     .px(px(10.0))
                     .py(px(6.0))
@@ -861,7 +857,7 @@ pub fn stage_gesture_feedback(state: &AppState) -> AnyElement {
                                     .h_full()
                                     .w(gpui::relative(clamped))
                                     .rounded(px(Radius::PILL))
-                                    .bg(crate::theme::Accent::DEFAULT),
+                                    .bg(crate::theme::Accent::main()),
                             ),
                     )
                     .into_any_element(),
@@ -1036,7 +1032,7 @@ pub(crate) fn hud_latency_color(ms: f64) -> gpui::Hsla {
 /// full-bleed live preview stage.
 pub fn live_studio_hud(
     state: &AppState,
-    focus_preview: bool,
+    _focus_preview: bool,
     mut focus: Option<&mut FocusContext<'_>>,
 ) -> AnyElement {
     let preview_failed = state.has_notice(crate::views::state::FailureCode::DecoderFailed)
@@ -1164,21 +1160,8 @@ pub fn live_studio_hud(
             "Rotate 90° clockwise",
             state.settings.output_rotation != 0,
             false,
-            focus.as_deref_mut(),
-            Box::new(move |_w, _cx| push_effect(SideEffect::SetRotation(next_rot))),
-        ))
-        .child(hud_btn(
-            "hud-focus",
-            if focus_preview { "Exit Focus" } else { "Focus" },
-            if focus_preview {
-                "Exit Focus (F11 / Esc)"
-            } else {
-                "Focus (F11)"
-            },
-            focus_preview,
-            false,
             focus,
-            Box::new(|_w, _cx| push_effect(SideEffect::ToggleFocusPreview)),
+            Box::new(move |_w, _cx| push_effect(SideEffect::SetRotation(next_rot))),
         ));
 
     if !metric_els.is_empty() {

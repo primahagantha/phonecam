@@ -135,14 +135,41 @@ pub const SHELL: ShellColors = ShellColors {
 /// The one accent. Means "active, selected, or actionable". Never "healthy".
 pub struct Accent;
 impl Accent {
-    /// Focus rings, selected outlines, slider fills, and accent text on dark surfaces.
-    pub const DEFAULT: Hsla = hsla_from_hex(0x3b82f6);
-    /// Lighter interactive hover highlight for accent glyphs and outlines.
-    pub const HOVER: Hsla = hsla_from_hex(0x60a5fa);
-    /// Solid primary button fill engineered for >= 4.5:1 AA contrast with white text.
-    pub const SOLID: Hsla = hsla_from_hex(0x2563eb);
-    /// Primary button hover fill (>= 4.5:1 AA contrast with white text).
-    pub const SOLID_HOVER: Hsla = hsla_from_hex(0x2c6bed);
+    fn color(s: f32, l: f32) -> Hsla {
+        Hsla {
+            h: HUE.get() as f32 / 360.,
+            s,
+            l,
+            a: 1.,
+        }
+    }
+    pub fn main() -> Hsla {
+        Self::color(0.75, 0.73)
+    }
+    pub fn hover() -> Hsla {
+        Self::color(0.82, 0.81)
+    }
+    pub fn solid() -> Hsla {
+        Self::color(0.80, 0.234)
+    }
+    pub fn solid_hover() -> Hsla {
+        Self::color(0.78, 0.257)
+    }
+}
+
+thread_local! {
+    static HUE:std::cell::Cell<u16>=const { std::cell::Cell::new(174) };
+    static FAMILY:std::cell::RefCell<gpui::SharedString>=std::cell::RefCell::new(Fonts::SANS.into());
+}
+
+/// GPUI builds elements on its UI thread. Never recolor source video or semantic alerts.
+pub fn appearance(hue: u16, family: &str) {
+    HUE.set(hue.min(359));
+    FAMILY.with_borrow_mut(|f| {
+        if f.as_ref() != family {
+            *f = family.to_owned().into();
+        }
+    });
 }
 
 /// Health colours. These are the only ones allowed to mean "good".
@@ -203,10 +230,14 @@ impl Fonts {
         gpui::FontFallbacks::from_fonts(list)
     }
 
+    pub fn family() -> gpui::SharedString {
+        FAMILY.with_borrow(Clone::clone)
+    }
+
     /// Standard UI sans font with platform-native fallback.
     pub fn sans() -> gpui::Font {
         gpui::Font {
-            family: Self::SANS.into(),
+            family: Self::family(),
             features: gpui::FontFeatures::default(),
             fallbacks: Some(Self::fallbacks_for(Self::SANS)),
             weight: gpui::FontWeight::NORMAL,
@@ -217,7 +248,7 @@ impl Fonts {
     /// Display heading font with semibold weight and platform-native fallback.
     pub fn display() -> gpui::Font {
         gpui::Font {
-            family: Self::DISPLAY.into(),
+            family: Self::family(),
             features: gpui::FontFeatures::default(),
             fallbacks: Some(Self::fallbacks_for(Self::DISPLAY)),
             weight: gpui::FontWeight::SEMIBOLD,
@@ -283,16 +314,16 @@ impl Space {
     pub const LG: f32 = 8.0;
     pub const XL: f32 = 10.0;
     /// Panel body padding, header spacing.
-    pub const PAD: f32 = 14.0;
-    pub const SECTION: f32 = 18.0;
-    pub const FIELD_GAP: f32 = 14.0;
+    pub const PAD: f32 = 18.0;
+    pub const SECTION: f32 = 24.0;
+    pub const FIELD_GAP: f32 = 18.0;
     /// The rail's bottom padding so the final control never clips at the viewport edge.
     pub const RAIL_BOTTOM: f32 = 36.0;
 }
 
 /// The modern right inspector rail's fixed width.
-pub const RAIL_WIDTH: f32 = 368.0;
-pub const RAIL_WIDTH_NARROW: f32 = 336.0;
+pub const RAIL_WIDTH: f32 = 390.0;
+pub const RAIL_WIDTH_NARROW: f32 = 352.0;
 /// Below this window width the rail narrows so the preview stage keeps priority.
 pub const NARROW_WINDOW: f32 = 1080.0;
 
@@ -349,7 +380,7 @@ impl Tone {
             Self::Ok => Status::OK,
             Self::Warn => Status::WARN,
             Self::Danger => Status::DANGER_TEXT,
-            Self::Accent => Accent::HOVER,
+            Self::Accent => Accent::hover(),
         }
     }
 
@@ -360,7 +391,7 @@ impl Tone {
             Self::Ok => Status::OK.alpha(0.45),
             Self::Warn => Status::WARN.alpha(0.45),
             Self::Danger => Status::DANGER.alpha(0.55),
-            Self::Accent => Accent::DEFAULT.alpha(0.45),
+            Self::Accent => Accent::main().alpha(0.45),
         }
     }
 
@@ -371,7 +402,7 @@ impl Tone {
             Self::Ok => Status::OK.alpha(0.11),
             Self::Warn => Status::WARN.alpha(0.11),
             Self::Danger => Status::DANGER.alpha(0.11),
-            Self::Accent => Accent::DEFAULT.alpha(0.12),
+            Self::Accent => Accent::main().alpha(0.12),
         }
     }
 
@@ -381,7 +412,7 @@ impl Tone {
             Self::Ok => Status::OK,
             Self::Warn => Status::WARN,
             Self::Danger => Status::DANGER,
-            Self::Accent => Accent::DEFAULT,
+            Self::Accent => Accent::main(),
         }
     }
 }
@@ -520,7 +551,7 @@ mod tests {
     }
     #[test]
     fn the_accent_passes_aa_on_a_panel() {
-        assert!(contrast(Accent::DEFAULT, SHELL.panel) >= 4.5);
+        assert!(contrast(Accent::main(), SHELL.panel) >= 4.5);
         assert!(
             contrast(Tone::Accent.fg(), SHELL.panel) >= 6.5,
             "Tone::Accent.fg() must exceed 6.5:1 on panel"
@@ -566,13 +597,29 @@ mod tests {
     }
 
     #[test]
+    fn all_picker_colors_preserve_text_contrast() {
+        for hue in 0..360 {
+            appearance(hue, "Inter");
+            assert!(
+                contrast(Text::PRIMARY, Accent::solid_hover()) >= 4.5,
+                "hover {hue}"
+            );
+            assert!(
+                contrast(Text::PRIMARY, Accent::solid()) >= 4.5,
+                "button {hue}"
+            );
+            assert!(contrast(Accent::main(), SHELL.panel) >= 4.5, "text {hue}");
+        }
+        appearance(174, "Inter");
+    }
+    #[test]
     fn the_primary_button_label_passes_on_the_accent() {
         // Solid studio blue with crisp white text passes AA (>= 4.5:1),
-        // and dark text on Accent::DEFAULT also passes AA.
-        assert!(contrast(Text::PRIMARY, Accent::SOLID) >= 4.5);
-        assert!(contrast(Text::PRIMARY, Accent::SOLID_HOVER) >= 4.5);
-        assert!(contrast(SHELL.recessed, Accent::DEFAULT) >= 4.5);
-        assert!(contrast(SHELL.recessed, Accent::HOVER) >= 4.5);
+        // and dark text on Accent::main() also passes AA.
+        assert!(contrast(Text::PRIMARY, Accent::solid()) >= 4.5);
+        assert!(contrast(Text::PRIMARY, Accent::solid_hover()) >= 4.5);
+        assert!(contrast(SHELL.recessed, Accent::main()) >= 4.5);
+        assert!(contrast(SHELL.recessed, Accent::hover()) >= 4.5);
     }
 
     #[test]
@@ -621,9 +668,9 @@ mod tests {
         // Subtle structural dividers stay darker than interactive control borders.
         assert!(SHELL.border.l < SHELL.control_border.l);
         assert!(SHELL.control_border.l < SHELL.control_border_hover.l);
-        // Focus ring (`Accent::DEFAULT`) exceeds 3.0:1 non-text contrast on every surface.
-        assert!(contrast(Accent::DEFAULT, SHELL.panel) >= 3.0);
-        assert!(contrast(Accent::DEFAULT, SHELL.control) >= 3.0);
+        // Focus ring (`Accent::main()`) exceeds 3.0:1 non-text contrast on every surface.
+        assert!(contrast(Accent::main(), SHELL.panel) >= 3.0);
+        assert!(contrast(Accent::main(), SHELL.control) >= 3.0);
     }
 
     /// The `luminance`/`contrast` pair must implement the WCAG formula, not
@@ -667,9 +714,9 @@ mod tests {
         }
     }
 
-    /// `Accent::DEFAULT` is a non-text token in this shell (fills, borders,
+    /// `Accent::main()` is a non-text token in this shell (fills, borders,
     /// focus rings, slider fill; verified: no `text_color` call site), so
-    /// the 3:1 floor applies. The text step is `Accent::HOVER`, held to AA.
+    /// the 3:1 floor applies. The text step is `Accent::hover()`, held to AA.
     #[test]
     fn accent_default_passes_non_text_and_hover_passes_text() {
         for surface in [
@@ -682,12 +729,12 @@ mod tests {
             SHELL.hover,
         ] {
             assert!(
-                contrast(Accent::DEFAULT, surface) >= 3.0,
-                "Accent::DEFAULT fails non-text 3:1 on a shell surface"
+                contrast(Accent::main(), surface) >= 3.0,
+                "Accent::main() fails non-text 3:1 on a shell surface"
             );
             assert!(
-                contrast(Accent::HOVER, surface) >= 4.5,
-                "Accent::HOVER fails text AA on a shell surface"
+                contrast(Accent::hover(), surface) >= 4.5,
+                "Accent::hover() fails text AA on a shell surface"
             );
         }
     }

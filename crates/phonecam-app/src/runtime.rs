@@ -577,6 +577,8 @@ impl Default for PublishScratch {
 
 /// Everything the threads share.
 pub struct Runtime {
+    /// Number of phone sockets, or usize::MAX while the local input owns the output.
+    pub input_slots: Arc<std::sync::atomic::AtomicUsize>,
     pub session: Arc<SessionState>,
     pub pairing: Arc<Mutex<PairingManager>>,
     pub registry: Arc<Mutex<Vec<DeviceRecord>>>,
@@ -804,6 +806,32 @@ pub struct Runtime {
     pub(crate) forwarding_cache: Mutex<Option<(String, Vec<crate::adb::AdbDevice>, bool)>>,
 }
 
+const MAX_PHONE_CONNECTIONS: usize = 16;
+fn reserve_phone_slot(slots: &std::sync::atomic::AtomicUsize) -> bool {
+    let mut current = slots.load(Ordering::Acquire);
+    while current < MAX_PHONE_CONNECTIONS {
+        match slots.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+    false
+}
+#[test]
+fn local_input_and_phone_slots_are_exclusive() {
+    let slots = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    assert!(!reserve_phone_slot(&slots));
+    assert_eq!(slots.load(Ordering::Acquire), usize::MAX);
+    slots.store(0, Ordering::Release);
+    for _ in 0..MAX_PHONE_CONNECTIONS {
+        assert!(reserve_phone_slot(&slots));
+        assert!(slots
+            .compare_exchange(0, usize::MAX, Ordering::AcqRel, Ordering::Acquire)
+            .is_err());
+    }
+    assert!(!reserve_phone_slot(&slots));
+}
 impl Runtime {
     pub fn new(settings: &phonecam_ui::views::state::Settings) -> Arc<Self> {
         let mut state = AppState::default();
@@ -866,6 +894,7 @@ impl Runtime {
             .expect("valid ECDSA P-256 TLS 1.3 server config");
 
         Arc::new_cyclic(|weak| Self {
+            input_slots: Default::default(),
             session: Arc::new(SessionState::default()),
             pairing: Arc::new(Mutex::new(PairingManager::new())),
             registry: Arc::new(Mutex::new(registry)),
@@ -1701,8 +1730,8 @@ impl Runtime {
 
     fn spawn_phone_listener(self: &Arc<Self>, listener: Listener) {
         let runtime = self.clone();
-        let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        const MAX_PHONE_CONNECTIONS: usize = 16;
+        let active_conns = self.input_slots.clone();
+
         std::thread::spawn(move || {
             while runtime.running.load(Ordering::Relaxed) {
                 let Some(conn) = listener.accept() else {
@@ -1711,8 +1740,7 @@ impl Runtime {
                     }
                     continue;
                 };
-                if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_PHONE_CONNECTIONS {
-                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                if !reserve_phone_slot(&active_conns) {
                     tracing::warn!(
                         "connection limit reached ({MAX_PHONE_CONNECTIONS}); rejecting socket"
                     );
@@ -2716,6 +2744,11 @@ impl Runtime {
         mirror: bool,
         rotation: u32,
     ) -> Option<&'a mut FrameWriter> {
+        // Recheck under the writer lock so a frame still in FX cannot replace
+        // the disconnected slate after Pause output or Stop.
+        if !self.vcam_enabled.load(Ordering::Acquire) {
+            return None;
+        }
         let follows_stream = self.output_follows_stream.load(Ordering::Relaxed);
         let (target_w, target_h) = if follows_stream {
             (stream_width & !1, stream_height & !1)
@@ -3687,6 +3720,9 @@ impl Runtime {
             let mut tick_count: u64 = 0;
             while runtime.running.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(1000));
+                if runtime.input_slots.load(Ordering::Acquire) == usize::MAX {
+                    continue;
+                }
                 tick_count = tick_count.wrapping_add(1);
                 let now = now_ms();
 

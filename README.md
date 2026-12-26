@@ -29,7 +29,9 @@ Start at 720p30. Higher frame rates depend on the encoder, Windows camera backen
 
 ### Windows webcam input (development builds only)
 
-After quitting CamWisp from the tray, run `camwisp.exe --local-camera` from a Windows source build. Choose **Start camera** next to a USB webcam or a virtual source such as NVIDIA Broadcast, then select **CamWisp Camera** in your call. Use **Stop camera** to end output. This mode does not start phone discovery, USB polling or audio.
+Open the Windows desktop app and choose **Start camera** beside a webcam or a virtual camera such as NVIDIA Broadcast. Select **CamWisp Camera** in the receiving app. **Stop camera** returns to the input list. To use Android, choose **Connect phone**. When switching from Android, disconnect the phone and select **Switch input**. Windows inputs are video-only and require a compatible Media Foundation source.
+
+Use **Ctrl+B** to hide the panel and **F11** for full-screen video. **Esc** returns to the studio. **Appearance** previews an accent color and interface font before saving. These controls are in the source build after 1.6.6.
 
 This experimental mode is absent from the 1.6.6 installer. It needs a Windows Media Foundation source that can deliver NV12. Saved desktop effects apply. Physical webcam and NVIDIA Broadcast compatibility still need live testing. Avoid routing CamWisp Camera back into the selected source.
 

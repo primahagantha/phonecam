@@ -338,6 +338,8 @@ pub struct PairingPrompt {
 /// Persisted desktop settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
+    pub accent_hue: u16,
+    pub interface_font: String,
     /// On by default: the camera is the product. A false default made a fresh
     /// install hide the camera from OBS and Meet.
     pub vcam_enabled: bool,
@@ -423,6 +425,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            accent_hue: 174,
+            interface_font: "Inter".into(),
             vcam_enabled: true,
             output_mirror: false,
             output_rotation: 0,

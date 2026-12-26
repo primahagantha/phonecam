@@ -10,6 +10,15 @@ use std::cell::RefCell;
 /// Something the user asked for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SideEffect {
+    ChooseInput,
+    UseAndroid,
+    RefreshInputs,
+    StartLocal(usize, u64),
+    StopLocal,
+    LocalOutput(bool),
+    ToggleSidebar,
+    ToggleAppearance,
+    SaveAppearance(u16, String),
     ArmPairing,
     DisarmPairing,
     StartStream,

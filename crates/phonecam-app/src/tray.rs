@@ -31,6 +31,7 @@ pub enum TrayCommand {
 /// Pure data, so the wording is testable without a message loop.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrayMenu {
+    pub local_input: bool,
     /// A disabled status row, e.g. "Status: Streaming".
     pub status: String,
     /// A disabled row naming the phone, or "No phone connected".
@@ -50,6 +51,7 @@ pub struct TrayMenu {
 impl Default for TrayMenu {
     fn default() -> Self {
         Self {
+            local_input: false,
             status: "Status: Idle".into(),
             device: "No phone connected".into(),
             vcam: "Virtual camera: off".into(),
@@ -142,6 +144,7 @@ pub fn build_menu(state: &AppState) -> TrayMenu {
         stream_label,
         stream_enabled,
         streaming,
+        local_input: false,
     }
 }
 
@@ -1065,8 +1068,12 @@ mod imp {
                 } else {
                     MF_STRING
                 };
-                let _ = AppendMenuW(popup, vcam_flags, CMD_VCAM, PCWSTR(toggle.as_ptr()));
-                let _ = AppendMenuW(popup, MF_STRING, CMD_QR, PCWSTR(qr.as_ptr()));
+                if !menu.local_input {
+                    let _ = AppendMenuW(popup, vcam_flags, CMD_VCAM, PCWSTR(toggle.as_ptr()));
+                }
+                if !menu.local_input || !menu.streaming {
+                    let _ = AppendMenuW(popup, MF_STRING, CMD_QR, PCWSTR(qr.as_ptr()));
+                }
                 let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(popup, MF_STRING, CMD_QUIT, PCWSTR(quit.as_ptr()));
 

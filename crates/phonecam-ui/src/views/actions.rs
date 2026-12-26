@@ -6,6 +6,7 @@ gpui::actions!(
     phonecam,
     [
         ToggleStream,
+        ToggleSidebar,
         ToggleFocusPreview,
         ExitFocusPreview,
         SelectTabSetup,
@@ -22,7 +23,8 @@ gpui::actions!(
 /// The standard keybindings for CamWisp.
 ///
 /// * Space: start/stop stream
-/// * F11: toggle full-window focus preview
+/// * F11: toggle full-screen video
+/// * Ctrl+B: hide or show the side panel
 /// * Esc: leave focus preview
 /// * Ctrl+1: Setup tab
 /// * Ctrl+2: Capture / Stream tab
@@ -33,6 +35,7 @@ gpui::actions!(
 pub fn default_keybindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("space", ToggleStream, Some("!Control && !TextInput")),
+        KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("f11", ToggleFocusPreview, None),
         KeyBinding::new("escape", ExitFocusPreview, None),
         KeyBinding::new("ctrl-1", SelectTabSetup, None),

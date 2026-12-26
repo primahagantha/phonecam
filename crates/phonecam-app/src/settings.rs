@@ -66,6 +66,10 @@ pub fn settings_path() -> PathBuf {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SettingsFile {
     #[serde(default)]
+    accent_hue: Option<u16>,
+    #[serde(default)]
+    interface_font: Option<String>,
+    #[serde(default)]
     vcam_enabled: Option<bool>,
     #[serde(default)]
     output_mirror: Option<bool>,
@@ -204,6 +208,14 @@ fn coerce(file: SettingsFile) -> Settings {
     let defaults = Settings::default();
 
     Settings {
+        accent_hue: file
+            .accent_hue
+            .filter(|h| *h < 360)
+            .unwrap_or(defaults.accent_hue),
+        interface_font: file
+            .interface_font
+            .filter(|s| !s.trim().is_empty() && s.len() <= 128 && !s.contains(char::is_control))
+            .unwrap_or(defaults.interface_font),
         vcam_enabled: file.vcam_enabled.unwrap_or(defaults.vcam_enabled),
         output_mirror: file.output_mirror.unwrap_or(defaults.output_mirror),
         output_rotation: file
@@ -475,6 +487,8 @@ fn save_at(
     };
 
     let file = SettingsFile {
+        accent_hue: Some(settings.accent_hue),
+        interface_font: Some(settings.interface_font.clone()),
         vcam_enabled: Some(settings.vcam_enabled),
         output_mirror: Some(settings.output_mirror),
         output_rotation: Some(settings.output_rotation),
@@ -1253,6 +1267,23 @@ fn save_devices_at(path: &std::path::Path, devices: &[StoredDevice]) -> std::io:
 mod dpapi_and_isolation_tests {
     use super::*;
 
+    #[test]
+    fn appearance_settings_are_optional_and_validated() {
+        let valid = coerce(SettingsFile {
+            accent_hue: Some(280),
+            interface_font: Some("Georgia".into()),
+            ..Default::default()
+        });
+        assert_eq!(valid.accent_hue, 280);
+        assert_eq!(valid.interface_font, "Georgia");
+        let invalid = coerce(SettingsFile {
+            accent_hue: Some(360),
+            interface_font: Some(" ".into()),
+            ..Default::default()
+        });
+        assert_eq!(invalid.accent_hue, 174);
+        assert_eq!(invalid.interface_font, "Inter");
+    }
     #[test]
     fn simultaneous_settings_writers_use_distinct_directories() {
         let here = settings_path();

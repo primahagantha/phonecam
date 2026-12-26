@@ -232,7 +232,7 @@ pub(crate) fn log_level_badge(level: phonecam_protocol::LogLevel) -> AnyElement 
         }
         phonecam_protocol::LogLevel::Warn => (Status::WARN.alpha(0.15), Status::WARN.alpha(0.4)),
         phonecam_protocol::LogLevel::Info => {
-            (Accent::DEFAULT.alpha(0.12), Accent::DEFAULT.alpha(0.3))
+            (Accent::main().alpha(0.12), Accent::main().alpha(0.3))
         }
         phonecam_protocol::LogLevel::Debug => (SHELL.border.alpha(0.2), SHELL.border.alpha(0.4)),
         phonecam_protocol::LogLevel::Trace => (SHELL.border.alpha(0.1), SHELL.border.alpha(0.3)),
@@ -303,7 +303,7 @@ pub(crate) fn log_level_colour(level: phonecam_protocol::LogLevel) -> Hsla {
     match level {
         phonecam_protocol::LogLevel::Error => Status::DANGER_TEXT,
         phonecam_protocol::LogLevel::Warn => Status::WARN,
-        phonecam_protocol::LogLevel::Info => Accent::HOVER,
+        phonecam_protocol::LogLevel::Info => Accent::hover(),
         _ => Text::MUTED,
     }
 }
@@ -514,7 +514,7 @@ fn render_inline_markdown_with_style(
                 ..Default::default()
             },
             InlineMdKind::Code => gpui::HighlightStyle {
-                color: Some(Accent::HOVER),
+                color: Some(Accent::hover()),
                 font_weight: Some(gpui::FontWeight::MEDIUM),
                 background_color: Some(SHELL.panel_elevated),
                 ..Default::default()
@@ -523,10 +523,10 @@ fn render_inline_markdown_with_style(
                 link_ranges.push(span.range.clone());
                 link_urls.push(url);
                 gpui::HighlightStyle {
-                    color: Some(Accent::HOVER),
+                    color: Some(Accent::hover()),
                     underline: Some(gpui::UnderlineStyle {
                         thickness: px(1.0),
-                        color: Some(Accent::HOVER),
+                        color: Some(Accent::hover()),
                         wavy: false,
                     }),
                     ..Default::default()
@@ -668,7 +668,7 @@ pub(crate) fn render_markdown_changelog_line_indexed(line_idx: usize, line: &str
                     .font(Fonts::sans())
                     .text_size(px(Type::XS))
                     .line_height(px(Type::LINE_XS))
-                    .text_color(Accent::HOVER)
+                    .text_color(Accent::hover())
                     .child(if indent_level == 0 { "•" } else { "◦" }),
             )
             .child(
@@ -707,7 +707,7 @@ pub(crate) fn render_markdown_changelog_line_indexed(line_idx: usize, line: &str
                     .text_size(px(Type::XS))
                     .line_height(px(Type::LINE_XS))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(Accent::HOVER)
+                    .text_color(Accent::hover())
                     .child(num_marker.to_string()),
             )
             .child(

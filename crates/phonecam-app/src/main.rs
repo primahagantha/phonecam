@@ -97,12 +97,6 @@ fn main() -> anyhow::Result<()> {
     logging::init(settings.log_level);
     tracing::info!("CamWisp starting");
 
-    #[cfg(windows)]
-    if std::env::args().any(|arg| arg == "--local-camera") {
-        local_window::run(settings);
-        return Ok(());
-    }
-
     Application::new().run(move |cx: &mut App| {
         if let Err(err) = cx.text_system().add_fonts(phonecam_ui::bundled_fonts()) {
             tracing::warn!(?err, "failed to load bundled UI fonts");
@@ -113,24 +107,8 @@ fn main() -> anyhow::Result<()> {
         runtime.set_preview_enabled(settings.preview_enabled);
         runtime.set_quality_mode(settings.quality_mode == phonecam_protocol::QualityMode::Auto);
 
-        // Start the listeners before the window so the first frame of UI already
-        // knows whether the service is reachable.
-        match runtime.start() {
-            Some(port) => tracing::info!("listening for a phone on {port}"),
-            None => runtime.set_notice(
-                phonecam_ui::views::FailureCode::Generic,
-                vec![(
-                    "message".into(),
-                    "Port 48721 is in use. Another CamWisp may be running.".into(),
-                )],
-                "core-error:port_unavailable",
-            ),
-        }
-        runtime.refresh_usb();
-        runtime.check_vcam();
-        runtime.refresh_audio_devices();
-        runtime.broadcast_state();
-
+        #[cfg(not(windows))]
+        start_android(&runtime);
         // Register GPUI keyboard shortcuts (Space, F11, Esc, Ctrl+1..4, Tab/Shift-Tab)
         phonecam_ui::bind_keys(cx);
 
@@ -153,6 +131,13 @@ fn main() -> anyhow::Result<()> {
 
         let view = cx.new(|cx| {
             let mut app = AppView::new();
+            #[cfg(windows)]
+            {
+                app.inputs = Some(phonecam_ui::views::studio::Inputs {
+                    scanning: true,
+                    ..Default::default()
+                });
+            }
             app.set_focus_handle(cx.focus_handle());
             app.set_state(runtime.state.lock().clone());
             app
@@ -418,7 +403,7 @@ fn start_ui_pump(
             let rt = runtime.clone();
             let updated = window.update(cx, |app, window, cx| {
                 if let Some(snapshot) = snapshot {
-                    if !snapshot.settings.preview_enabled {
+                    if app.inputs.is_none() && !snapshot.settings.preview_enabled {
                         if let Some(recycled) = app.clear_preview_in(Some(window)) {
                             rt.return_buffer(recycled);
                         }
@@ -426,7 +411,7 @@ fn start_ui_pump(
                     app.set_state(snapshot);
                 }
                 if let Some(frame) = frame {
-                    if app.state.settings.preview_enabled {
+                    if app.inputs.is_none() && app.state.settings.preview_enabled {
                         if let Some(recycled) =
                             app.set_preview_in(frame.bgra, frame.width, frame.height, Some(window))
                         {
@@ -452,6 +437,23 @@ fn start_ui_pump(
 }
 
 /// Performs whatever the user clicked.
+fn start_android(runtime: &std::sync::Arc<Runtime>) {
+    match runtime.start() {
+        Some(port) => tracing::info!("listening for a phone on {port}"),
+        None => runtime.set_notice(
+            phonecam_ui::views::FailureCode::Generic,
+            vec![(
+                "message".into(),
+                "Port 48721 is in use. Another CamWisp may be running.".into(),
+            )],
+            "core-error:port_unavailable",
+        ),
+    }
+    runtime.refresh_usb();
+    runtime.check_vcam();
+    runtime.refresh_audio_devices();
+    runtime.broadcast_state();
+}
 fn start_effect_pump(
     cx: &mut App,
     window: WindowHandle<AppView>,
@@ -459,18 +461,26 @@ fn start_effect_pump(
     runtime: std::sync::Arc<Runtime>,
     hwnd: Option<isize>,
 ) {
+    #[cfg(windows)]
+    let mut sources = local_window::Controller::new();
     let adb_tx = spawn_adb_worker();
     cx.spawn(async move |cx| loop {
         cx.background_executor()
             .timer(Duration::from_millis(30))
             .await;
 
+        #[cfg(windows)]
+        sources.tick(&window, cx);
         let effects = phonecam_ui::drain_effects();
         if effects.is_empty() {
             continue;
         }
 
         for effect in effects {
+            #[cfg(windows)]
+            if sources.handle(&effect, &runtime, &window, cx) {
+                continue;
+            }
             apply_effect(&runtime, effect, &window, &view, hwnd, &adb_tx, cx);
         }
     })
@@ -584,12 +594,46 @@ fn apply_effect(
             })
             .ok();
         }
-        SideEffect::ToggleFocusPreview => {
-            view.update(cx, |app, cx| {
-                app.focus_preview = !app.focus_preview;
+        SideEffect::ChooseInput
+        | SideEffect::RefreshInputs
+        | SideEffect::UseAndroid
+        | SideEffect::LocalOutput(_)
+        | SideEffect::StopLocal
+        | SideEffect::StartLocal(..) => {}
+        SideEffect::ToggleFocusPreview
+        | SideEffect::ToggleAppearance
+        | SideEffect::ToggleSidebar => {
+            let _ = window.update(cx, |app, w, cx| {
+                match effect {
+                    SideEffect::ToggleFocusPreview => app.fullscreen(w),
+                    SideEffect::ToggleAppearance => app.toggle_appearance(),
+                    _ => app.sidebar_hidden = !app.sidebar_hidden,
+                }
                 cx.notify();
-            })
-            .ok();
+            });
+        }
+        SideEffect::SaveAppearance(hue, font) => {
+            let mut settings = runtime.state.lock().settings.clone();
+            settings.interface_font = font;
+            settings.accent_hue = hue.min(359);
+            if settings::save(&settings).is_ok() {
+                {
+                    let mut state = runtime.state.lock();
+                    state.settings.interface_font = settings.interface_font.clone();
+                    state.settings.accent_hue = settings.accent_hue;
+                }
+                let _ = view.update(cx, |app, cx| {
+                    app.appearance_open = false;
+                    app.state.settings = settings;
+                    cx.notify();
+                });
+            } else {
+                runtime.state.lock().set_toast(
+                    "Could not save appearance. Check settings folder permissions.",
+                    3500,
+                );
+            }
+            runtime.bump_state_version();
         }
         SideEffect::SetPreviewEnabled(enabled) => {
             let snapshot = {
@@ -1072,6 +1116,7 @@ fn handle_tray_command(
             phonecam_ui::push_effect(SideEffect::SetVcam(enabled));
         }
         tray::TrayCommand::ShowPairing => {
+            phonecam_ui::push_effect(SideEffect::UseAndroid);
             let _ = view.update(cx, |app, cx| {
                 app.tab = Tab::Setup;
                 cx.notify();
@@ -1098,13 +1143,43 @@ fn handle_tray_command(
             // The menu is built from the state as it is now, so a
             // tick in it cannot disagree with the window.
             let state = runtime.state.lock().clone();
-            let menu = tray::build_menu(&state);
+            let mut menu = tray::build_menu(&state);
+            let _ = view.update(cx, |app, _| {
+                if let Some(i) = &app.inputs {
+                    menu.local_input = true;
+                    menu.streaming = i.selected.is_some();
+                    menu.stream_enabled = menu.streaming && !i.stopping;
+                    menu.stream_label = "Stop camera".into();
+                    menu.status = if i.stopping {
+                        "Stopping camera"
+                    } else if i.published {
+                        "Sending video"
+                    } else if menu.streaming {
+                        "Preview"
+                    } else {
+                        "Video is off"
+                    }
+                    .into();
+                    menu.device = i
+                        .selected
+                        .clone()
+                        .unwrap_or_else(|| "Choose an input".into());
+                    menu.vcam = if i.published {
+                        "CamWisp Camera"
+                    } else {
+                        "Output off"
+                    }
+                    .into();
+                }
+            });
             let choice = {
                 let tray = runtime.tray.lock();
                 tray.as_ref().and_then(|tray| tray.show_menu(&menu))
             };
             if let Some(choice) = choice {
-                if choice != tray::TrayCommand::OpenMenu {
+                if menu.local_input && choice == tray::TrayCommand::ToggleStream {
+                    phonecam_ui::push_effect(SideEffect::StopLocal);
+                } else if choice != tray::TrayCommand::OpenMenu {
                     handle_tray_command(choice, window, view, runtime, cx);
                 }
             }
