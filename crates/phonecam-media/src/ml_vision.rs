@@ -231,6 +231,8 @@ pub struct VisionSnapshot {
     pub matte: Option<SegmentationMatte>,
     /// Latest hand gesture event and hold-ring progress (present when `want_gesture` was requested).
     pub gesture: Option<GestureResult>,
+    /// Relative digital zoom step for the current inference only.
+    pub bracket_zoom: Option<f32>,
     /// Currently held gesture candidate being debounced (`None` if idle or in cooldown).
     pub active_candidate: Option<HandGesture>,
     /// Normalized hold progress in `[0.0, 1.0]` toward confirming [`Self::active_candidate`].
@@ -299,6 +301,7 @@ impl Default for VisionSnapshot {
             pointer: None,
             matte: None,
             gesture: None,
+            bracket_zoom: None,
             active_candidate: None,
             hold_progress: 0.0,
             backend: MlBackendStatus::FastCpuFallback,
@@ -3429,6 +3432,7 @@ impl AsyncVisionPipeline {
         if let Ok(mut mb) = self.shared.mailbox.lock() {
             if let Ok(mut snap) = self.shared.snapshot.lock() {
                 snap.gesture = None;
+                snap.bracket_zoom = None;
                 snap.calibration_samples = 0;
                 snap.calibrating_gesture = Some(gesture);
             }
@@ -3446,6 +3450,7 @@ impl AsyncVisionPipeline {
                 snap.calibrating_gesture = None;
                 snap.calibration_samples = 0;
                 snap.gesture = None;
+                snap.bracket_zoom = None;
             }
             self.shared.wake.notify_one();
         }
@@ -3480,6 +3485,7 @@ impl AsyncVisionPipeline {
             snap.face_occluded = false;
             snap.matte = None;
             snap.gesture = None;
+            snap.bracket_zoom = None;
             snap.active_candidate = None;
             snap.hold_progress = 0.0;
             snap.calibration_samples = 0;
@@ -3559,6 +3565,8 @@ fn vision_worker_loop(
     let mut last_sample = None;
     let mut sample_goal = 0u8;
     let mut cancel_hold = CancelHold::default();
+    let mut brackets = crate::brackets::Brackets::default();
+    let mut last_bracket_generation = None;
     let mut last_transform = None;
     let mut calibration_state: Option<(HandGesture, u8, u8)> = None;
 
@@ -3663,6 +3671,7 @@ fn vision_worker_loop(
             if mb.reset_requested {
                 mb.reset_requested = false;
                 engine.reset();
+                brackets = Default::default();
                 calibration_state = None;
                 last_process = Instant::now();
             }
@@ -3687,6 +3696,7 @@ fn vision_worker_loop(
             .is_some_and(|last| last != active_transform_gen)
         {
             engine.reset();
+            brackets = Default::default();
             calibration_state = None;
         }
         let proc_now = Instant::now();
@@ -3762,6 +3772,34 @@ fn vision_worker_loop(
             )
         } else {
             (None, None, 0.0)
+        };
+
+        if last_bracket_generation.replace(active_generation) != Some(active_generation) {
+            brackets = Default::default();
+        }
+        let motion = if consumer.want_gesture
+            && !training
+            && engine.has_hand_models()
+            && engine.gesture.mode() == GestureMode::AllSix
+        {
+            let subject = engine.primary.filter(|_| {
+                engine.frames_without_face == 0
+                    && engine
+                        .yunet
+                        .as_ref()
+                        .is_some_and(|model| model.rects_scratch.len() == 1)
+                    && consumer.submitted.elapsed() < Duration::from_millis(250)
+            });
+            brackets.observe(consumer.submitted, &engine.hand_kp_scratch, subject)
+        } else {
+            brackets = Default::default();
+            Default::default()
+        };
+        let (gesture, active_candidate, hold_progress) = if motion.suppress {
+            engine.gesture.interrupt_hold();
+            (None, None, motion.progress)
+        } else {
+            (gesture, active_candidate, hold_progress)
         };
 
         let fist = training
@@ -3885,6 +3923,7 @@ fn vision_worker_loop(
             snap.source_size = consumer.source_size;
             snap.matte = matte;
             snap.gesture = gesture;
+            snap.bracket_zoom = motion.delta;
             snap.active_candidate = active_candidate;
             snap.hold_progress = hold_progress;
             snap.frame_seq = frame_seq;

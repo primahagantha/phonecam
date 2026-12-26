@@ -51,6 +51,7 @@ Face accessories and the pointer need the corresponding local landmark models. V
 
 
 - Switch lenses, adjust exposure and set white balance on supported devices.
+- Development builds also support two-hand zoom with All Six and unlocked Face Tracking. With one face in view, point both index fingers up and thumbs inward for half a second. Move your hands apart to zoom in or together to zoom out. Lower both hands before the next command. This needs face and hand models and has only been tested on synthetic landmarks.
 - Gestures start off. Use V for zoom and shaka to reset. All Six adds index for 1.5×, pinch for 2.2× and thumbs up for zoom.
 - Use a colour LUT or background effect and check the result in the receiving app before joining a meeting. Background masking can miss details.
 

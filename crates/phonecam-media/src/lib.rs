@@ -29,6 +29,7 @@
     clippy::needless_range_loop
 )]
 
+mod brackets;
 pub mod effects;
 pub mod face_detect;
 pub mod gesture;

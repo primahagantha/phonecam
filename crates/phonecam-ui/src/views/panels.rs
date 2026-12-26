@@ -2601,7 +2601,7 @@ fn hand_gesture_guide_card_with_ui(
                 "Gesture commands paused while Finger pointer is on."
             } else if gestures_enabled {
                 if is_all_six {
-                    "Hold 0.5s, then lower your hand. Index: 1.5x. Pinch: 2.2x. Thumb: toggle zoom."
+                    "With Face Tracking, hold two L shapes beside your face for 0.5s. Spread to zoom in, bring closer to zoom out. Lower both hands to finish."
                 } else {
                     "Hold Palm (Lock), V-Sign (2.0x Zoom), or Shaka (Reset) for 0.5s"
                 }

@@ -2978,7 +2978,19 @@ impl Runtime {
         active_candidate: Option<phonecam_media::HandGesture>,
         hold_progress: f32,
     ) {
-        let candidate_label = active_candidate.and_then(gesture_candidate_label);
+        self.sync_hold_label(
+            scratch,
+            active_candidate.and_then(gesture_candidate_label),
+            hold_progress,
+        );
+    }
+
+    fn sync_hold_label(
+        &self,
+        scratch: &mut PublishScratch,
+        candidate_label: Option<&'static str>,
+        hold_progress: f32,
+    ) {
         let progress = if candidate_label.is_some() && hold_progress.is_finite() {
             hold_progress.clamp(0.0, 1.0)
         } else {
@@ -3293,7 +3305,27 @@ impl Runtime {
                 }
 
                 if hand_gestures && fresh && !pointer && !calibrating {
-                    self.sync_gesture_hold_hud(scratch, snap.active_candidate, snap.hold_progress);
+                    if auto_framing
+                        && !scratch.tracker.is_tracking_locked()
+                        && snap.gesture.is_none()
+                        && snap.hold_progress > 0.
+                    {
+                        self.sync_hold_label(scratch, Some("Two Ls · Zoom"), snap.hold_progress);
+                        if let Some(delta) = snap
+                            .bracket_zoom
+                            .filter(|delta| is_new_vision_frame && *delta != 0.)
+                        {
+                            scratch
+                                .tracker
+                                .set_zoom(scratch.tracker.target_zoom + delta);
+                        }
+                    } else {
+                        self.sync_gesture_hold_hud(
+                            scratch,
+                            snap.active_candidate,
+                            snap.hold_progress,
+                        );
+                    }
                     if let Some(gesture_res) = snap.gesture {
                         self.process_async_gesture(
                             scratch,
