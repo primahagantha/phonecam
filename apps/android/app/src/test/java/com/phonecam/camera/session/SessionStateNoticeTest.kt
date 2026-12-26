@@ -30,16 +30,16 @@ class SessionStateNoticeTest {
 
     @Test
     fun `a failure clears the notice it superseded`() {
-        val failed = approvalNotice.failed("PhoneCam couldn't reach your PC.")
+        val failed = approvalNotice.failed("CamWisp couldn't reach your PC.")
 
         assertEquals(SessionState.Phase.ERROR, failed.phase)
-        assertEquals("PhoneCam couldn't reach your PC.", failed.error)
+        assertEquals("CamWisp couldn't reach your PC.", failed.error)
         assertNull(failed.notice)
     }
 
     @Test
     fun `a failure resets the notice kind so a later substitution is not titled as an approval`() {
-        val failed = approvalNotice.failed("PhoneCam couldn't reach your PC.")
+        val failed = approvalNotice.failed("CamWisp couldn't reach your PC.")
 
         assertEquals(NoticeKind.Substitution, failed.noticeKind)
     }

@@ -480,7 +480,7 @@ impl Adb {
     /// The debug package is tried first because a development build installs
     /// alongside the release one, and only one of them is running.
     pub fn start_phone_session(&self, port: u16, serial: Option<&str>) -> Result<(), String> {
-        let mut last_error = String::from("no PhoneCam package answered");
+        let mut last_error = String::from("no CamWisp package answered");
 
         for package in ["com.phonecam.camera.debug", "com.phonecam.camera"] {
             if !self.is_package_installed(package, serial) {
@@ -511,7 +511,7 @@ impl Adb {
 
             if is_service_not_exported(&output) {
                 // Release APKs keep CameraStreamService non-exported for security.
-                // Launch the exported MainActivity so the phone opens PhoneCam over the USB tunnel.
+                // Launch the exported MainActivity so the phone opens CamWisp over the USB tunnel.
                 let activity = build_activity_component(package);
                 let act_out = self.run_for_serial(
                     serial,
@@ -560,7 +560,7 @@ impl Adb {
                 return Ok(());
             }
             if is_foreground_service_not_found(&output) {
-                last_error = String::from("PhoneCam app could not be started in background. Please open PhoneCam on your phone and try again.");
+                last_error = String::from("CamWisp app could not be started in background. Please open CamWisp on your phone and try again.");
             } else {
                 last_error = output.trim().to_string();
             }
@@ -582,7 +582,7 @@ impl Adb {
         }
     }
 
-    /// Checks whether the PhoneCam app (or debug build) is installed on the device.
+    /// Checks whether the CamWisp app (or debug build) is installed on the device.
     pub fn is_app_installed(&self, serial: Option<&str>) -> bool {
         for package in ["com.phonecam.camera", "com.phonecam.camera.debug"] {
             if self.is_package_installed(package, serial) {
@@ -592,41 +592,14 @@ impl Adb {
         false
     }
 
-    /// Installs a PhoneCam APK file onto the target device (replacing existing install).
+    /// Installs a CamWisp APK file onto the target device (replacing existing install).
     pub fn install_apk(&self, apk_path: &Path, serial: Option<&str>) -> Result<(), String> {
         let apk_str = apk_path
             .to_str()
             .ok_or_else(|| "invalid APK path".to_string())?;
-        let output = self.run_for_serial(
-            serial,
-            &["install", "-r", "-d", apk_str],
-            Duration::from_secs(60),
-        )?;
-        if output.contains("Success") {
-            Ok(())
-        } else {
-            Err(output.trim().to_string())
-        }
-    }
-
-    /// Performs a clean `adb install <apk>` (used after uninstalling an incompatible signature).
-    pub fn install_apk_clean(&self, apk_path: &Path, serial: Option<&str>) -> Result<(), String> {
-        let apk_str = apk_path
-            .to_str()
-            .ok_or_else(|| "invalid APK path".to_string())?;
-        let output = self.run_for_serial(serial, &["install", apk_str], Duration::from_secs(60))?;
-        if output.contains("Success") {
-            Ok(())
-        } else {
-            Err(output.trim().to_string())
-        }
-    }
-
-    /// Uninstalls an Android package from the target device via `adb uninstall <package>`.
-    pub fn uninstall_package(&self, package: &str, serial: Option<&str>) -> Result<(), String> {
         let output =
-            self.run_for_serial(serial, &["uninstall", package], Duration::from_secs(30))?;
-        if output.contains("Success") || output.to_lowercase().contains("unknown package") {
+            self.run_for_serial(serial, &["install", "-r", apk_str], Duration::from_secs(60))?;
+        if output.contains("Success") {
             Ok(())
         } else {
             Err(output.trim().to_string())

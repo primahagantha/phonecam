@@ -1,4 +1,4 @@
-//! PhoneCam desktop UI in GPUI.
+//! CamWisp desktop UI in GPUI.
 //!
 //! The window answers one question â€” "is the picture flowing?" â€” and offers one
 //! action at a time. Three rules carry most of that, and each replaced a

@@ -19,7 +19,7 @@ gpui::actions!(
     ]
 );
 
-/// The standard keybindings for PhoneCam.
+/// The standard keybindings for CamWisp.
 ///
 /// * Space: start/stop stream
 /// * F11: toggle full-window focus preview

@@ -1,4 +1,4 @@
-﻿# PhoneCam Architecture (Rust + GPUI)
+﻿# CamWisp Architecture (Rust + GPUI)
 
 This document explains how the pieces fit together and **why** each boundary sits where it does — including the ones that were moved from the legacy Electron build and the ones that were kept.
 
@@ -27,7 +27,7 @@ flowchart TD
     JNI --> WiFi
     JNI --> USB
 
-    subgraph Desktop["PhoneCam Desktop (Single Native Process)"]
+    subgraph Desktop["CamWisp Desktop (Single Native Process)"]
         Auth["TLS 1.3 + Auth (HMAC-SHA256, Replay Guard, DPAPI)"]
         Dec["In-Process Single Decode (openh264 CPU)"]
         Audio["Audio PTS Sync Buffer + dBFS VU Meter + WinMM waveOut"]
@@ -74,7 +74,7 @@ The legacy C++ core muxed each group of pictures into a fragmented MP4 on disk a
 
 ### The virtual camera DLL is separate, on purpose
 
-Windows instantiates software camera sources **itself** inside the Camera Frame Server process (`svchost.exe -k Camera`, running as `NT AUTHORITY\LocalService`). `PhoneCamVirtualCamera.dll` is loaded there, not inside `phonecam.exe`, so it cannot share `phonecam.exe`'s heap.
+Windows instantiates software camera sources **itself** inside the Camera Frame Server process (`svchost.exe -k Camera`, running as `NT AUTHORITY\LocalService`). `PhoneCamVirtualCamera.dll` is loaded there, not inside `camwisp.exe`, so it cannot share `camwisp.exe`'s heap.
 
 > **100% Open-Source C++ Source:** The full C++17 source for `PhoneCamVirtualCamera.dll` (Windows 11 Media Foundation), `PhoneCamDirectShowCam.dll` (Windows 10 DirectShow COM), and `phonecam-vcam-register.exe` (auto-detect registrar) lives in `native/virtual-camera/`, `native/directshow-camera/`, and `native/shared/`. All three binaries are compiled from source via CMake (`scripts/build-vcam.ps1`) in CI and local builds, with zero closed `.dll`/`.exe` blobs tracked in Git.
 
@@ -82,7 +82,7 @@ Because the DLL runs out-of-process, the shared-memory framebus is a **second, i
 
 - 68-byte packed header (`#[repr(C, packed)]`, fields: `magic`, `layout_version`, `width`, `height`, `stride_y`, `stride_uv`, `capacity`, `pts_us`, `frame_index`, `state`, `mirror`, `rotation`, `seq`, `payload_bytes`, `readers`), enforced with a `const` size assertion and field-offset tests;
 - `magic = 0x5043414D`, `layout_version = 2`, `FrameState` (`0=Waiting`, `1=Live`, `2=Stale`, `3=Disconnected`), NV12 payload starting at offset 68;
-- **grow-only** backing file (`C:\ProgramData\PhoneCam\framebuffer-v2.bin`) pre-allocated to 4K NV12 capacity with restrictive directory ACLs and matching Rust/C++ SDDL (`AU` read-only `GR`, `LS` `GRGW` for `readers`);
+- **grow-only** backing file (`C:\ProgramData\PhoneCam\framebuffer-v2.bin`) pre-allocated to 4K NV12 capacity with restrictive directory ACLs and matching Rust/C++ SDDL (owner, administrators and SYSTEM have full file access, `LS` has `GRGW` for `readers`);
 - `capacity`, not file size, bounds every read, and live resolution reopens keep `seq` odd without resetting `seq = 0`;
 - `readers` is written **only** by consumer readers and never reset by the writer.
 
@@ -117,7 +117,7 @@ Two invariants are load-bearing:
 sequenceDiagram
     autonumber
     participant Phone as Android App
-    participant Desktop as PhoneCam Desktop
+    participant Desktop as CamWisp Desktop
     participant VCam as Media Foundation Virtual Camera
 
     Note over Phone,Desktop: Phase 1: Discovery & Pairing

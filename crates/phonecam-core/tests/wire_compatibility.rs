@@ -152,6 +152,26 @@ fn a_qr_pairing_completes_and_returns_a_device_secret() {
     assert_eq!(greeting.server_nonce.len(), 32);
 
     phone.send_handshake(ChannelRole::Control, AuthMode::PairingToken, 1000, &token);
+    let pending = phone.read_response();
+    assert_eq!(pending.status, HandshakeStatus::ApprovalPending);
+    assert!(pending.json.get("deviceSecret").is_none());
+    assert!(server.registry.lock().is_empty());
+    let id = pending.json["deviceId"].as_str().unwrap();
+    assert!(server.pairing.lock().has_pending_request(id));
+    let approved = server
+        .pairing
+        .lock()
+        .arm_for_device(id, 300_000, 1_000_000)
+        .unwrap();
+    drop(phone);
+    let mut phone = PhoneClient::connect(server.port);
+    phone.read_greeting();
+    phone.send_handshake(
+        ChannelRole::Control,
+        AuthMode::PairingToken,
+        1001,
+        &approved,
+    );
     let response = phone.read_response();
 
     assert_eq!(response.status, HandshakeStatus::Ok);
@@ -184,7 +204,11 @@ fn a_qr_pairing_completes_and_returns_a_device_secret() {
 #[test]
 fn a_replayed_token_is_refused() {
     let server = Server::start();
-    let token = server.pairing.lock().arm(300_000, 1_000_000).expect("arm");
+    let token = server
+        .pairing
+        .lock()
+        .arm_for_device("android-test", 300_000, 1_000_000)
+        .expect("arm");
 
     let mut first = PhoneClient::connect(server.port);
     first.read_greeting();
@@ -201,7 +225,11 @@ fn a_replayed_token_is_refused() {
 #[test]
 fn a_reconnect_with_the_device_secret_works_and_a_replay_does_not() {
     let server = Server::start();
-    let token = server.pairing.lock().arm(300_000, 1_000_000).expect("arm");
+    let token = server
+        .pairing
+        .lock()
+        .arm_for_device("android-test", 300_000, 1_000_000)
+        .expect("arm");
 
     let mut first = PhoneClient::connect(server.port);
     first.read_greeting();
@@ -265,7 +293,11 @@ fn a_reconnect_with_the_device_secret_works_and_a_replay_does_not() {
 #[test]
 fn a_wrong_device_secret_is_refused() {
     let server = Server::start();
-    let token = server.pairing.lock().arm(300_000, 1_000_000).expect("arm");
+    let token = server
+        .pairing
+        .lock()
+        .arm_for_device("android-test", 300_000, 1_000_000)
+        .expect("arm");
 
     let mut first = PhoneClient::connect(server.port);
     first.read_greeting();
@@ -392,7 +424,11 @@ fn a_loopback_peer_can_use_mode_zero_but_only_on_loopback() {
 #[test]
 fn the_control_channel_round_trips_a_framed_message() {
     let server = Server::start();
-    let token = server.pairing.lock().arm(300_000, 1_000_000).expect("arm");
+    let token = server
+        .pairing
+        .lock()
+        .arm_for_device("android-test", 300_000, 1_000_000)
+        .expect("arm");
 
     let mut phone = PhoneClient::connect(server.port);
     phone.read_greeting();

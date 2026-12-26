@@ -65,7 +65,7 @@ object PhoneCamStudioTheme {
 /**
  * The PhoneCam Studio theme.
  *
- * Fixed Obsidian Dark Studio colours aligned with PhoneCam Desktop GPUI, with a
+ * Fixed Obsidian Dark Studio colours aligned with CamWisp Desktop GPUI, with a
  * clean daylight counterpart when the system uses light mode. Every colour lives
  * in `res/values/colors.xml` so the launch window and Compose UI cannot drift.
  */

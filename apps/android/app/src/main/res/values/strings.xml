@@ -7,17 +7,17 @@
     the session contract, not of this screen's copy.
 -->
 <resources>
-    <string name="app_name">PhoneCam</string>
+    <string name="app_name">CamWisp</string>
     <string name="app_tagline">Your phone, as a webcam for your PC</string>
 
     <!-- Foreground service notification -->
-    <string name="notification_channel_name">PhoneCam session</string>
-    <string name="notification_channel_description">Shows whether PhoneCam is ready or streaming.</string>
-    <string name="notification_title_ready">PhoneCam is ready</string>
-    <string name="notification_title_connecting">PhoneCam is connecting</string>
-    <string name="notification_title_streaming">PhoneCam is streaming</string>
-    <string name="notification_title_error">PhoneCam needs attention</string>
-    <string name="notification_text_idle">Waiting for PhoneCam Desktop.</string>
+    <string name="notification_channel_name">CamWisp session</string>
+    <string name="notification_channel_description">Shows whether CamWisp is ready or streaming.</string>
+    <string name="notification_title_ready">CamWisp is ready</string>
+    <string name="notification_title_connecting">CamWisp is connecting</string>
+    <string name="notification_title_streaming">CamWisp is streaming</string>
+    <string name="notification_title_error">CamWisp needs attention</string>
+    <string name="notification_text_idle">Waiting for CamWisp Desktop.</string>
     <string name="notification_text_connecting">Looking for your PC...</string>
     <string name="notification_text_connecting_to">Talking to %1$s</string>
     <string name="notification_text_connected">Connected to %1$s</string>
@@ -25,14 +25,14 @@
     <string name="notification_text_streaming_unknown">Streaming to your PC</string>
     <string name="notification_action_stop">Stop</string>
     <string name="toast_stream_stopped">Stream stopped.</string>
-    <string name="toast_session_stopped">PhoneCam stopped.</string>
+    <string name="toast_session_stopped">CamWisp stopped.</string>
 
     <!-- Permissions -->
     <string name="permission_title">Camera access</string>
-    <string name="permission_rationale">PhoneCam streams this phone\'s camera to your PC over your own network. Nothing is recorded and nothing is uploaded.</string>
+    <string name="permission_rationale">CamWisp streams this phone\'s camera to your PC over your own network. Nothing is recorded and nothing is uploaded.</string>
     <string name="permission_action_grant">Allow camera access</string>
     <string name="permission_denied_title">Camera access is off</string>
-    <string name="permission_denied_body">PhoneCam can\'t stream without camera access. Turn it on in Settings and start PhoneCam again.</string>
+    <string name="permission_denied_body">CamWisp can\'t stream without camera access. Turn it on in Settings and start CamWisp again.</string>
     <string name="permission_action_settings">Open settings</string>
     <string name="notification_permission_warning">Notifications are off, so the streaming status won\'t appear in your notification shade. Streaming still works.</string>
     <string name="usb_hint_title">USB debugging</string>
@@ -42,8 +42,8 @@
     <!-- Connection -->
     <string name="section_connection">Connection</string>
     <string name="section_connection_subtitle">Wi-Fi (Same Network) or USB Cable</string>
-    <string name="action_start_session">Start PhoneCam</string>
-    <string name="action_stop_session">Stop PhoneCam</string>
+    <string name="action_start_session">Start CamWisp</string>
+    <string name="action_stop_session">Stop CamWisp</string>
     <string name="action_start_short">Start</string>
     <string name="action_stop_short">Stop</string>
     <string name="action_oled_short">OLED</string>
@@ -52,16 +52,16 @@
     <string name="action_scan_qr">Scan pairing code</string>
     <string name="action_connect">Connect</string>
     <string name="action_forget_pairing">Forget this PC</string>
-    <string name="session_stopped">PhoneCam is stopped. Start it to look for your PC.</string>
-    <string name="session_running">PhoneCam keeps running while this screen is open or closed.</string>
-    <string name="stream_start_hint">PhoneCam Desktop starts and stops the stream. This phone can end it by disconnecting.</string>
+    <string name="session_stopped">CamWisp is stopped. Start it to look for your PC.</string>
+    <string name="session_running">CamWisp keeps running while this screen is open or closed.</string>
+    <string name="stream_start_hint">CamWisp Desktop starts and stops the stream. This phone can end it by disconnecting.</string>
     <string name="section_phone_preview">This phone</string>
     <string name="preview_toggle_title">Show the picture on this phone</string>
     <string name="preview_toggle_body">The viewfinder is a second camera output. Turning it off saves power and heat — your PC still receives the picture.</string>
     <string name="preview_toggle_streaming_note">Changes apply right away. Your PC keeps receiving the picture either way.</string>
     <string name="discovered_title">PCs on this network</string>
-    <string name="discovered_empty">No PC found yet. Make sure PhoneCam Desktop is running on the same network, or scan its pairing code.</string>
-    <string name="discovered_empty_not_found">Nothing answered that search. Check that PhoneCam Desktop is running and on the same network, or scan its pairing code.</string>
+    <string name="discovered_empty">No PC found yet. Make sure CamWisp Desktop is running on the same network, or scan its pairing code.</string>
+    <string name="discovered_empty_not_found">Nothing answered that search. Check that CamWisp Desktop is running and on the same network, or scan its pairing code.</string>
     <string name="search_status_searching">Searching for your PC...</string>
     <string name="search_status_not_found">No PC answered that search.</string>
     <plurals name="search_status_found">
@@ -83,7 +83,7 @@
     <string name="manual_hint">Use this when auto-discovery is blocked on your Wi-Fi network. Default port is 48721. For USB cable, use 127.0.0.1.</string>
     <string name="error_invalid_host">Enter your PC\'s address, for example 192.168.1.24.</string>
     <string name="error_invalid_port">Enter a port between 1 and 65535.</string>
-    <string name="error_invalid_qr">That code isn\'t a PhoneCam pairing code.</string>
+    <string name="error_invalid_qr">That code isn\'t a CamWisp pairing code.</string>
     <string name="qr_scan_prompt">Point the camera at the code on your PC</string>
     <string name="paired_message">Pairing with %1$s</string>
     <string name="forgotten_message">This PC has been forgotten.</string>
@@ -159,7 +159,7 @@
     <string name="quality_ladder_title">Quality ladder</string>
     <string name="quality_ladder_note">The filled rung is the one being sent. Outlined rungs are supported but not in use.</string>
     <string name="settings_title">Picture settings</string>
-    <string name="settings_note">These follow what your PC asked for. Change them in PhoneCam Desktop.</string>
+    <string name="settings_note">These follow what your PC asked for. Change them in CamWisp Desktop.</string>
     <string name="capability_available">Can do</string>
     <string name="capability_unavailable">Cannot do</string>
     <string name="token_state_in_use">In use</string>
@@ -176,7 +176,7 @@
     <string name="camera_external_main">External Main</string>
     <string name="camera_external_numbered">External #%1$d (ID %2$s)</string>
     <string name="camera_id">Camera %1$s</string>
-    <string name="video_controls_note">Choose resolution and frame rate independently; changes sync with PhoneCam Desktop.</string>
+    <string name="video_controls_note">Choose resolution and frame rate independently; changes sync with CamWisp Desktop.</string>
     <string name="resolution_auto">Auto</string>
     <string name="resolution_4k">4K</string>
     <string name="resolution_1440p">1440p</string>
@@ -228,7 +228,7 @@
     <!-- Notices and errors -->
     <string name="banner_notice_title">Using a supported setting</string>
     <string name="banner_approval_title">Waiting for your PC</string>
-    <string name="banner_error_title">PhoneCam couldn\'t continue</string>
+    <string name="banner_error_title">CamWisp couldn\'t continue</string>
     <string name="banner_local_title">Heads up</string>
     <string name="action_retry">Try again</string>
 
@@ -265,7 +265,7 @@
     <string name="action_copy_report">Copy report</string>
     <string name="action_send_report">Send report</string>
     <string name="diagnostics_report_copied">Report copied. Paste it wherever you want it fixed from.</string>
-    <string name="report_subject">PhoneCam bug report</string>
+    <string name="report_subject">CamWisp bug report</string>
 
     <!--
       Toasts. These announce a change the user either caused or needs to notice.
@@ -304,7 +304,7 @@
     <string name="reconnecting_lan">Reconnecting over Wi-Fi to %1$s…</string>
     <string name="action_cancel">Cancel</string>
     <string name="crash_dialog_title">Session Crash Detected</string>
-    <string name="crash_dialog_body">PhoneCam stopped unexpectedly in a previous session. You can report this to GitHub to help us fix it quickly.</string>
+    <string name="crash_dialog_body">CamWisp stopped unexpectedly in a previous session. You can report this to GitHub to help us fix it quickly.</string>
     <string name="action_report_github">Report to GitHub</string>
     <string name="action_copy_dismiss">Copy &amp; Dismiss</string>
     <string name="action_close">Close</string>
@@ -315,11 +315,11 @@
     <string name="anti_flicker_off">Off</string>
     <string name="clipboard_crash_report">Crash Report</string>
     <string name="clipboard_diagnostics_report">Diagnostics Report</string>
-    <string name="clipboard_log">PhoneCam log</string>
+    <string name="clipboard_log">CamWisp log</string>
 
     <!-- Software updates (manual, user-initiated only) -->
     <string name="section_updates">Software Updates</string>
-    <string name="updates_subtitle">Checks GitHub Releases only when you tap below. PhoneCam never checks in the background.</string>
+    <string name="updates_subtitle">Checks GitHub Releases only when you tap below. CamWisp never checks in the background.</string>
     <string name="updates_current_version">Current version</string>
     <string name="action_check_updates">Check for Updates</string>
     <string name="action_download_github">Download on GitHub</string>
@@ -334,4 +334,7 @@
     <string name="updates_error_no_release">No published releases were found on GitHub yet.</string>
     <string name="updates_error_server">GitHub returned an unexpected error (HTTP %1$s).</string>
     <string name="updates_error_invalid_response">Received an unreadable response from GitHub.</string>
+    <string name="tls_required">TLS 1.3 is required. Use Android 10 or later.</string>
+    <string name="browser_failed">Could not open GitHub. Copy the report or retry.</string>
+    <string name="delete_report">Delete report</string>
 </resources>

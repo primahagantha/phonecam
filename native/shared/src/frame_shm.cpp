@@ -35,7 +35,7 @@ bool IsReparsePointPath(const std::wstring& path) {
 
 bool IsReparsePointHandle(HANDLE handle) {
   BY_HANDLE_FILE_INFORMATION info{};
-  if (!GetFileInformationByHandle(handle, &info)) return false;
+  if (!GetFileInformationByHandle(handle, &info)) return true;
   return (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 }
 
@@ -104,10 +104,10 @@ bool ApplyDirSddlAcl(const std::wstring& dirPath, bool tolerateWriteDacDenied,
 
 bool GrantFrameServerRead(HANDLE file, bool isFresh) {
   // LocalService gets read *and* write to interlocked-update `readers`;
-  // Interactive Users (IU) gets read *and* write so unelevated desktop
-  // sessions can publish even if the file was created elevated; Authenticated
+  // Only the file owner and privileged services may access frame data.
+  // Interactive Users and Authenticated
   // Users (AU) is intentionally excluded to prevent cross-user eavesdropping.
-  return ApplySddlAclHandle(file, kBufferSddl, "frame buffer", !isFresh);
+  return ApplySddlAclHandle(file, kBufferSddl, "frame buffer", false);
 }
 
 std::wstring ParentDirectory(const std::wstring& path) {
@@ -202,7 +202,11 @@ bool EnsureFrameBufferPermissions() {
   }
 
   DWORD dirAclErr = 0;
-  (void)ApplyDirSddlAcl(dir, true, &dirAclErr);
+  if (!ApplyDirSddlAcl(dir, true, &dirAclErr)) {
+    LastError() = "refusing to modify frame buffer permissions because directory ACL failed (error " +
+                  std::to_string(dirAclErr) + ")";
+    return false;
+  }
 
   if (IsReparsePointPath(path)) {
     LastError() = "refusing to open reparse point as frame buffer";
@@ -225,71 +229,12 @@ bool EnsureFrameBufferPermissions() {
       CloseHandle(existingFile);
       return ok;
     }
-    const DWORD openErr = GetLastError();
-    if (openErr == ERROR_ACCESS_DENIED) {
-      HANDLE testRw = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
-          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, openFlags, nullptr);
-      if (testRw != INVALID_HANDLE_VALUE) {
-        const bool isReparse = IsReparsePointHandle(testRw);
-        CloseHandle(testRw);
-        if (isReparse) {
-          LastError() = "refusing to open reparse point as frame buffer";
-          return false;
-        }
-        return true;
-      }
-      if (GetLastError() == ERROR_ACCESS_DENIED && DeleteFileW(path.c_str())) {
-        HANDLE recreated = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | WRITE_DAC,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, openFlags, nullptr);
-        if (recreated != INVALID_HANDLE_VALUE) {
-          if (IsReparsePointHandle(recreated)) {
-            CloseHandle(recreated);
-            LastError() = "refusing to open reparse point as frame buffer";
-            return false;
-          }
-          const uint64_t prealloc = kHeaderBytes + Nv12Size64(3840, 2160);
-          LARGE_INTEGER size{};
-          size.QuadPart = static_cast<LONGLONG>(prealloc);
-          (void)SetFilePointerEx(recreated, size, nullptr, FILE_BEGIN);
-          (void)SetEndOfFile(recreated);
-          const bool ok = ApplySddlAclHandle(recreated, kBufferSddl, "frame buffer", false);
-          CloseHandle(recreated);
-          return ok;
-        }
-      }
-      LastError() = "Access is denied updating frame buffer permissions";
-    }
+    LastError() = "Could not secure the existing frame buffer. Close camera consumers and retry.";
     return false;
   }
-
-  HANDLE created = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | WRITE_DAC,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW, openFlags, nullptr);
-  if (created == INVALID_HANDLE_VALUE) {
-    const DWORD err = GetLastError();
-    LastError() = (err == ERROR_ACCESS_DENIED)
-        ? "Access is denied creating the frame buffer file"
-        : "could not create the frame buffer file (error " + std::to_string(err) + ")";
-    return false;
-  }
-  if (IsReparsePointHandle(created)) {
-    CloseHandle(created);
-    LastError() = "refusing to open reparse point as frame buffer";
-    return false;
-  }
-
-  LARGE_INTEGER existing{};
-  if (GetFileSizeEx(created, &existing) && existing.QuadPart == 0) {
-    const uint64_t prealloc = kHeaderBytes + Nv12Size64(3840, 2160);
-    LARGE_INTEGER size{};
-    size.QuadPart = static_cast<LONGLONG>(prealloc);
-    (void)SetFilePointerEx(created, size, nullptr, FILE_BEGIN);
-    (void)SetEndOfFile(created);
-  }
-  const bool ok = ApplySddlAclHandle(created, kBufferSddl, "frame buffer", false);
-  CloseHandle(created);
-  return ok;
+  // Let the first unelevated publisher own the file.
+  return true;
 }
-
 bool FrameWriter::Open(const std::wstring& path, uint32_t width, uint32_t height) {
   Close();
   LastError().clear();
@@ -319,6 +264,11 @@ bool FrameWriter::Open(const std::wstring& path, uint32_t width, uint32_t height
     return false;
   }
 
+  if (!LockFile(file, 0, 1, 1, 0)) {
+    CloseHandle(file);
+    LastError() = "Another session owns the camera output";
+    return false;
+  }
   // Grow only, never shrink.
   //
   // The virtual camera DLL lives in the Frame Server process and keeps its own
@@ -389,6 +339,7 @@ bool FrameWriter::Open(const std::wstring& path, uint32_t width, uint32_t height
   backingFile_ = file;
   mapping_ = mapping;
   base_ = static_cast<uint8_t*>(view);
+  mappedBytes_ = static_cast<size_t>(fileSize.QuadPart);
   header_ = reinterpret_cast<FrameHeader*>(base_);
   width_ = width;
   height_ = height;
@@ -441,35 +392,52 @@ void FrameWriter::Close() {
   if (base_ != nullptr) { UnmapViewOfFile(base_); base_ = nullptr; header_ = nullptr; }
   if (mapping_ != nullptr) { CloseHandle(static_cast<HANDLE>(mapping_)); mapping_ = nullptr; }
   if (backingFile_ != nullptr) { CloseHandle(static_cast<HANDLE>(backingFile_)); backingFile_ = nullptr; }
+  mappedBytes_ = 0;
   width_ = 0;
   height_ = 0;
 }
 
 void FrameWriter::SetTransform(bool mirror, uint32_t rotation) {
-  if (header_ == nullptr) return;
-  InterlockedIncrement(reinterpret_cast<volatile LONG*>(&header_->seq));
+  if (header_ == nullptr || mappedBytes_ < kHeaderBytes) return;
+  if ((header_->seq & 1u) == 0) {
+    InterlockedIncrement(reinterpret_cast<volatile LONG*>(&header_->seq));
+  }
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   header_->mirror = mirror ? 1u : 0u;
   header_->rotation = rotation % 360u;
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   InterlockedIncrement(reinterpret_cast<volatile LONG*>(&header_->seq));
+  std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 void FrameWriter::Publish(const uint8_t* data, size_t bytes, uint64_t ptsUs, FrameState state) {
-  if (header_ == nullptr || data == nullptr || bytes != header_->capacity) return;
-  InterlockedIncrement(reinterpret_cast<volatile LONG*>(&header_->seq));
+  if (header_ == nullptr || data == nullptr || mappedBytes_ < kHeaderBytes) return;
+  if (bytes != header_->capacity || bytes > mappedBytes_ - kHeaderBytes) return;
+  if ((header_->seq & 1u) == 0) {
+    InterlockedIncrement(reinterpret_cast<volatile LONG*>(&header_->seq));
+  }
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   std::memcpy(base_ + kHeaderBytes, data, bytes);
   header_->ptsUs = ptsUs;
   header_->frameIndex = ++frameIndex_;
   header_->state = state;
   header_->payloadBytes = static_cast<uint32_t>(bytes);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   InterlockedIncrement(reinterpret_cast<volatile LONG*>(&header_->seq));
+  std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 void FrameWriter::PublishState(FrameState state) {
-  if (header_ == nullptr) return;
-  InterlockedIncrement(reinterpret_cast<volatile LONG*>(&header_->seq));
+  if (header_ == nullptr || mappedBytes_ < kHeaderBytes) return;
+  if ((header_->seq & 1u) == 0) {
+    InterlockedIncrement(reinterpret_cast<volatile LONG*>(&header_->seq));
+  }
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   header_->state = state;
   header_->frameIndex = ++frameIndex_;
+  std::atomic_thread_fence(std::memory_order_seq_cst);
   InterlockedIncrement(reinterpret_cast<volatile LONG*>(&header_->seq));
+  std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 FrameReader::~FrameReader() { Close(); }

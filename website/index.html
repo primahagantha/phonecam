@@ -3,19 +3,20 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PhoneCam — Open-Source 1080p60 &amp; 4K30 Android Webcam for Windows</title>
-  <meta name="description" content="Turn your Android phone into a low-latency 1080p60 or 4K30 PC webcam over USB or Wi-Fi. Native Rust + GPUI desktop app with TLS 1.3 encryption, manual Camera2 controls, 3D .cube LUTs, and open-source Windows 10/11 user-mode virtual cameras." />
+  <title>CamWisp | Open-source Android webcam for Windows over USB or Wi-Fi</title>
+  <meta name="description" content="Use an Android phone as a webcam on Windows 10 or 11. CamWisp connects over USB or Wi-Fi, processes video locally and adds no watermark." />
+  <link rel="alternate" type="application/json" href="compatibility.json" title="CamWisp compatibility" />
   <meta name="robots" content="index, follow" />
   <link rel="canonical" href="https://primahagantha.github.io/phonecam/" />
-  <meta property="og:site_name" content="PhoneCam" />
-  <meta property="og:title" content="PhoneCam — Open-Source 1080p60 &amp; 4K30 Android Webcam" />
-  <meta property="og:description" content="Native Rust + GPUI desktop app with TLS 1.3 transport, 3D .cube LUTs, local virtual backgrounds, OLED blackout, and open-source Windows 10/11 user-mode virtual cameras. Zero watermarks, zero telemetry." />
+  <meta property="og:site_name" content="CamWisp" />
+  <meta property="og:title" content="CamWisp | Android webcam for Windows over USB or Wi-Fi" />
+  <meta property="og:description" content="Connect an Android phone to a Windows PC and select it as a camera in your call. Open source, with local effects and no watermark." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://primahagantha.github.io/phonecam/" />
   <meta property="og:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
-  <meta property="og:image:alt" content="PhoneCam Studio desktop app and Android smartphone webcam setup" />
+  <meta property="og:image:alt" content="CamWisp Studio desktop app and Android smartphone webcam setup" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="PhoneCam — Open-Source 1080p60 &amp; 4K30 Android Webcam" />
+  <meta name="twitter:title" content="CamWisp | Android webcam for Windows over USB or Wi-Fi" />
   <meta name="twitter:description" content="Turn your Android phone into a 1080p60/4K30 Windows webcam over USB or Wi-Fi. TLS 1.3 encrypted, 3D .cube LUTs, local effects, zero telemetry." />
   <meta name="twitter:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
   <meta name="theme-color" content="#080B10" />
@@ -23,14 +24,27 @@
   {
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
-    "name": "PhoneCam",
+    "name": "CamWisp",
+    "alternateName": "PhoneCam",
+    "description": "Free Android webcam for Windows over USB and Wi-Fi with local video processing.",
     "softwareVersion": "1.6.4",
-    "operatingSystem": "Windows 10, Windows 11, Android 8.0+",
+    "mainEntityOfPage": "https://primahagantha.github.io/phonecam/",
+    "image": "https://primahagantha.github.io/phonecam/assets/camwisp.png",
+    "featureList": ["USB and Wi-Fi", "Local video effects", "Windows virtual camera"],
+    "operatingSystem": "Windows 10, Windows 11, Android 10+ (TLS 1.3)",
     "applicationCategory": "MultimediaApplication",
     "license": ["https://opensource.org/licenses/MIT", "https://www.apache.org/licenses/LICENSE-2.0"],
     "url": "https://primahagantha.github.io/phonecam/",
     "downloadUrl": "https://github.com/primahagantha/phonecam/releases/latest",
-    "codeRepository": "https://github.com/primahagantha/phonecam",
+    "@id": "https://primahagantha.github.io/phonecam/#app",
+    "subjectOf": {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://primahagantha.github.io/phonecam/#source",
+      "name": "CamWisp source code",
+      "codeRepository": "https://github.com/primahagantha/phonecam",
+      "programmingLanguage": ["Rust", "Kotlin", "C++"],
+      "targetProduct": {"@id": "https://primahagantha.github.io/phonecam/#app"}
+    },
     "offers": {
       "@type": "Offer",
       "price": "0",
@@ -38,22 +52,22 @@
     }
   }
   </script>
-  <link rel="icon" href="assets/logo.svg" type="image/svg+xml" />
-  <link rel="apple-touch-icon" href="assets/logo.png" />
+  <link rel="icon" href="assets/camwisp.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="assets/camwisp.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=1.6.4b" />
-  <script src="app.js?v=1.6.4b" defer></script>
+  <link rel="stylesheet" href="styles.css?v=1.6.5" />
+  <script src="app.js?v=1.6.5" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
 
   <header class="site-header" id="top">
     <div class="container header-inner">
-      <a class="brand" href="index.html" aria-label="PhoneCam Home">
-        <img src="assets/logo.svg" alt="" width="30" height="30" />
-        <span>PhoneCam</span>
+      <a class="brand" href="index.html" aria-label="CamWisp Home">
+        <img src="assets/camwisp.svg" alt="" width="30" height="30" />
+        <span>CamWisp</span>
       </a>
 
       <nav class="primary-nav" aria-label="Primary">
@@ -71,7 +85,7 @@
         <a class="btn btn-secondary btn-sm" href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">
           GitHub
         </a>
-        <button type="button" class="menu-toggle" id="mobile-menu-toggle" aria-expanded="false" aria-controls="mobile-nav-drawer" aria-label="Open navigation menu">
+        <button type="button" class="menu-toggle" id="mobile-menu-toggle" aria-expanded="false" aria-controls="mobile-nav-drawer" aria-label="Navigation menu">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
             <line x1="3" y1="7" x2="21" y2="7"></line>
             <line x1="3" y1="12" x2="21" y2="12"></line>
@@ -98,9 +112,9 @@
     <section class="hero-section">
       <div class="container hero-grid">
         <div>
-          <h1 class="hero-title">Turn your Android phone into a 1080p60 or 4K30 Windows webcam.</h1>
+          <h1 class="hero-title">Your phone. Your webcam. Effortlessly.</h1>
           <p class="hero-lead">
-            Connect over USB or local Wi-Fi with TLS 1.3 encryption. PhoneCam outputs to OBS, Zoom, Discord, Teams, and Meet through open-source user-mode virtual cameras, with no watermarks, no resolution paywall, and no telemetry.
+            Use your Android camera in Windows calls over USB or Wi-Fi. Adjust focus and framing from your PC. Download filenames still use PhoneCam.
           </p>
           <div class="hero-ctas">
             <div class="download-split" id="hero-download-split">
@@ -112,42 +126,42 @@
                 </span>
                 <span id="hero-download-label">Download for Windows</span>
               </a>
-              <button type="button" class="btn btn-primary download-split-toggle" id="hero-download-toggle" aria-haspopup="menu" aria-expanded="false" aria-controls="hero-download-menu" aria-label="Choose platform and download format">
+              <button type="button" class="btn btn-primary download-split-toggle" id="hero-download-toggle" aria-expanded="false" aria-controls="hero-download-menu" aria-label="Choose platform and download format">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polyline points="6 9 12 15 18 9"></polyline>
                 </svg>
               </button>
-              <div class="download-menu" id="hero-download-menu" role="menu" aria-label="All downloads" hidden>
+              <div class="download-menu" id="hero-download-menu" role="group" aria-label="All downloads" hidden>
                 <div class="download-menu-group">
                   <div class="download-menu-label">
                     <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M3 5.45L10.94 4.35V11.5H3V5.45ZM11.88 4.22L21 2.95V11.5H11.88V4.22ZM3 12.45H10.94V19.65L3 18.55V12.45ZM11.88 12.45H21V21.05L11.88 19.78V12.45Z"/></svg>
                     <span>Windows 10 &amp; 11 (x64)</span>
                   </div>
-                  <a role="menuitem" id="menu-win-exe" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-Setup-1.6.4.exe" download>
+                  <a id="menu-win-exe" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-Setup-1.6.4.exe" download>
                     <span>Setup Installer (.exe)</span><span class="mono download-menu-meta">21.9 MB</span>
                   </a>
-                  <a role="menuitem" id="menu-win-zip" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-v1.6.4-windows-x64.zip" download>
+                  <a id="menu-win-zip" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-v1.6.4-windows-x64.zip" download>
                     <span>Portable (.zip)</span><span class="mono download-menu-meta">22.1 MB</span>
                   </a>
                 </div>
                 <div class="download-menu-group">
                   <div class="download-menu-label">
                     <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M17.6 9.48l1.84-3.18c.16-.31.04-.69-.26-.85-.29-.15-.65-.06-.83.22l-1.88 3.24a11.43 11.43 0 00-8.94 0L5.65 5.67c-.19-.28-.54-.37-.83-.22-.3.16-.42.54-.26.85l1.84 3.18C3.65 11.03 1.78 13.79 1.5 17h21c-.28-3.21-2.15-5.97-4.9-7.52zM7 14c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1zm10 0c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1z"/></svg>
-                    <span>Android 8.0+ (APK)</span>
+                    <span>Android 10+ · APK</span>
                   </div>
-                  <a role="menuitem" id="menu-android-universal" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam.apk" download>
+                  <a id="menu-android-universal" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam.apk" download>
                     <span>Universal APK (all CPUs)</span><span class="mono download-menu-meta">3.8 MB</span>
                   </a>
-                  <a role="menuitem" id="menu-android-arm64" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-arm64-v8a.apk" download>
+                  <a id="menu-android-arm64" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-arm64-v8a.apk" download>
                     <span>arm64-v8a (modern phones)</span><span class="mono download-menu-meta">2.6 MB</span>
                   </a>
-                  <a role="menuitem" id="menu-android-armv7" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-armeabi-v7a.apk" download>
+                  <a id="menu-android-armv7" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-armeabi-v7a.apk" download>
                     <span>armeabi-v7a (32-bit)</span><span class="mono download-menu-meta">2.3 MB</span>
                   </a>
-                  <a role="menuitem" id="menu-android-x86_64" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-x86_64.apk" download>
+                  <a id="menu-android-x86_64" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-x86_64.apk" download>
                     <span>x86_64 (emulator/tablet)</span><span class="mono download-menu-meta">2.5 MB</span>
                   </a>
-                  <a role="menuitem" href="https://github.com/primahagantha/phonecam/blob/master/packaging/obtainium.json" target="_blank" rel="noopener noreferrer">
+                  <a href="https://github.com/primahagantha/phonecam/blob/master/packaging/obtainium.json" target="_blank" rel="noopener noreferrer">
                     <span>Obtainium config</span><span class="mono download-menu-meta">auto-update</span>
                   </a>
                 </div>
@@ -156,48 +170,37 @@
                     <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
                     <span>Linux x64 (Experimental)</span>
                   </div>
-                  <a role="menuitem" id="menu-linux-tar" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-v1.6.4-linux-x64.tar.gz" download>
+                  <a id="menu-linux-tar" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-v1.6.4-linux-x64.tar.gz" download>
                     <span>Linux x64 (.tar.gz)</span><span class="mono download-menu-meta">10.3 MB</span>
                   </a>
                 </div>
                 <div class="download-menu-group download-menu-footer">
-                  <a role="menuitem" id="menu-sha256" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/SHA256SUMS.txt">
+                  <a id="menu-sha256" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/SHA256SUMS.txt">
                     <span>SHA256SUMS.txt</span><span class="mono download-menu-meta">verify</span>
                   </a>
-                  <a role="menuitem" href="#download">
+                  <a href="#download">
                     <span>All downloads section</span><span class="mono download-menu-meta">↓</span>
                   </a>
                 </div>
               </div>
             </div>
             <a class="btn btn-secondary" href="docs.html">Read Docs</a>
-            <a class="btn btn-secondary" href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer" aria-label="View PhoneCam on GitHub">
+            <a class="btn btn-secondary" href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer" aria-label="View CamWisp on GitHub">
               <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
                 <path d="M12 1.27a11 11 0 00-3.48 21.46c.55.09.73-.24.73-.53v-1.85c-3.03.66-3.67-1.45-3.67-1.45-.5-1.26-1.21-1.6-1.21-1.6-.99-.68.07-.66.07-.66 1.09.08 1.67 1.12 1.67 1.12.97 1.66 2.54 1.18 3.16.9.1-.7.38-1.18.69-1.45-2.42-.27-4.96-1.21-4.96-5.38 0-1.19.42-2.16 1.12-2.92-.11-.28-.49-1.39.11-2.89 0 0 .92-.29 3 1.12a10.4 10.4 0 015.5 0c2.08-1.41 3-1.12 3-1.12.6 1.5.22 2.61.11 2.89.7.76 1.12 1.73 1.12 2.92 0 4.18-2.55 5.1-4.98 5.37.39.34.74 1.01.74 2.04v3.02c0 .29.19.63.74.52A11 11 0 0012 1.27z"/>
               </svg>
               <span>GitHub</span>
             </a>
           </div>
-          <div class="hero-quick-links" aria-label="Direct platform downloads">
-            <a id="quick-win-exe" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-Setup-1.6.4.exe" download>Win .exe</a>
-            <a id="quick-win-zip" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-v1.6.4-windows-x64.zip" download>Win .zip</a>
-            <span class="dot" aria-hidden="true">·</span>
-            <a id="quick-android-apk" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam.apk" download>Android APK</a>
-            <a id="quick-android-arm64" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-arm64-v8a.apk" download>arm64</a>
-            <a id="quick-android-armv7" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-armeabi-v7a.apk" download>armv7</a>
-            <a id="quick-android-x86_64" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-x86_64.apk" download>x86_64</a>
-            <span class="dot" aria-hidden="true">·</span>
-            <a id="quick-linux-tar" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-v1.6.4-linux-x64.tar.gz" download>Linux .tar.gz</a>
-          </div>
+          <p class="hero-quick-links"><a href="docs.html#getting-started">Set up both devices</a><a href="#download">All downloads and checksums</a></p>
           <div class="hero-trust">
             <span>MIT / Apache-2.0</span>
-            <span class="mono">1.60 ms 1080p NV12+BGRA</span>
-            <span>Windows 10/11 &amp; Android 8+</span>
+            <span>Windows 10/11 &amp; Android 10+ (TLS 1.3)</span>
           </div>
         </div>
 
         <div class="hero-media">
-          <img src="assets/hero-showcase.png" alt="Android phone connected via USB cable feeding a crisp 16:9 webcam preview on a laptop running PhoneCam Studio" width="640" height="420" />
+          <img fetchpriority="high" src="assets/hero-showcase.png" alt="Android phone connected via USB cable feeding a crisp 16:9 webcam preview on a laptop running CamWisp Studio" width="640" height="420" />
         </div>
       </div>
     </section>
@@ -205,7 +208,7 @@
     <section class="section" id="features">
       <div class="container">
         <div class="section-header">
-          <h2 class="section-title">What you get without a subscription.</h2>
+          <h2 class="section-title">From your phone to a Windows call.</h2>
           <p class="section-subtitle">
             One native Rust desktop binary, an open-source C++17 virtual camera, and a Camera2 Android companion.
           </p>
@@ -214,11 +217,11 @@
         <div class="grid-3">
           <article class="card">
             <h3 class="card-title">Up to 1080p60 &amp; 4K30</h3>
-            <p class="card-body">Pick resolution and frame rate independently. Stream smooth 60 fps or sharp 4K30 without paying to unlock HD.</p>
+            <p class="card-body">Start at 720p30. Higher resolutions and frame rates depend on the camera, PC and calling app.</p>
           </article>
           <article class="card">
             <h3 class="card-title">USB &amp; Wi-Fi over TLS 1.3</h3>
-            <p class="card-body">Use USB ADB for zero-jitter wired reliability or scan a QR code on your local Wi-Fi. Every frame is encrypted with TLS 1.3.</p>
+            <p class="card-body">Use USB ADB for a wired connection or scan a QR code on your local Wi-Fi. Every frame is encrypted with TLS 1.3.</p>
           </article>
           <article class="card">
             <h3 class="card-title">User-Mode Virtual Camera</h3>
@@ -245,13 +248,42 @@
         <div class="section-header">
           <h2 class="section-title">Local color grading and backgrounds.</h2>
           <p class="section-subtitle">
-            All video decoding, 3D LUT grading, auto-framing, and background processing run locally on your PC. Nothing leaves your network.
+            All video decoding, 3D LUT grading, auto-framing, and background processing run locally on your PC. Local effects work offline.
           </p>
         </div>
 
         <div class="hero-media" style="margin-bottom: 28px;">
           <img src="assets/optics-compare.png" alt="Split comparison showing raw webcam feed on the left versus Warm Studio 3D LUT and Portrait Bokeh on the right" style="width: 100%; height: auto; border-radius: 12px; display: block;" />
         </div>
+
+        <figure class="gesture-demo" id="gesture-demo">
+          <figcaption><strong>Try the framing controls</strong> · Interactive illustration, no camera access</figcaption>
+          <svg viewBox="0 0 480 240" role="img" aria-label="Illustrated presenter showing how digital framing works">
+            <rect width="480" height="240" fill="#162c3d"/>
+            <g id="demo-scene">
+              <rect x="305" y="23" width="142" height="130" rx="4" fill="#d3e3ee"/>
+              <path d="M323 122L359 79L384 95L427 47" fill="none" stroke="#136658" stroke-width="6"/>
+              <path d="M36 240Q40 160 142 160T248 240" fill="#51e5c2"/>
+              <rect x="125" y="126" width="35" height="53" rx="14" fill="#e5a47c"/>
+              <rect x="99" y="58" width="86" height="97" rx="38" fill="#f3b991"/>
+              <path d="M97 117Q73 35 140 35T188 110L162 69Q150 92 106 92Z" fill="#07131d"/>
+              <path d="M131 129Q143 139 155 129M121 106h6M157 106h6" fill="none" stroke="#172637" stroke-linecap="round" stroke-width="4"/>
+              <ellipse id="demo-halo-mark" cx="142" cy="24" rx="42" ry="10" stroke="#ffe389" stroke-width="4" fill="none" visibility="hidden"/>
+              <circle id="demo-tip" cx="382" cy="95" r="14" stroke="#07131d" stroke-width="6" fill="none" visibility="hidden"/>
+              <circle id="demo-tip-ring" cx="382" cy="95" r="14" stroke="#61ffba" stroke-width="3" fill="none" visibility="hidden"/>
+            </g>
+            <rect x="9" y="9" width="462" height="222" fill="none" stroke="#fff" stroke-opacity=".35"/>
+          </svg>
+          <div class="hero-ctas">
+            <button type="button" class="btn btn-secondary" id="demo-lock" aria-pressed="false">Palm · Lock framing</button>
+            <button type="button" class="btn btn-secondary" id="demo-zoom" aria-pressed="false">V · Zoom</button>
+            <button type="button" class="btn btn-secondary" id="demo-halo" aria-pressed="false">Halo</button>
+            <button type="button" class="btn btn-secondary" id="demo-pointer" aria-pressed="false">Finger pointer</button>
+            <button type="button" class="btn btn-secondary" id="demo-reset">Shaka · Reset</button>
+          </div>
+          <output id="demo-state" aria-live="polite">Following presenter · 1×</output>
+          <p>In the desktop app, enable hand gestures and auto-framing. Hold one pose for half a second, then lower your hand. The pointer pauses gesture commands. <a href="docs.html#vision-controls">Explore experimental controls</a></p>
+        </figure>
 
         <div class="lab-tabs" role="tablist" aria-label="Studio Lab capabilities">
           <button class="lab-tab" role="tab" aria-selected="true" aria-controls="panel-luts" id="tab-luts">3D Color LUTs</button>
@@ -291,7 +323,7 @@
           </p>
         </div>
         <div class="hero-media">
-          <img src="assets/benchmarks-v1.6.4.svg" alt="PhoneCam v1.6.4 single-threaded release CPU benchmark chart showing 1080p conversion, LUT, auto-framing, and portrait bokeh timings against the 16.67 ms 60 fps budget" style="width: 100%; height: auto; border-radius: 12px; display: block;" />
+          <img src="assets/benchmarks-v1.6.4.svg" alt="CamWisp v1.6.4 single-threaded release CPU benchmark chart showing 1080p conversion, LUT, auto-framing, and portrait bokeh timings against the 16.67 ms 60 fps budget" style="width: 100%; height: auto; border-radius: 12px; display: block;" />
         </div>
       </div>
     </section>
@@ -300,7 +332,7 @@
       <div class="container">
         <div class="section-header">
           <div class="section-kicker">Honest Comparison</div>
-          <h2 class="section-title">How PhoneCam compares.</h2>
+          <h2 class="section-title">How CamWisp compares.</h2>
           <p class="section-subtitle">
             No hidden paywalls, no ads, and no forced accounts.
           </p>
@@ -311,7 +343,7 @@
             <thead>
               <tr>
                 <th>Capability</th>
-                <th class="col-highlight">PhoneCam</th>
+                <th class="col-highlight">CamWisp</th>
                 <th>DroidCam</th>
                 <th>Iriun</th>
                 <th>Camo</th>
@@ -372,12 +404,12 @@
           <article class="card">
             <div class="step-num">2</div>
             <h3 class="card-title">Install Android App</h3>
-            <p class="card-body">Install <code>PhoneCam.apk</code> (Android 8.0+) via Obtainium, GitHub Releases, or the one-click USB installer inside PhoneCam.</p>
+            <p class="card-body">On Android 10 or newer, install <code>PhoneCam.apk</code> from the same release as the Windows app. Keep the existing app if you see a signing warning.</p>
           </article>
           <article class="card">
             <div class="step-num">3</div>
             <h3 class="card-title">Connect &amp; Select Camera</h3>
-            <p class="card-body">Plug in USB or scan the QR code over Wi-Fi, then choose <strong>PhoneCam Camera</strong> in OBS, Zoom, Discord, or Teams.</p>
+            <p class="card-body">Use a data cable, enable USB debugging and authorize this PC. On Wi-Fi, scan the QR and approve the matching code on your PC. Check for motion after choosing <strong>CamWisp Camera</strong> in OBS, Zoom, Discord, or Teams.</p>
           </article>
         </div>
       </div>
@@ -387,7 +419,7 @@
       <div class="container">
         <div class="section-header">
           <div class="section-kicker">Download</div>
-          <h2 class="section-title">Get PhoneCam <span class="mono" id="download-version-text">v1.6.4</span></h2>
+          <h2 class="section-title">Get the apps <span class="mono" id="download-version-text">v1.6.4</span></h2>
           <p class="section-subtitle">
             Dual-licensed under MIT and Apache-2.0. Windows builds are currently unsigned on GitHub Releases and verified via SHA256SUMS.txt.
           </p>
@@ -407,7 +439,7 @@
           </article>
 
           <article class="card">
-            <h3 class="card-title">Android 8.0+ (API 26+)</h3>
+            <h3 class="card-title">Android 10+ (TLS 1.3)</h3>
             <p class="card-body" style="margin-bottom: 16px;">Pick Universal for any phone, or choose your exact CPU architecture for a smaller APK.</p>
             <div class="hero-ctas" style="margin-bottom: 10px;">
               <a class="btn btn-primary btn-sm" id="dl-android-apk" href="https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam.apk" download>Universal APK (3.8 MB)</a>
@@ -435,7 +467,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div>PhoneCam · Open-Source Android Webcam · MIT / Apache-2.0</div>
+      <div>CamWisp · Open-Source Android Webcam · MIT / Apache-2.0</div>
       <div class="footer-links">
         <a href="docs.html">Documentation</a>
         <a href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">GitHub</a>

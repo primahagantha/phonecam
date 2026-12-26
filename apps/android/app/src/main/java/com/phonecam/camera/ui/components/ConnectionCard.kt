@@ -89,16 +89,6 @@ fun ConnectionCard(
             onForget = onForget,
         )
 
-        Hairline()
-        DiscoveryBlock(
-            state = state,
-            onSearch = onSearch,
-            onConnectDiscovered = onConnectDiscovered,
-        )
-
-        Hairline()
-        ManualAddressRow(onConnect = onConnectManual)
-
         // Explicit USB connect: dials loopback on the service port through the
         // existing manual-connect path (onConnectManual -> ViewModel
         // connectManually -> SessionIntents.connectManual). The desktop side
@@ -140,6 +130,16 @@ fun ConnectionCard(
                 }
             }
         }
+
+        Hairline()
+        DiscoveryBlock(
+            state = state,
+            onSearch = onSearch,
+            onConnectDiscovered = onConnectDiscovered,
+        )
+
+        Hairline()
+        ManualAddressRow(onConnect = onConnectManual)
     }
 }
 

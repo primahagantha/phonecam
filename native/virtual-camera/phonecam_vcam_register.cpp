@@ -45,7 +45,7 @@ inline constexpr const wchar_t* kClsidMfVirtualCameraString =
     L"{B7593649-C791-4966-9321-7B8B1CE54D38}";
 inline constexpr const wchar_t* kClsidDirectShowCameraString =
     L"{C84A21E7-4F3B-4E91-9A2D-6D7E5C1B8A42}";
-inline constexpr const wchar_t* kVirtualCameraFriendlyName = L"PhoneCam Camera";
+inline constexpr const wchar_t* kVirtualCameraFriendlyName = L"CamWisp Camera";
 
 using PFN_MFCreateVirtualCamera = HRESULT(STDAPICALLTYPE*)(
     MFVirtualCameraType type,
@@ -531,20 +531,29 @@ int DoUnregister() {
   if (mfApi.HasSymbols()) {
     HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
     if (SUCCEEDED(hr)) {
-      IMFVirtualCamera* pVirtualCamera = nullptr;
-      hr = mfApi.createVirtualCamera(
-          MFVirtualCameraType_SoftwareCameraSource,
-          MFVirtualCameraLifetime_System,
+      const MFVirtualCameraAccess scopes[] = {
           MFVirtualCameraAccess_CurrentUser,
-          kVirtualCameraFriendlyName,
-          kClsidMfVirtualCameraString,
-          nullptr,
-          0,
-          &pVirtualCamera);
-      if (SUCCEEDED(hr) && pVirtualCamera != nullptr) {
-        pVirtualCamera->Stop();
-        pVirtualCamera->Remove();
-        pVirtualCamera->Release();
+          MFVirtualCameraAccess_AllUsers,
+      };
+      for (const MFVirtualCameraAccess scope : scopes) {
+        if (scope == MFVirtualCameraAccess_AllUsers && !IsProcessElevated()) {
+          continue;
+        }
+        IMFVirtualCamera* pVirtualCamera = nullptr;
+        hr = mfApi.createVirtualCamera(
+            MFVirtualCameraType_SoftwareCameraSource,
+            MFVirtualCameraLifetime_System,
+            scope,
+            kVirtualCameraFriendlyName,
+            kClsidMfVirtualCameraString,
+            nullptr,
+            0,
+            &pVirtualCamera);
+        if (SUCCEEDED(hr) && pVirtualCamera != nullptr) {
+          pVirtualCamera->Stop();
+          pVirtualCamera->Remove();
+          pVirtualCamera->Release();
+        }
       }
       MFShutdown();
     }

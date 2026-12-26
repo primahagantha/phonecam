@@ -14,7 +14,7 @@
 //! moves bytes and state between them.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+
 use std::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
@@ -71,6 +71,10 @@ fn ar_overlay_to_u8(m: phonecam_media::ArOverlayMode) -> u8 {
         phonecam_media::ArOverlayMode::StudioGlasses => 1,
         phonecam_media::ArOverlayMode::PrivacyVisor => 2,
         phonecam_media::ArOverlayMode::FramingBadge => 3,
+        phonecam_media::ArOverlayMode::Halo => 4,
+        phonecam_media::ArOverlayMode::CatEars => 5,
+        phonecam_media::ArOverlayMode::FocusCorners => 6,
+        phonecam_media::ArOverlayMode::Pointer => 7,
     }
 }
 
@@ -79,6 +83,10 @@ fn u8_to_ar_overlay(v: u8) -> phonecam_media::ArOverlayMode {
         1 => phonecam_media::ArOverlayMode::StudioGlasses,
         2 => phonecam_media::ArOverlayMode::PrivacyVisor,
         3 => phonecam_media::ArOverlayMode::FramingBadge,
+        4 => phonecam_media::ArOverlayMode::Halo,
+        5 => phonecam_media::ArOverlayMode::CatEars,
+        6 => phonecam_media::ArOverlayMode::FocusCorners,
+        7 => phonecam_media::ArOverlayMode::Pointer,
         _ => phonecam_media::ArOverlayMode::Off,
     }
 }
@@ -341,6 +349,9 @@ pub struct PublishScratch {
     /// Temporal auto-framing tracker (One-Euro filtered, zoom 1.25, smoothing 0.12).
     pub tracker: phonecam_media::AutoFramingTracker,
     /// Sequence number of the last [`phonecam_media::VisionSnapshot`] consumed on this thread.
+    commit: Option<Result<(), phonecam_framebus::PublishRejection>>,
+    matte_gate: MatteGate,
+    background_output: Option<&'static str>,
     pub last_vision_seq: u64,
     /// Last confirmed [`phonecam_media::GestureEvent::event_id`] executed by this consumer.
     pub last_gesture_event_id: u64,
@@ -366,10 +377,125 @@ pub struct PublishScratch {
     pub last_published_candidate: Option<&'static str>,
     /// Timestamp (`now_us()`) of the last remote `SetFocusRegion` sent to the phone.
     pub last_af_sent_us: i64,
+    af_candidate: Option<phonecam_media::FaceRect>,
+    af_exposure: bool,
     /// Timestamp (`now_us()`) when a face was last observed for remote AF/AE metering.
     pub last_af_seen_us: i64,
     /// Last normalized sensor-space `(cx, cy, w, h)` sent via `SetFocusRegion`.
     pub last_af_rect: Option<(f32, f32, f32, f32)>,
+}
+
+impl PublishScratch {
+    // A held face is valid for composition only. Meter on two distinct observations.
+    fn meter_subject(
+        &mut self,
+        now: i64,
+        enabled: bool,
+        ae: bool,
+        face: Option<phonecam_media::FaceRect>,
+        observed: bool,
+    ) -> Option<DesktopToPhone> {
+        let age = now.saturating_sub(self.last_af_seen_us);
+        if !enabled || age >= 1_500_000 || (self.last_af_rect.is_some() && self.af_exposure != ae) {
+            self.af_candidate = None;
+            if self.last_af_rect.take().is_some() {
+                self.last_af_sent_us = now;
+                return Some(DesktopToPhone::SetFocusRegion {
+                    x: None,
+                    y: None,
+                    w: None,
+                    h: None,
+                    auto_ae: false,
+                });
+            }
+        }
+        if !enabled || !observed {
+            return None;
+        }
+        let threshold = if self.last_af_rect.is_some() {
+            0.52
+        } else {
+            0.65
+        };
+        let Some(f) = face.filter(|f| {
+            f.confidence >= threshold
+                && f.width >= 0.04
+                && f.height >= 0.04
+                && (0.0..=1.).contains(&f.center_x)
+                && (0.0..=1.).contains(&f.center_y)
+        }) else {
+            self.af_candidate = None;
+            return None;
+        };
+        let prior = self.af_candidate.replace(f);
+        self.last_af_seen_us = now;
+        if age > 300_000
+            || !prior
+                .is_some_and(|p| (p.center_x - f.center_x).hypot(p.center_y - f.center_y) < 0.12)
+            || now.saturating_sub(self.last_af_sent_us) < 350_000
+        {
+            return None;
+        }
+        if let Some((x, y, w, h)) = self.last_af_rect {
+            if (x - f.center_x).abs() < 0.04
+                && (y - f.center_y).abs() < 0.04
+                && (w - f.width).abs() < 0.10 * w.max(0.05)
+                && (h - f.height).abs() < 0.10 * h.max(0.05)
+                && now.saturating_sub(self.last_af_sent_us) < 4_000_000
+            {
+                return None;
+            }
+        }
+        self.last_af_rect = Some((f.center_x, f.center_y, f.width, f.height));
+        self.last_af_sent_us = now;
+        self.af_exposure = ae;
+        Some(DesktopToPhone::SetFocusRegion {
+            x: Some(f.center_x),
+            y: Some(f.center_y),
+            w: Some(f.width.clamp(0.05, 1.)),
+            h: Some(f.height.clamp(0.05, 1.)),
+            auto_ae: ae,
+        })
+    }
+}
+
+#[test]
+fn person_metering_is_stable_and_expires_without_inference() {
+    let mut s = PublishScratch::default();
+    let subject = phonecam_media::FaceRect::new(0.2, 0.3, 0.2, 0.2, 0.9);
+    let f = Some(subject);
+    assert!(s.meter_subject(1_000_000, true, false, f, true).is_none());
+    assert!(matches!(
+        s.meter_subject(1_100_000, true, false, f, true),
+        Some(DesktopToPhone::SetFocusRegion {
+            x: Some(_),
+            auto_ae: false,
+            ..
+        })
+    ));
+    assert!(s.meter_subject(1_200_000, true, false, f, true).is_none());
+    assert!(s.meter_subject(1_450_000, true, false, f, true).is_none());
+    assert!(matches!(
+        s.meter_subject(2_950_000, true, false, None, false),
+        Some(DesktopToPhone::SetFocusRegion { x: None, .. })
+    ));
+    assert!(s
+        .meter_subject(3_000_000, false, false, None, false)
+        .is_none());
+    for i in 0..6 {
+        let mut face = subject;
+        face.center_x = if i % 2 == 0 { 0.15 } else { 0.77 };
+        assert!(s
+            .meter_subject(4_000_000 + i * 100_000, true, true, Some(face), true)
+            .is_none());
+    }
+}
+
+#[test]
+fn ar_overlay_settings_roundtrip() {
+    for mode in phonecam_media::ArOverlayMode::all() {
+        assert_eq!(u8_to_ar_overlay(ar_overlay_to_u8(*mode)), *mode);
+    }
 }
 
 impl Default for PublishScratch {
@@ -384,6 +510,9 @@ impl Default for PublishScratch {
             spare: Vec::new(),
             last_size: None,
             tracker: phonecam_media::AutoFramingTracker::new(1.25, 0.12),
+            commit: None,
+            matte_gate: MatteGate::default(),
+            background_output: None,
             last_vision_seq: 0,
             last_gesture_event_id: 0,
             last_reset_gen: 0,
@@ -398,6 +527,8 @@ impl Default for PublishScratch {
             last_published_hold_progress: 0.0,
             last_published_candidate: None,
             last_af_sent_us: 0,
+            af_candidate: None,
+            af_exposure: false,
             last_af_seen_us: 0,
             last_af_rect: None,
         }
@@ -539,6 +670,7 @@ pub struct Runtime {
     /// Lock-free calibration active latch + last seen prototype generation for disk sync.
     calibrating_active: AtomicBool,
     last_proto_gen: AtomicU64,
+    last_profile_write: AtomicU64,
     /// Atomic mirror of `settings.portrait_blur` for lock-free per-frame reads in effects pipeline.
     portrait_blur: AtomicBool,
     /// Atomic mirror of `settings.portrait_blur_intensity` (f32::to_bits) for lock-free reads.
@@ -551,6 +683,8 @@ pub struct Runtime {
     bg_image_gen: AtomicU64,
     /// Atomic mirror of `settings.auto_framing` for lock-free per-frame reads.
     auto_framing: AtomicBool,
+    person_focus: AtomicBool,
+    face_exposure: AtomicBool,
     /// Generation counter bumped on `ResetAutoFraming` or toggle so the video thread resets tracker.
     auto_framing_reset_gen: AtomicU64,
     /// Atomic mirror of `settings.show_zebra_clipping` for lock-free per-frame reads.
@@ -634,7 +768,7 @@ impl Runtime {
     pub fn new(settings: &phonecam_ui::views::state::Settings) -> Arc<Self> {
         let mut state = AppState::default();
         state.settings = settings.clone();
-        state.push_log(LogLevel::Info, LogSource::App, "PhoneCam started");
+        state.push_log(LogLevel::Info, LogSource::App, "CamWisp started");
 
         // Paired devices come back from disk, so a phone that already holds a
         // secret can reconnect without scanning another code.
@@ -753,6 +887,7 @@ impl Runtime {
             ar_overlay_mode: AtomicU8::new(ar_overlay_to_u8(settings.ar_overlay_mode)),
             calibrating_active: AtomicBool::new(false),
             last_proto_gen: AtomicU64::new(0),
+            last_profile_write: AtomicU64::new(0),
             portrait_blur: AtomicBool::new(settings.portrait_blur),
             portrait_blur_intensity: AtomicU32::new(settings.portrait_blur_intensity.to_bits()),
             background_mode: Mutex::new(initial_bg_mode),
@@ -760,6 +895,10 @@ impl Runtime {
             source_bg_image: Mutex::new(loaded_bg_image),
             bg_image_gen: AtomicU64::new(bg_gen),
             auto_framing: AtomicBool::new(settings.auto_framing),
+            person_focus: AtomicBool::new(
+                settings.person_focus && settings.focus_distance.is_none(),
+            ),
+            face_exposure: AtomicBool::new(settings.face_exposure),
             auto_framing_reset_gen: AtomicU64::new(0),
             hand_gestures: AtomicBool::new(settings.hand_gestures),
             preview_eco_mode: AtomicBool::new(settings.preview_eco_mode),
@@ -860,6 +999,12 @@ impl Runtime {
             state.settings.portrait_blur_intensity.to_bits(),
             Ordering::Relaxed,
         );
+        self.person_focus.store(
+            state.settings.person_focus && state.settings.focus_distance.is_none(),
+            Ordering::Relaxed,
+        );
+        self.face_exposure
+            .store(state.settings.face_exposure, Ordering::Relaxed);
         self.auto_framing
             .store(state.settings.auto_framing, Ordering::Relaxed);
         self.hand_gestures
@@ -891,7 +1036,10 @@ impl Runtime {
                 group_framing,
                 ..phonecam_media::VisionConfig::default()
             };
-            let pipeline = phonecam_media::AsyncVisionPipeline::spawn(cfg);
+            let pipeline = phonecam_media::AsyncVisionPipeline::spawn_with_profile_writer(
+                cfg,
+                Some(crate::settings::save_gesture_prototypes),
+            );
             let saved_bank = crate::settings::load_gesture_prototypes();
             if saved_bank.total_count() > 0 {
                 pipeline.set_prototype_bank(saved_bank);
@@ -936,29 +1084,54 @@ impl Runtime {
                 bokeh_dirty = true;
             }
         }
-        let proto_gen_changed =
-            snap.prototype_generation != self.last_proto_gen.load(Ordering::Acquire);
-        if proto_gen_changed {
-            self.last_proto_gen
-                .store(snap.prototype_generation, Ordering::Release);
-            let bank = vision.prototype_bank();
-            let _ = crate::settings::save_gesture_prototypes(&bank);
-        }
+        let proto_gen_changed = snap.calibrating_gesture.is_none()
+            && snap.prototype_generation
+                > self
+                    .last_proto_gen
+                    .fetch_max(snap.prototype_generation, Ordering::AcqRel);
+        let backend_changed = {
+            let state = self.state.lock();
+            state.keypoint_gestures != Some(snap.keypoint_gestures)
+                || state.calibration_samples != snap.calibration_samples
+        };
+        let write_result = snap.profile_write.filter(|&(generation, _)| {
+            generation == snap.prototype_generation
+                && generation
+                    > self
+                        .last_profile_write
+                        .fetch_max(generation, Ordering::AcqRel)
+        });
         let prev_cal = self.calibrating_active.load(Ordering::Relaxed);
         let now_cal = snap.calibrating_gesture.is_some();
         if prev_cal != now_cal {
             self.calibrating_active.store(now_cal, Ordering::Relaxed);
         }
-        if bokeh_dirty || proto_gen_changed || prev_cal != now_cal {
+        if bokeh_dirty
+            || backend_changed
+            || proto_gen_changed
+            || prev_cal != now_cal
+            || write_result.is_some()
+        {
             {
                 let mut state = self.state.lock();
                 if bokeh_dirty {
                     state.portrait_bokeh_status = Some(bokeh_label.to_string());
                 }
                 state.prototype_counts = snap.prototype_counts;
+                state.keypoint_gestures = Some(snap.keypoint_gestures);
+                state.calibration_samples = snap.calibration_samples;
                 state.calibrating_gesture = snap.calibrating_gesture;
-                if prev_cal && !now_cal && proto_gen_changed {
-                    state.set_toast("Saved personal gesture calibration", 2_200);
+                if prev_cal && !now_cal && !proto_gen_changed {
+                    state.set_toast("Practice incomplete. Previous samples kept.", 2200);
+                } else if let Some((_, saved)) = write_result {
+                    state.set_toast(
+                        if saved {
+                            "Gesture profile saved"
+                        } else {
+                            "Could not save gesture samples. Check disk space."
+                        },
+                        2_200,
+                    );
                 }
             }
             self.bump_state_version();
@@ -1108,7 +1281,7 @@ impl Runtime {
         });
 
         let mut report = String::new();
-        report.push_str("PhoneCam Diagnostics\n\n");
+        report.push_str("CamWisp Diagnostics\n\n");
 
         report.push_str("Desktop:\n");
         report.push_str(&format!(
@@ -1476,18 +1649,52 @@ impl Runtime {
         Some(port)
     }
 
+    /// Isolated handshake tests: no LAN discovery, device polling or frame pump.
+    #[doc(hidden)]
+    pub fn start_loopback_for_test(self: &Arc<Self>) -> Option<u16> {
+        let listener = Listener::loopback().ok()?;
+        let port = listener.port();
+        self.port.store(port as i64, Ordering::Relaxed);
+        self.spawn_phone_listener(listener);
+        Some(port)
+    }
+
     fn spawn_phone_listener(self: &Arc<Self>, listener: Listener) {
         let runtime = self.clone();
+        let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        const MAX_PHONE_CONNECTIONS: usize = 16;
         std::thread::spawn(move || {
             while runtime.running.load(Ordering::Relaxed) {
-                let Some(conn) = listener.accept_tls(&runtime.tls_server_config) else {
+                let Some(conn) = listener.accept() else {
                     if !runtime.running.load(Ordering::Relaxed) {
                         break;
                     }
                     continue;
                 };
+                if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_PHONE_CONNECTIONS {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                    tracing::warn!(
+                        "connection limit reached ({MAX_PHONE_CONNECTIONS}); rejecting socket"
+                    );
+                    conn.close();
+                    continue;
+                }
                 let runtime = runtime.clone();
-                std::thread::spawn(move || runtime.handle_connection(conn));
+                let active_conns = active_conns.clone();
+                std::thread::spawn(move || {
+                    struct ConnSlot(Arc<std::sync::atomic::AtomicUsize>);
+                    impl Drop for ConnSlot {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _slot = ConnSlot(active_conns);
+                    let Ok(tls_conn) = conn.into_tls_server(runtime.tls_server_config.clone())
+                    else {
+                        return;
+                    };
+                    runtime.handle_connection(tls_conn);
+                });
             }
         });
     }
@@ -1510,6 +1717,10 @@ impl Runtime {
         };
 
         if !outcome.ok {
+            if outcome.nonce_advanced {
+                let registry = self.registry.lock();
+                persist_registry(&registry);
+            }
             tracing::info!("handshake refused: {}", outcome.error);
             self.log_info(&format!("connection refused: {}", outcome.error));
             conn.close();
@@ -1517,6 +1728,10 @@ impl Runtime {
         }
 
         if outcome.approval_pending {
+            if outcome.nonce_advanced {
+                let registry = self.registry.lock();
+                persist_registry(&registry);
+            }
             // The prompt is up; the phone waits on this socket for a decision.
             self.set_pairing_prompt_with_name(&outcome.device_id, Some(&outcome.device_name));
             self.wait_for_approval(&conn, &outcome.device_id);
@@ -1589,6 +1804,7 @@ impl Runtime {
         }
 
         // Timed out: the phone stopped waiting.
+        self.pairing.lock().take_pending_request(device_id);
         self.clear_pairing_prompt();
         self.log_info("the approval request expired");
     }
@@ -2002,7 +2218,18 @@ impl Runtime {
             let decoded_result = decoder.decode_and_process(payload, pts_us, |planes, p_pts| {
                 self.note_stage(1, now_us() - decode_started);
                 let publish_started = now_us();
+                scratch.commit = None;
                 self.publish_planes(planes, p_pts, &mut scratch);
+                if self.video_generation.load(Ordering::SeqCst) == video_gen {
+                    let ok = matches!(scratch.commit, Some(Ok(())));
+                    if ok {
+                        self.last_video_publish_us
+                            .store(now_us(), Ordering::Relaxed);
+                        self.last_video_phone_pts_us.store(p_pts, Ordering::Relaxed);
+                    }
+                    self.session.note_output(ok);
+                    self.state.lock().preview_without_output = !ok;
+                }
                 self.note_stage(2, now_us() - publish_started);
             });
 
@@ -2016,9 +2243,6 @@ impl Runtime {
                     consecutive_decode_errors = 0;
                     decoded += 1;
                     self.last_frame_at_ms.store(now_ms(), Ordering::Relaxed);
-                    if decoded == 1 || !self.session.live_frame_seen.load(Ordering::Relaxed) {
-                        self.session.note_decoded_frame();
-                    }
                     if self.camera_retry_active.swap(false, Ordering::Relaxed) {
                         self.camera_retry.lock().reset();
                         self.camera_retry_generation.fetch_add(1, Ordering::SeqCst);
@@ -2066,7 +2290,8 @@ impl Runtime {
         // The picture stops but the camera keeps the last frame until the
         // placeholder grace period elapses in the stats thread. Only clear if this was the latest video channel.
         if self.video_generation.load(Ordering::SeqCst) == video_gen {
-            self.session.live_frame_seen.store(false, Ordering::Relaxed);
+            self.session.note_output(false);
+            self.state.lock().preview_without_output = false;
             self.broadcast_state();
             tracing::info!("video channel closed");
         } else {
@@ -2568,6 +2793,12 @@ impl Runtime {
         is_new_frame: bool,
         auto_framing: bool,
     ) {
+        if self.calibrating_active.load(Ordering::Acquire)
+            || u8_to_ar_overlay(self.ar_overlay_mode.load(Ordering::Acquire))
+                == phonecam_media::ArOverlayMode::Pointer
+        {
+            return;
+        }
         let gesture_event = gesture_res.event;
         let fresh_event_id =
             gesture_event.event_id == 0 || gesture_event.event_id != scratch.last_gesture_event_id;
@@ -2602,7 +2833,7 @@ impl Runtime {
                             }
                         }
                         phonecam_media::HandGesture::IndexPoint => "Index: 1.5x Zoom",
-                        phonecam_media::HandGesture::PinchOk => "Pinch: 2.2x Macro",
+                        phonecam_media::HandGesture::PinchOk => "Pinch: 2.2x detail",
                         phonecam_media::HandGesture::ShakaCall => "Shaka: Reset 1.0x Framing",
                         phonecam_media::HandGesture::None => "",
                     })
@@ -2616,33 +2847,25 @@ impl Runtime {
                         let cur_zoom = f32::from_bits(self.zoom_bits.load(Ordering::Relaxed));
                         let next_zoom = if cur_zoom > 1.5 { 1.0 } else { 2.0 };
                         self.set_zoom(next_zoom);
-                        Some(if next_zoom > 1.5 {
-                            "V-Sign: 2.0x Zoom"
-                        } else {
-                            "V-Sign: 1.0x Zoom"
-                        })
+                        Some("V-Sign · Zoom requested")
                     }
                     phonecam_media::HandGesture::ThumbsUp => {
                         let cur_zoom = f32::from_bits(self.zoom_bits.load(Ordering::Relaxed));
                         let next_zoom = if cur_zoom > 1.5 { 1.0 } else { 2.0 };
                         self.set_zoom(next_zoom);
-                        Some(if next_zoom > 1.5 {
-                            "Thumbs Up: 2.0x Zoom"
-                        } else {
-                            "Thumbs Up: 1.0x Zoom"
-                        })
+                        Some("Thumbs Up · Zoom requested")
                     }
                     phonecam_media::HandGesture::IndexPoint => {
                         self.set_zoom(1.5);
-                        Some("Index: 1.5x Zoom")
+                        Some("Index · Zoom requested")
                     }
                     phonecam_media::HandGesture::PinchOk => {
                         self.set_zoom(2.2);
-                        Some("Pinch: 2.2x Macro")
+                        Some("Pinch · Zoom requested")
                     }
                     phonecam_media::HandGesture::ShakaCall => {
                         self.set_zoom(1.0);
-                        Some("Shaka: Reset 1.0x Zoom")
+                        Some("Shaka · Zoom requested")
                     }
                     phonecam_media::HandGesture::OpenPalm => {
                         Some("Enable Auto-Framing for Tracking Lock")
@@ -2751,11 +2974,6 @@ impl Runtime {
 
         // Timestamped at the producer, so the interval is the real one.
         let now = now_us();
-        self.last_video_publish_us.store(now, Ordering::Relaxed);
-        if pts_us > 0 {
-            self.last_video_phone_pts_us
-                .store(pts_us, Ordering::Relaxed);
-        }
         let previous = self.last_publish_us.swap(now, Ordering::Relaxed);
         if previous != 0 && self.frame_interval_count.load(Ordering::Relaxed) < 4096 {
             let mut intervals = self.frame_intervals_us.lock();
@@ -2787,11 +3005,30 @@ impl Runtime {
         let calibrating = self.calibrating_active.load(Ordering::Relaxed);
         let vignette_enabled = self.vignette_enabled.load(Ordering::Relaxed);
         let ar_mode = u8_to_ar_overlay(self.ar_overlay_mode.load(Ordering::Relaxed));
+        let pointer = ar_mode == phonecam_media::ArOverlayMode::Pointer;
         let ar_active = ar_mode != phonecam_media::ArOverlayMode::Off;
         let show_zebra = self.show_zebra_clipping.load(Ordering::Relaxed);
+        let failure_policy = *self.seg_failure_policy.lock();
+        if !portrait_blur {
+            scratch.matte_gate = MatteGate::default();
+            if scratch.background_output.take().is_some() {
+                self.state.lock().background_output = None;
+                self.bump_state_version();
+            }
+        }
+        let person_focus = self.person_focus.load(Ordering::Relaxed);
+        let face_ae = self.face_exposure.load(Ordering::Relaxed);
+        if let Some(cmd) = scratch.meter_subject(now, person_focus, face_ae, None, false) {
+            self.queue_command(cmd);
+        }
         let any_visual_fx =
             lut_active || portrait_blur || auto_framing || vignette_enabled || ar_active;
-        let any_vision = auto_framing || portrait_blur || hand_gestures || ar_active || calibrating;
+        let any_vision = auto_framing
+            || person_focus
+            || portrait_blur
+            || hand_gestures
+            || ar_active
+            || calibrating;
 
         // Auto-clear expired gesture HUD chips (~2.5s) even while streaming continuously.
         if self.gesture_action_expires_at_ms.load(Ordering::Relaxed) > 0 {
@@ -2827,30 +3064,32 @@ impl Runtime {
                     let out_height = writer.height();
 
                     if planes.width == out_width && planes.height == out_height {
-                        let _ = writer.publish_with(pts_us, FrameState::Live, None, |dst| {
-                            phonecam_media::write_planes_nv12(&planes, dst)
-                        });
+                        scratch.commit =
+                            Some(writer.publish_with(pts_us, FrameState::Live, None, |dst| {
+                                phonecam_media::write_planes_nv12(&planes, dst)
+                            }));
                     } else {
                         let source_len = planes.width as usize * planes.height as usize * 3 / 2;
                         scratch.source.resize(source_len, 0);
                         if phonecam_media::write_planes_nv12(&planes, &mut scratch.source) {
-                            let _ = writer.publish_with(pts_us, FrameState::Live, None, |dst| {
-                                phonecam_framebus::nv12::scale(
-                                    &scratch.source,
-                                    planes.width,
-                                    planes.height,
-                                    dst,
-                                    out_width,
-                                    out_height,
-                                );
-                                true
-                            });
+                            scratch.commit =
+                                Some(writer.publish_with(pts_us, FrameState::Live, None, |dst| {
+                                    phonecam_framebus::nv12::scale(
+                                        &scratch.source,
+                                        planes.width,
+                                        planes.height,
+                                        dst,
+                                        out_width,
+                                        out_height,
+                                    );
+                                    true
+                                }));
                         }
                     }
                 }
             }
 
-            if !preview_needed && !hand_gestures && !calibrating {
+            if !preview_needed && !hand_gestures && !calibrating && !person_focus {
                 return;
             }
 
@@ -2860,7 +3099,7 @@ impl Runtime {
                 return;
             }
 
-            if hand_gestures || calibrating {
+            if hand_gestures || calibrating || person_focus {
                 let vision = self.vision();
                 self.sync_ml_status_from_vision(vision);
                 vision.submit_frame_bgra(
@@ -2870,12 +3109,31 @@ impl Runtime {
                     rotation,
                     true,
                     false,
-                    true,
+                    hand_gestures || calibrating,
                 );
                 let snap = vision.latest_results();
-                let is_new_frame = snap.frame_seq != 0 && snap.frame_seq != scratch.last_vision_seq;
-                self.sync_gesture_hold_hud(scratch, snap.active_candidate, snap.hold_progress);
-                if let Some(gesture_res) = snap.gesture {
+                let fresh = snap.usable_for_controls((planes.width, planes.height), rotation)
+                    && vision.is_current(&snap);
+                let is_new_frame =
+                    fresh && snap.frame_seq != 0 && snap.frame_seq != scratch.last_vision_seq;
+                if person_focus && is_new_frame {
+                    if let Some(cmd) = scratch.meter_subject(
+                        now,
+                        true,
+                        face_ae,
+                        snap.focus_face.map(|f| f.unrotate(rotation)),
+                        true,
+                    ) {
+                        self.queue_command(cmd);
+                    }
+                }
+                if hand_gestures && fresh {
+                    self.sync_gesture_hold_hud(scratch, snap.active_candidate, snap.hold_progress);
+                }
+                if let Some(gesture_res) = snap
+                    .gesture
+                    .filter(|_| fresh && hand_gestures && !calibrating)
+                {
                     self.process_async_gesture(scratch, gesture_res, is_new_frame, false);
                 }
                 if is_new_frame {
@@ -2909,6 +3167,7 @@ impl Runtime {
             let mut snap_landmarks: Option<[(f32, f32); 5]> = None;
             let mut upright_face_h: Option<f32> = None;
             let mut snap_matte: Option<phonecam_media::SegmentationMatte> = None;
+            let mut snap_pointer = None;
             let mut snap_rot: u32 = 0;
             let mut is_new_vision_frame = false;
 
@@ -2920,20 +3179,67 @@ impl Runtime {
                     planes.width,
                     planes.height,
                     rotation,
-                    auto_framing || portrait_blur || hand_gestures || ar_active || calibrating,
+                    auto_framing
+                        || person_focus
+                        || portrait_blur
+                        || hand_gestures
+                        || ar_active
+                        || calibrating,
                     portrait_blur,
-                    hand_gestures || calibrating,
+                    hand_gestures || calibrating || pointer,
                 );
                 let snap = vision.latest_results();
+                let current = vision.is_current(&snap);
+                let fresh =
+                    current && snap.usable_for_controls((planes.width, planes.height), rotation);
                 is_new_vision_frame =
-                    snap.frame_seq != 0 && snap.frame_seq != scratch.last_vision_seq;
-                upright_face_h = snap.face.map(|f| f.height);
+                    fresh && snap.frame_seq != 0 && snap.frame_seq != scratch.last_vision_seq;
+                if person_focus && is_new_vision_frame {
+                    if let Some(cmd) = scratch.meter_subject(
+                        now,
+                        true,
+                        face_ae,
+                        snap.focus_face.map(|f| f.unrotate(rotation)),
+                        true,
+                    ) {
+                        self.queue_command(cmd);
+                    }
+                }
+                upright_face_h = snap.face.filter(|_| fresh).map(|f| f.height);
+                snap_pointer = snap.pointer.filter(|_| {
+                    pointer
+                        && fresh
+                        && !calibrating
+                        && snap
+                            .submitted
+                            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(150))
+                });
                 snap_rot = snap.source_rotation_deg;
-                snap_face = snap.face.map(|f| f.unrotate(snap_rot));
-                snap_landmarks = snap.landmarks;
-                snap_matte = snap.matte;
+                snap_face = snap.face.filter(|_| fresh).map(|f| f.unrotate(snap_rot));
+                snap_landmarks = snap
+                    .landmarks
+                    .filter(|_| fresh && snap.focus_face.is_some());
+                let valid = snap_rot == rotation
+                    && snap.source_size == (planes.width, planes.height)
+                    && snap
+                        .matte
+                        .as_ref()
+                        .is_some_and(|m| !m.as_slice().is_empty())
+                    && current;
+                let ready = scratch.matte_gate.accept(
+                    std::time::Instant::now(),
+                    snap.submitted,
+                    (snap.generation, snap.transform_generation),
+                    snap.frame_seq,
+                    valid,
+                );
+                if ready
+                    || (fresh && failure_policy != phonecam_media::SegFailurePolicy::PrivacySafe)
+                {
+                    snap_matte = snap.matte;
+                }
 
-                if hand_gestures {
+                if hand_gestures && fresh && !pointer && !calibrating {
                     self.sync_gesture_hold_hud(scratch, snap.active_candidate, snap.hold_progress);
                     if let Some(gesture_res) = snap.gesture {
                         self.process_async_gesture(
@@ -2960,7 +3266,6 @@ impl Runtime {
             let bg_active = portrait_blur
                 && (!matches!(bg_mode, phonecam_media::BackgroundMode::Blur) || blur_amt > 0.001);
             if bg_active {
-                let failure_policy = *self.seg_failure_policy.lock();
                 if bg_mode == phonecam_media::BackgroundMode::Image {
                     let cur_gen = self.bg_image_gen.load(Ordering::Acquire);
                     if scratch.cached_bg_gen != cur_gen
@@ -2987,70 +3292,69 @@ impl Runtime {
                 } else {
                     None
                 };
-                let face_for_bokeh = snap_face.or(scratch.tracker.last_face);
-                if let Some(matte) = snap_matte.as_ref() {
+                // A failed transform must take the same privacy path as a missing mask.
+                let aligned = snap_matte.as_ref().and_then(|matte| {
                     if snap_rot % 360 == 0 {
-                        phonecam_media::apply_background_effect_with_matte(
-                            &mut scratch.bgra,
-                            planes.width,
-                            planes.height,
-                            matte.as_slice(),
-                            matte.width,
-                            matte.height,
-                            bg_mode,
-                            blur_amt,
-                            bg_img_slice,
-                            failure_policy,
-                            face_for_bokeh,
-                            rotation,
-                            is_new_vision_frame,
-                            &mut scratch.effects_scratch,
-                        );
-                    } else if let Some((umw, umh)) = unrotate_matte_into(
+                        return Some((matte.as_slice(), matte.width, matte.height));
+                    }
+                    let (mw, mh) = unrotate_matte_into(
                         matte.as_slice(),
                         matte.width as usize,
                         matte.height as usize,
                         snap_rot,
                         &mut scratch.matte_unrotated,
-                    ) {
-                        phonecam_media::apply_background_effect_with_matte(
-                            &mut scratch.bgra,
-                            planes.width,
-                            planes.height,
-                            &scratch.matte_unrotated[..umw * umh],
-                            umw as u32,
-                            umh as u32,
-                            bg_mode,
-                            blur_amt,
-                            bg_img_slice,
-                            failure_policy,
-                            face_for_bokeh,
-                            rotation,
-                            is_new_vision_frame,
-                            &mut scratch.effects_scratch,
-                        );
-                    }
-                } else {
-                    phonecam_media::apply_background_effect_with_matte(
-                        &mut scratch.bgra,
-                        planes.width,
-                        planes.height,
-                        &[],
-                        0,
-                        0,
-                        bg_mode,
-                        blur_amt,
-                        bg_img_slice,
-                        failure_policy,
-                        face_for_bokeh,
-                        rotation,
-                        is_new_vision_frame,
-                        &mut scratch.effects_scratch,
-                    );
+                    )?;
+                    Some((&scratch.matte_unrotated[..mw * mh], mw as u32, mh as u32))
+                });
+                if aligned.is_none()
+                    && failure_policy == phonecam_media::SegFailurePolicy::PrivacySafe
+                {
+                    scratch.effects_scratch.reset_matte_smoother();
                 }
+                let missing = aligned.is_none()
+                    || (bg_mode == phonecam_media::BackgroundMode::Image && bg_img_slice.is_none());
+                let output = if !missing {
+                    "Cutout active"
+                } else if failure_policy == phonecam_media::SegFailurePolicy::PrivacySafe {
+                    "Video covered"
+                } else if bg_mode == phonecam_media::BackgroundMode::Blur {
+                    "Oval fallback"
+                } else {
+                    "Room visible"
+                };
+                if scratch.background_output != Some(output) {
+                    scratch.background_output = Some(output);
+                    self.state.lock().background_output = Some(output);
+                    self.bump_state_version();
+                }
+                let (mask, mw, mh) = aligned.unwrap_or((&[], 0, 0));
+                phonecam_media::apply_background_effect_with_matte(
+                    &mut scratch.bgra,
+                    planes.width,
+                    planes.height,
+                    mask,
+                    mw,
+                    mh,
+                    bg_mode,
+                    blur_amt,
+                    bg_img_slice,
+                    failure_policy,
+                    snap_face.or(scratch.tracker.last_face),
+                    rotation,
+                    is_new_vision_frame,
+                    &mut scratch.effects_scratch,
+                );
             }
 
-            if ar_active {
+            if let Some(tip) = snap_pointer {
+                phonecam_media::effects::draw_pointer(
+                    &mut scratch.bgra,
+                    planes.width,
+                    planes.height,
+                    snap_rot,
+                    tip,
+                );
+            } else if ar_active && !pointer {
                 phonecam_media::apply_ar_overlay_with_landmarks(
                     &mut scratch.bgra,
                     planes.width,
@@ -3073,51 +3377,6 @@ impl Runtime {
                     scratch
                         .tracker
                         .update_face_with_dt(snap_face, upright_face_h, dt_ms);
-                    // Smart Face AF/AE: forward unrotated sensor-space face ROI to Android
-                    // Camera2 (rate-limited <= ~2.8 Hz, deadband >= 4% move / 10% size,
-                    // auto-reset after 1.5 s face loss).
-                    if !scratch.tracker.tracking_locked {
-                        const AF_MIN_INTERVAL_US: i64 = 350_000;
-                        const AF_LOST_RESET_US: i64 = 1_500_000;
-                        if let Some(f) = snap_face {
-                            scratch.last_af_seen_us = now;
-                            let next = (f.center_x, f.center_y, f.width, f.height);
-                            let moved = match scratch.last_af_rect {
-                                None => true,
-                                Some((px, py, pw, ph)) => {
-                                    (next.0 - px).abs() >= 0.04
-                                        || (next.1 - py).abs() >= 0.04
-                                        || (next.2 - pw).abs() >= 0.10 * pw.max(0.05)
-                                        || (next.3 - ph).abs() >= 0.10 * ph.max(0.05)
-                                }
-                            };
-                            if moved
-                                && now.saturating_sub(scratch.last_af_sent_us) >= AF_MIN_INTERVAL_US
-                            {
-                                self.queue_command(DesktopToPhone::SetFocusRegion {
-                                    x: Some(next.0.clamp(0.0, 1.0)),
-                                    y: Some(next.1.clamp(0.0, 1.0)),
-                                    w: Some(next.2.clamp(0.05, 1.0)),
-                                    h: Some(next.3.clamp(0.05, 1.0)),
-                                    auto_ae: true,
-                                });
-                                scratch.last_af_sent_us = now;
-                                scratch.last_af_rect = Some(next);
-                            }
-                        } else if scratch.last_af_rect.is_some()
-                            && now.saturating_sub(scratch.last_af_seen_us) >= AF_LOST_RESET_US
-                        {
-                            self.queue_command(DesktopToPhone::SetFocusRegion {
-                                x: None,
-                                y: None,
-                                w: None,
-                                h: None,
-                                auto_ae: false,
-                            });
-                            scratch.last_af_sent_us = now;
-                            scratch.last_af_rect = None;
-                        }
-                    }
                 }
                 scratch.tracker.step_with_dt(None, dt_secs);
                 let crop = scratch
@@ -3206,15 +3465,16 @@ impl Runtime {
                     let out_height = writer.height();
 
                     if planes.width == out_width && planes.height == out_height {
-                        let _ = writer.publish_with(pts_us, FrameState::Live, None, |dst| {
-                            phonecam_media::bgra_to_nv12(
-                                &scratch.bgra,
-                                planes.width,
-                                planes.height,
-                                dst,
-                            );
-                            true
-                        });
+                        scratch.commit =
+                            Some(writer.publish_with(pts_us, FrameState::Live, None, |dst| {
+                                phonecam_media::bgra_to_nv12(
+                                    &scratch.bgra,
+                                    planes.width,
+                                    planes.height,
+                                    dst,
+                                );
+                                true
+                            }));
                     } else {
                         let source_len = planes.width as usize * planes.height as usize * 3 / 2;
                         scratch.source.resize(source_len, 0);
@@ -3224,17 +3484,18 @@ impl Runtime {
                             planes.height,
                             &mut scratch.source,
                         );
-                        let _ = writer.publish_with(pts_us, FrameState::Live, None, |dst| {
-                            phonecam_framebus::nv12::scale(
-                                &scratch.source,
-                                planes.width,
-                                planes.height,
-                                dst,
-                                out_width,
-                                out_height,
-                            );
-                            true
-                        });
+                        scratch.commit =
+                            Some(writer.publish_with(pts_us, FrameState::Live, None, |dst| {
+                                phonecam_framebus::nv12::scale(
+                                    &scratch.source,
+                                    planes.width,
+                                    planes.height,
+                                    dst,
+                                    out_width,
+                                    out_height,
+                                );
+                                true
+                            }));
                     }
                 }
             }
@@ -3961,7 +4222,21 @@ impl Runtime {
         self.broadcast_state();
     }
 
-    /// Configures digital pan/crop auto-framing.
+    /// Controls primary face metering independently of the digital crop.
+    pub fn set_person_metering(&self, focus: Option<bool>, exposure: Option<bool>) {
+        {
+            let mut state = self.state.lock();
+            if let Some(on) = focus {
+                state.settings.person_focus = on;
+            }
+            if let Some(on) = exposure {
+                state.settings.face_exposure = on;
+            }
+            let _ = crate::settings::save(&state.settings);
+        }
+        self.broadcast_state();
+    }
+
     pub fn set_auto_framing(&self, enabled: bool) {
         self.auto_framing.store(enabled, Ordering::Relaxed);
         self.auto_framing_reset_gen.fetch_add(1, Ordering::AcqRel);
@@ -4096,11 +4371,24 @@ impl Runtime {
 
     /// Configures 2D facial-landmark AR overlays (`Off` by default).
     pub fn set_ar_overlay_mode(&self, mode: phonecam_media::ArOverlayMode) {
-        self.ar_overlay_mode
-            .store(ar_overlay_to_u8(mode), Ordering::Relaxed);
+        let previous = u8_to_ar_overlay(
+            self.ar_overlay_mode
+                .swap(ar_overlay_to_u8(mode), Ordering::AcqRel),
+        );
+        if (mode == phonecam_media::ArOverlayMode::Pointer)
+            != (previous == phonecam_media::ArOverlayMode::Pointer)
+        {
+            if let Some(vision) = self.vision.get() {
+                vision.reset();
+            }
+        }
         {
             let mut state = self.state.lock();
             state.settings.ar_overlay_mode = mode;
+            state.active_gesture = None;
+            state.gesture_candidate = None;
+            state.gesture_hold_progress = 0.0;
+            state.gesture_action = None;
             let _ = crate::settings::save(&state.settings);
         }
         self.broadcast_state();
@@ -4116,9 +4404,24 @@ impl Runtime {
         vision.start_gesture_calibration(gesture, 5);
         {
             let mut state = self.state.lock();
+            state.calibration_samples = 0;
             state.calibrating_gesture = Some(gesture);
         }
         self.broadcast_state();
+    }
+
+    pub fn cancel_gesture_practice(&self) {
+        if let Some(vision) = self.vision.get() {
+            vision.cancel_practice();
+        }
+        self.calibrating_active.store(false, Ordering::Release);
+        {
+            let mut state = self.state.lock();
+            state.calibrating_gesture = None;
+            state.calibration_samples = 0;
+            state.set_toast("Practice cancelled. Previous samples kept.", 2200);
+        }
+        self.bump_state_version();
     }
 
     /// Clears saved personal gesture prototypes (`None` clears all poses) and updates disk.
@@ -4132,7 +4435,13 @@ impl Runtime {
                 Some(g) => bank.clear_gesture(g),
                 None => bank.clear(),
             }
-            let _ = crate::settings::save_gesture_prototypes(&bank);
+            if crate::settings::save_gesture_prototypes(&bank).is_err() {
+                self.state
+                    .lock()
+                    .set_toast("Could not clear saved gestures. Check disk access.", 2500);
+                self.bump_state_version();
+                return;
+            }
             let counts = bank.core_three_counts();
             {
                 let mut state = self.state.lock();
@@ -4909,7 +5218,7 @@ impl Runtime {
             || lower.contains("phonecam app") && lower.contains("not found")
             || lower.contains("service") && lower.contains("not found")
         {
-            "Could not start PhoneCam on the phone. Please open the PhoneCam app on your phone and try again.".to_string()
+            "Could not start CamWisp on the phone. Please open the CamWisp app on your phone and try again.".to_string()
         } else if lower.contains("couldn't start video encoding")
             || lower.contains("encoder_failed")
         {
@@ -5025,7 +5334,7 @@ impl Runtime {
             stats,
             vcam: Some(VcamStatus {
                 state: vcam_state,
-                name: "PhoneCam Camera".into(),
+                name: "CamWisp Camera".into(),
                 registered: self.vcam_registered.load(Ordering::Relaxed),
                 consumers,
                 error: vcam_error,
@@ -5193,7 +5502,7 @@ fn human_bitrate(bits_per_second: u64) -> String {
 }
 
 fn hostname() -> String {
-    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PhoneCam Desktop".into())
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "CamWisp Desktop".into())
 }
 
 impl Runtime {
@@ -5378,7 +5687,7 @@ impl Runtime {
                 let Some(registrar) = crate::vcam::Registrar::locate(exe_dir.as_deref()) else {
                     if rt.vcam_op_gen.load(Ordering::SeqCst) == op_gen {
                         if enabled {
-                            let msg = "Virtual camera registrar (phonecam-vcam-register.exe) was not found. Reinstall PhoneCam or run the installer as administrator.".to_string();
+                            let msg = "Virtual camera registrar (phonecam-vcam-register.exe) was not found. Reinstall CamWisp or run the installer as administrator.".to_string();
                             rt.vcam_registered.store(false, Ordering::Relaxed);
                             *rt.vcam_error.lock() = Some(msg.clone());
                             crate::logging::append_file_line(
@@ -5467,13 +5776,13 @@ impl Runtime {
                 || !adb.is_app_installed(target.as_deref());
 
             if not_installed {
-                self.log_info("PhoneCam Android app is not installed on the connected device");
+                self.log_info("CamWisp Android app is not installed on the connected device");
                 let mut state = self.state.lock();
                 state.add_notice(
                     FailureCode::PhoneAppMissing,
                     vec![(
                         "message".into(),
-                        "The PhoneCam app is not installed on this Android device. Click \"Install app on phone\" to install automatically, then reconnect.".into(),
+                        "The CamWisp app is not installed on this Android device. Click \"Install app on phone\" to install automatically, then reconnect.".into(),
                     )],
                     "core-error:phone_app_missing".into(),
                 );
@@ -5489,7 +5798,7 @@ impl Runtime {
         self.broadcast_state();
     }
 
-    /// Installs the bundled PhoneCam Android APK onto the connected phone via ADB.
+    /// Installs the bundled CamWisp Android APK onto the connected phone via ADB.
     pub fn install_phone_app(&self) {
         let adb = self.adb.lock().clone();
         let Some(adb) = adb else {
@@ -5497,83 +5806,26 @@ impl Runtime {
             return;
         };
         let serial = self.active_usb_serial.lock().clone();
-        let exe_dir = std::env::current_exe()
+        let Some(path) = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(dir) = exe_dir {
-            candidates.push(dir.join("PhoneCam.apk"));
-            candidates.push(dir.join("resources").join("PhoneCam.apk"));
-        }
-        candidates.extend([
-            PathBuf::from("dist/unpacked/PhoneCam.apk"),
-            PathBuf::from("dist/PhoneCam.apk"),
-            PathBuf::from("apps/android/app/build/outputs/apk/release/app-release.apk"),
-            PathBuf::from("apps/android/app/build/outputs/apk/debug/app-debug.apk"),
-        ]);
-        let found_apk = candidates.iter().find(|p| p.is_file());
-        if let Some(apk) = found_apk {
-            self.log_info(&format!("installing PhoneCam APK from {}", apk.display()));
-            match adb.install_apk(apk, serial.as_deref()) {
-                Ok(()) => {
-                    self.log_info("PhoneCam APK installed successfully on phone");
-                    {
-                        let mut state = self.state.lock();
-                        state.dismiss_notice("core-error:phone_app_missing");
-                    }
-                    self.connect_usb_device(serial);
-                }
-                Err(err) if crate::adb::is_signature_mismatch_error(&err) => {
-                    self.log_info(
-                        "Existing PhoneCam install has an incompatible signature; uninstalling com.phonecam.camera and retrying clean install",
-                    );
-                    if let Err(uninst_err) =
-                        adb.uninstall_package("com.phonecam.camera", serial.as_deref())
-                    {
-                        self.log_error(
-                            "uninstall_apk_failed",
-                            &format!(
-                                "Failed to uninstall existing PhoneCam before signature refresh: {uninst_err}"
-                            ),
-                        );
-                        return;
-                    }
-                    match adb.install_apk_clean(apk, serial.as_deref()) {
-                        Ok(()) => {
-                            const MSG: &str = "Updated PhoneCam on phone (refreshed app signature)";
-                            self.log_info(MSG);
-                            {
-                                let mut state = self.state.lock();
-                                state.dismiss_notice("core-error:phone_app_missing");
-                                state.set_toast(MSG, phonecam_ui::theme::Timing::TOAST_MS as i64);
-                            }
-                            self.bump_state_version();
-                            self.connect_usb_device(serial);
-                        }
-                        Err(retry_err) => {
-                            self.log_error(
-                                "install_apk_failed",
-                                &format!(
-                                    "Failed to install APK after refreshing signature: {retry_err}"
-                                ),
-                            );
-                        }
-                    }
-                }
-                Err(err) => {
-                    self.log_error(
-                        "install_apk_failed",
-                        &format!("Failed to install APK: {err}"),
-                    );
-                }
+            .map(|p| p.with_file_name("PhoneCam.apk"))
+        else {
+            self.log_error("install_apk_failed", "Cannot locate the bundled APK.");
+            return;
+        };
+        let result = verified_upgrade(&path, option_env!("PHONECAM_APK_SHA256"), |apk| {
+            adb.install_apk(apk, serial.as_deref())
+        });
+        match result {
+            Ok(()) => {
+                self.state
+                    .lock()
+                    .dismiss_notice("core-error:phone_app_missing");
+                self.connect_usb_device(serial);
             }
-        } else {
-            self.log_info(
-                "No PhoneCam APK found to install. Please build or place PhoneCam.apk in dist/.",
-            );
+            Err(err) => self.log_error("install_apk_failed", &err),
         }
     }
-
     fn ensure_adb(&self) -> Option<crate::adb::Adb> {
         let existing = self.adb.lock().clone();
         if existing.is_some() {
@@ -5810,7 +6062,7 @@ impl Runtime {
                         ));
                     }
                     phonecam_ui::UpdateStatus::UpToDate { current } => {
-                        this.log_info(&format!("PhoneCam v{current} is up to date"));
+                        this.log_info(&format!("CamWisp v{current} is up to date"));
                     }
                     phonecam_ui::UpdateStatus::Failed(err) => {
                         tracing::warn!("update check failed: {err}");
@@ -6046,7 +6298,7 @@ fn format_framebus_open_error(err: &str) -> String {
         || lower.contains("permission denied")
     {
         format!(
-            "{FRAMEBUS_OPEN_ERROR_PREFIX}{trimmed} Click Re-register Virtual Camera below (or run PhoneCam as administrator once) to repair frame buffer permissions."
+            "{FRAMEBUS_OPEN_ERROR_PREFIX}{trimmed} Click Re-register Virtual Camera below (or run CamWisp as administrator once) to repair frame buffer permissions."
         )
     } else {
         format!("{FRAMEBUS_OPEN_ERROR_PREFIX}{trimmed}")
@@ -6057,7 +6309,7 @@ fn format_vcam_error(action: &str, err: &str) -> String {
     let trimmed = err.trim();
     if trimmed.is_empty() {
         return format!(
-            "Could not {action} the virtual camera. Try running PhoneCam as administrator or reinstalling."
+            "Could not {action} the virtual camera. Try running CamWisp as administrator or reinstalling."
         );
     }
     let lower = trimmed.to_lowercase();
@@ -6067,7 +6319,7 @@ fn format_vcam_error(action: &str, err: &str) -> String {
         || lower.contains("0x80070005")
     {
         format!(
-            "Administrator permission is needed to {action} the virtual camera ({trimmed}). Run the PhoneCam installer or restart as administrator."
+            "Administrator permission is needed to {action} the virtual camera ({trimmed}). Run the CamWisp installer or restart as administrator."
         )
     } else {
         format!("Could not {action} the virtual camera: {trimmed}")
@@ -6579,7 +6831,7 @@ mod tests {
         runtime.broadcast_state();
 
         let report = runtime.generate_diagnostics_report();
-        assert!(report.contains("PhoneCam Diagnostics"));
+        assert!(report.contains("CamWisp Diagnostics"));
         assert!(report.contains("Desktop:"));
         assert!(report.contains("Device:"));
         assert!(report.contains("Connection:"));
@@ -7517,6 +7769,13 @@ LUT_3D_SIZE 2
             hold_progress: 1.0,
             mode: phonecam_media::GestureMode::CoreThree,
         };
+        runtime.ar_overlay_mode.store(
+            ar_overlay_to_u8(phonecam_media::ArOverlayMode::Pointer),
+            Ordering::Release,
+        );
+        runtime.process_async_gesture(&mut scratch, peace, true, false);
+        assert!(runtime.outbox.lock().is_empty());
+        runtime.ar_overlay_mode.store(0, Ordering::Release);
         runtime.process_async_gesture(&mut scratch, peace, true, false);
         assert!(matches!(
             runtime.outbox.lock().last(),
@@ -7761,4 +8020,134 @@ LUT_3D_SIZE 2
         crate::settings::set_data_dir_override_for_test(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+fn verified_upgrade(
+    path: &std::path::Path,
+    expected: Option<&str>,
+    install: impl FnOnce(&std::path::Path) -> Result<(), String>,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let mismatch = "Bundled APK could not be verified. Download the matching Android APK from the official release.";
+    let expected = expected.ok_or(mismatch)?;
+    // Keep the same Windows file open without write/delete sharing through install.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1);
+    }
+    let mut source = options.open(path).map_err(|_| mismatch)?;
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut source, &mut data).map_err(|_| mismatch)?;
+    if data.is_empty()
+        || !expected.eq_ignore_ascii_case(
+            &Sha256::digest(&data)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        )
+    {
+        return Err(mismatch.into());
+    }
+    install(path).map_err(|err| {
+        if crate::adb::is_signature_mismatch_error(&err) {
+            "Update cancelled on the connected USB phone. Signing keys differ. Keep the installed app and use its original update source. Removing it manually erases local data and pairing.".into()
+        } else {
+            format!("APK update failed: {err}")
+        }
+    })
+}
+
+#[test]
+fn verified_upgrade_never_retries_mismatch() {
+    use sha2::{Digest, Sha256};
+    let path = std::path::Path::new(file!());
+    let path = std::path::Path::new(path.file_name().unwrap());
+    let path = std::path::Path::new("src").join(path);
+    let hash = Sha256::digest(std::fs::read(&path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    for pin in [None, Some("wrong")] {
+        assert!(verified_upgrade(&path, pin, |_| panic!("unexpected ADB")).is_err());
+    }
+    let err = verified_upgrade(&path, Some(&hash), |_| {
+        Err("INSTALL_FAILED_UPDATE_INCOMPATIBLE".into())
+    })
+    .unwrap_err();
+    assert!(err.contains("cancelled"));
+    assert!(verified_upgrade(&path, Some(&hash), |_| Ok(())).is_ok());
+}
+
+#[derive(Default)]
+struct MatteGate {
+    epoch: (u64, u64),
+    last: u64,
+    healthy: u8,
+    since: Option<std::time::Instant>,
+}
+
+impl MatteGate {
+    fn accept(
+        &mut self,
+        now: std::time::Instant,
+        submitted: Option<std::time::Instant>,
+        epoch: (u64, u64),
+        seq: u64,
+        valid: bool,
+    ) -> bool {
+        let since = *self.since.get_or_insert(now);
+        if !valid
+            || seq == 0
+            || !submitted.is_some_and(|t| {
+                t >= since
+                    && t <= now
+                    && now.duration_since(t) < std::time::Duration::from_millis(150)
+            })
+        {
+            self.healthy = 0;
+            return false;
+        }
+        if epoch != self.epoch {
+            self.healthy = 0;
+            self.epoch = epoch;
+            self.last = 0;
+        }
+        if self.last != seq {
+            self.last = seq;
+            self.healthy = (self.healthy + 1).min(2);
+        }
+        self.healthy == 2
+    }
+}
+
+#[test]
+fn matte_gate_expires_and_requires_distinct_recovery() {
+    let mut gate = MatteGate::default();
+    let t = std::time::Instant::now();
+    let step = |ms| t + std::time::Duration::from_millis(ms);
+    for (ms, seq, valid, want) in [
+        (0, 1, true, false),
+        (20, 1, true, false),
+        (149, 2, true, true),
+        (150, 2, true, false),
+        (151, 2, true, false),
+        (160, 3, true, false),
+        (170, 4, true, true),
+        (180, 5, false, false),
+    ] {
+        assert_eq!(
+            gate.accept(
+                step(ms),
+                Some(if seq <= 2 { t } else { step(ms) }),
+                (1, 1),
+                seq,
+                valid
+            ),
+            want
+        );
+    }
+    assert!(!gate.accept(step(190), Some(step(190)), (1, 2), 6, true));
 }

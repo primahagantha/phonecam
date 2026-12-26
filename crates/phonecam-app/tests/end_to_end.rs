@@ -59,6 +59,30 @@ impl Phone {
         assert!(self.conn.write_all(&bytes));
     }
 
+    fn approve_qr(&mut self, runtime: &Runtime, port: u16, nonce: u64, token: &str) {
+        self.handshake(ChannelRole::Control, AuthMode::PairingToken, nonce, token);
+        let pending = self.read_response();
+        assert_eq!(pending.status, HandshakeStatus::ApprovalPending);
+        assert!(pending.json.get("deviceSecret").is_none());
+        for _ in 0..100 {
+            if runtime.state.lock().pairing_prompt.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        runtime.resolve_pair_request(true);
+        let message = self.read_control().expect("approval");
+        assert_eq!(message["t"], "pair_approved");
+        *self = Phone::dial(port, runtime.tls_cert_sha256());
+        self.read_greeting();
+        self.handshake(
+            ChannelRole::Control,
+            AuthMode::PairingToken,
+            nonce,
+            message["token"].as_str().unwrap(),
+        );
+    }
+
     fn read_response(&mut self) -> ServerHandshakeResponse {
         let mut fixed = [0u8; 24];
         assert!(self.read_exact_bytes(&mut fixed), "response header");
@@ -135,7 +159,12 @@ fn runtime() -> (Arc<Runtime>, u16) {
 
 #[test]
 fn the_app_accepts_a_qr_pairing_and_stores_the_device() {
-    let (runtime, port) = runtime();
+    ensure_isolated_data_dir();
+    let runtime = Runtime::new(&Settings {
+        vcam_enabled: false,
+        ..Default::default()
+    });
+    let port = runtime.start_loopback_for_test().unwrap();
     let payloads = runtime.arm_pairing();
     assert!(!payloads.is_empty());
 
@@ -152,7 +181,7 @@ fn the_app_accepts_a_qr_pairing_and_stores_the_device() {
     let greeting = phone.read_greeting();
     assert_eq!(greeting.proto_version, PROTOCOL_VERSION);
 
-    phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1000, &token);
+    phone.approve_qr(&runtime, port, 1000, &token);
     let response = phone.read_response();
     assert_eq!(
         response.status as u8, 0,
@@ -216,7 +245,7 @@ fn a_paired_phone_reconnects_without_a_new_code() {
 
     let mut first = Phone::dial(port, runtime.tls_cert_sha256());
     first.read_greeting();
-    first.handshake(ChannelRole::Control, AuthMode::PairingToken, 100, &token);
+    first.approve_qr(&runtime, port, 100, &token);
     let paired = first.read_response();
     let device_id = paired.json["deviceId"].as_str().unwrap().to_string();
     let secret = paired.json["deviceSecret"].as_str().unwrap().to_string();
@@ -247,7 +276,7 @@ fn the_control_channel_greets_the_phone() {
 
     let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
-    phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
+    phone.approve_qr(&runtime, port, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
 
     // The first control frame the app sends is `welcome`.
@@ -295,7 +324,7 @@ fn the_phone_state_moves_the_phase_but_a_socket_alone_does_not() {
 
     let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
-    phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
+    phone.approve_qr(&runtime, port, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
 
     // The phone says it is streaming. That is evidence about its encoder, not
@@ -423,7 +452,7 @@ fn a_second_phone_is_refused_while_one_holds_the_session() {
     // First phone pairs and holds the control channel.
     let mut first = Phone::dial(port, runtime.tls_cert_sha256());
     first.read_greeting();
-    first.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
+    first.approve_qr(&runtime, port, 1, &token);
     let paired = first.read_response();
     assert_eq!(paired.status as u8, 0);
     let first_id = paired.json["deviceId"].as_str().unwrap().to_string();
@@ -474,7 +503,7 @@ fn a_quiet_control_channel_stays_open() {
 
     let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
-    phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
+    phone.approve_qr(&runtime, port, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
 
     // Say nothing for well over the 1 s read timeout.
@@ -517,7 +546,7 @@ fn a_queued_command_reaches_the_phone() {
 
     let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
-    phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
+    phone.approve_qr(&runtime, port, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
 
     // The `welcome` frame arrives first.
@@ -552,7 +581,7 @@ fn pressing_start_asks_the_phone_to_stream() {
 
     let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
-    phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
+    phone.approve_qr(&runtime, port, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
 
     // `welcome` arrives first.
@@ -600,7 +629,7 @@ fn stream_auto_resumes_when_phone_reconnects() {
 
     let mut first = Phone::dial(port, runtime.tls_cert_sha256());
     first.read_greeting();
-    first.handshake(ChannelRole::Control, AuthMode::PairingToken, 100, &token);
+    first.approve_qr(&runtime, port, 100, &token);
     let paired = first.read_response();
     let device_id = paired.json["deviceId"].as_str().unwrap().to_string();
     let secret = paired.json["deviceSecret"].as_str().unwrap().to_string();
@@ -760,7 +789,7 @@ fn stepped_camera_retries_on_initial_camera_start_failure() {
 
     let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
-    phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
+    phone.approve_qr(&runtime, port, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
     phone.read_control(); // welcome
 
@@ -821,7 +850,7 @@ fn rapid_stress_test_coalesces_commands_and_recovers() {
 
     let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
-    phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
+    phone.approve_qr(&runtime, port, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
 
     let welcome = phone.read_control().expect("welcome");
@@ -891,7 +920,7 @@ fn auto_start_stream_and_auto_rotate_wire_end_to_end() {
 
     let mut phone = Phone::dial(port, runtime.tls_cert_sha256());
     phone.read_greeting();
-    phone.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
+    phone.approve_qr(&runtime, port, 1, &token);
     assert_eq!(phone.read_response().status as u8, 0);
 
     let welcome = phone.read_control().expect("welcome");
@@ -951,7 +980,7 @@ fn pcma_audio_pts_stream_updates_vu_meter_and_av_sync_offset() {
 
     let mut control = Phone::dial(port, runtime.tls_cert_sha256());
     control.read_greeting();
-    control.handshake(ChannelRole::Control, AuthMode::PairingToken, 1, &token);
+    control.approve_qr(&runtime, port, 1, &token);
     let paired = control.read_response();
     assert_eq!(paired.status as u8, 0);
     let device_id = paired.json["deviceId"].as_str().unwrap().to_string();

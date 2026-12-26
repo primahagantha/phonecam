@@ -1117,6 +1117,19 @@ impl Default for MatteSmoother {
     }
 }
 
+// Reduce low-amplitude shimmer along stationary edges. When foreground disappears
+// abruptly, don't blend a ghost into a similarly coloured background.
+#[inline]
+fn edge_alpha(old: u8, raw: u8, diff: u32, alpha: u32) -> u32 {
+    if raw <= 16 && old >= 160 {
+        return 256;
+    }
+    if diff <= 2 && (32..=223).contains(&old) && old.abs_diff(raw) <= 18 {
+        return alpha.div_ceil(2);
+    }
+    alpha
+}
+
 impl MatteSmoother {
     /// Creates a new `MatteSmoother` with webcam-tuned defaults (`stationary = 0.30`,
     /// `motion = 0.92`, `luma_gate_threshold = 20`).
@@ -1237,6 +1250,7 @@ impl MatteSmoother {
                 } else {
                     stat_q8 + (span_q8 * diff) / gate
                 };
+                let alpha_q8 = edge_alpha(prev_m[i], raw_m[i], diff, alpha_q8);
                 let inv_q8 = 256 - alpha_q8;
 
                 let m = ((prev_m[i] as u32 * inv_q8 + raw_m[i] as u32 * alpha_q8 + 128) >> 8) as u8;
@@ -1249,6 +1263,7 @@ impl MatteSmoother {
         } else {
             for i in 0..len {
                 let ldiff = cur_y[i].abs_diff(prev_y[i]) as u32;
+                let diff = ldiff;
                 let alpha_q8 = if ldiff >= gate {
                     mot_q8
                 } else if ldiff <= 2 {
@@ -1256,6 +1271,7 @@ impl MatteSmoother {
                 } else {
                     stat_q8 + (span_q8 * ldiff) / gate
                 };
+                let alpha_q8 = edge_alpha(prev_m[i], raw_m[i], diff, alpha_q8);
                 let inv_q8 = 256 - alpha_q8;
 
                 let m = ((prev_m[i] as u32 * inv_q8 + raw_m[i] as u32 * alpha_q8 + 128) >> 8) as u8;
@@ -3891,6 +3907,10 @@ pub enum ArOverlayMode {
     StudioGlasses,
     PrivacyVisor,
     FramingBadge,
+    Halo,
+    CatEars,
+    FocusCorners,
+    Pointer,
 }
 
 impl ArOverlayMode {
@@ -3900,17 +3920,61 @@ impl ArOverlayMode {
             Self::StudioGlasses,
             Self::PrivacyVisor,
             Self::FramingBadge,
+            Self::Halo,
+            Self::CatEars,
+            Self::FocusCorners,
+            Self::Pointer,
         ]
     }
 
     pub const fn display_name(self) -> &'static str {
         match self {
+            Self::Pointer => "Finger pointer",
             Self::Off => "Off",
             Self::StudioGlasses => "Studio Glasses",
-            Self::PrivacyVisor => "Privacy Visor",
+            Self::PrivacyVisor => "Tinted Visor",
+            Self::Halo => "Halo",
+            Self::CatEars => "Cat ears",
+            Self::FocusCorners => "Focus frame",
             Self::FramingBadge => "Studio Badge",
         }
     }
+}
+
+#[inline]
+pub fn draw_pointer(buf: &mut [u8], width: u32, height: u32, rotation: u32, tip: (f32, f32)) {
+    let (u, v) = unrotate_norm_point(tip, rotation);
+    if !(0.0..=1.).contains(&u)
+        || !(0.0..=1.).contains(&v)
+        || width == 0
+        || height == 0
+        || width as u64 * height as u64 > (buf.len() / 4) as u64
+    {
+        return;
+    }
+    let cx = u * (width - 1) as f32;
+    let cy = v * (height - 1) as f32;
+    let r = (width.min(height) as f32 * 0.026).max(6.);
+    for y in (cy - r - 5.) as u32..((cy + r + 6.) as u32).min(height) {
+        for x in (cx - r - 5.) as u32..((cx + r + 6.) as u32).min(width) {
+            let i = (y as usize * width as usize + x as usize) * 4;
+            let px = &mut buf[i..i + 4];
+            let d = ((x as f32 - cx).hypot(y as f32 - cy) - r).abs();
+            blend_premul_bgra(px, 12., 24., 4., 3.8 - d);
+            blend_premul_bgra(px, 132., 255., 91., 2.1 - d);
+        }
+    }
+}
+
+#[test]
+fn pointer_rotation_and_clipping() {
+    let mut b = vec![0; 100 * 100 * 4];
+    draw_pointer(&mut b, 100, 100, 90, (1., 1.));
+    assert!(b
+        .chunks_exact(400)
+        .take(10)
+        .any(|row| row[360..].iter().any(|v| *v > 0)));
+    assert!(b[4000..].iter().all(|v| *v == 0));
 }
 
 #[inline]
@@ -4008,9 +4072,21 @@ pub fn apply_ar_overlay_with_landmarks(
 
     // Anchor center slightly above forehead for FramingBadge, at eye center otherwise.
     let (ax, ay, half_extent_x, half_extent_y) = match mode {
-        ArOverlayMode::Off => return,
+        ArOverlayMode::Off | ArOverlayMode::Pointer => return,
         ArOverlayMode::StudioGlasses => (mx, my, eye_dist * 1.15, eye_dist * 0.45),
         ArOverlayMode::PrivacyVisor => (mx, my, eye_dist * 1.05, eye_dist * 0.36),
+        ArOverlayMode::Halo | ArOverlayMode::CatEars => (
+            mx + ey.0 * eye_dist * 1.20,
+            my + ey.1 * eye_dist * 1.20,
+            eye_dist * 1.20,
+            eye_dist * 0.56,
+        ),
+        ArOverlayMode::FocusCorners => (
+            mx - ey.0 * eye_dist * 0.24,
+            my - ey.1 * eye_dist * 0.24,
+            eye_dist * 1.08,
+            eye_dist * 1.28,
+        ),
         ArOverlayMode::FramingBadge => (
             mx + ey.0 * eye_dist * 1.18,
             my + ey.1 * eye_dist * 1.18,
@@ -4038,7 +4114,29 @@ pub fn apply_ar_overlay_with_landmarks(
 
             let p = &mut bgra[row_off + px * 4..row_off + px * 4 + 4];
             match mode {
-                ArOverlayMode::Off => {}
+                ArOverlayMode::Off | ArOverlayMode::Pointer => {}
+                ArOverlayMode::Halo => {
+                    let d = ((u * u + v * v * 16.).sqrt() - eye_dist * 0.92).abs();
+                    blend_premul_bgra(p, 60., 192., 255., 0.32 * (1. - d / (frame_w * 2.)).max(0.));
+                    blend_premul_bgra(p, 150., 238., 255., frame_w * 0.62 + 0.5 - d);
+                }
+                ArOverlayMode::CatEars => {
+                    let x = (u.abs() - eye_dist * 0.78 - v * 0.33).abs();
+                    let d = (x + v * 0.43 - eye_dist * 0.17).max(-v - eye_dist * 0.32);
+                    blend_premul_bgra(p, 54., 35., 41., 0.5 - d);
+                    blend_premul_bgra(p, 184., 145., 252., 0.5 - d - frame_w * 1.65);
+                }
+                ArOverlayMode::FocusCorners => {
+                    let x = eye_dist - u.abs();
+                    let y = eye_dist * 1.2 - v.abs();
+                    let d = x
+                        .abs()
+                        .max(y - eye_dist * 0.30)
+                        .min(y.abs().max(x - eye_dist * 0.30));
+                    if x >= -frame_w && y >= -frame_w {
+                        blend_premul_bgra(p, 178., 250., 93., frame_w * 0.48 + 0.5 - d);
+                    }
+                }
                 ArOverlayMode::StudioGlasses => {
                     let lens_hw = eye_dist * 0.40;
                     let lens_hh = eye_dist * 0.26;
@@ -5238,6 +5336,16 @@ mod tests {
     }
 
     #[test]
+    fn edge_shimmer_and_disappearing_subject() {
+        let mut s = MatteSmoother::new();
+        s.smooth(&[128, 240], &[80, 80], 2, 1);
+        let m = s.smooth(&[144, 0], &[80, 80], 2, 1);
+        assert!((129..=131).contains(&m[0]));
+        assert_eq!(m[1], 0);
+        assert_eq!(s.smooth(&[144, 0], &[150, 80], 2, 1)[0], 143);
+    }
+
+    #[test]
     fn matte_smoother_stabilizes_stationary_shimmer_and_tracks_motion() {
         let mut smoother = MatteSmoother::new();
         let (w, h) = (4, 4);
@@ -5292,6 +5400,20 @@ mod tests {
         apply_ar_overlay_with_landmarks(&mut absent, w, h, lm, 0, ArOverlayMode::Off);
         assert_eq!(absent, base);
 
+        for mode in [
+            ArOverlayMode::Halo,
+            ArOverlayMode::CatEars,
+            ArOverlayMode::FocusCorners,
+        ] {
+            for angle in [0, 90, 180, 270] {
+                let mut buf = base.clone();
+                apply_ar_overlay_with_landmarks(&mut buf, w, h, None, angle, mode);
+                assert_eq!(buf, base);
+                apply_ar_overlay_with_landmarks(&mut buf, w, h, lm, angle, mode);
+                assert!(buf != base, "{mode:?} {angle}");
+                assert_eq!(&buf[..4], &base[..4]);
+            }
+        }
         // PrivacyVisor at 0 deg darkens center eye band while leaving edges untouched.
         let mut visor = base.clone();
         apply_ar_overlay_with_landmarks(&mut visor, w, h, lm, 0, ArOverlayMode::PrivacyVisor);

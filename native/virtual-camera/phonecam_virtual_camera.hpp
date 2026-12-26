@@ -37,7 +37,7 @@ DEFINE_GUID(MF_VIRTUALCAMERA_PROVIDE_ASSOCIATED_CAMERA_SOURCES,
     0xF0273718, 0x4A4D, 0x4AC5, 0xA1, 0x5D, 0x30, 0x5E, 0xB5, 0xE9, 0x06, 0x67);
 
 inline constexpr const wchar_t* kClsidVirtualCameraString = L"{B7593649-C791-4966-9321-7B8B1CE54D38}";
-inline constexpr const wchar_t* kVirtualCameraFriendlyName = L"PhoneCam Camera";
+inline constexpr const wchar_t* kVirtualCameraFriendlyName = L"CamWisp Camera";
 
 void AddRefModule();
 void ReleaseModule();

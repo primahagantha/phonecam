@@ -1,6 +1,6 @@
 @echo off
 echo ========================================================
-echo  PhoneCam - Register Windows Virtual Camera Driver
+echo  CamWisp - Register Windows Virtual Camera Driver
 echo ========================================================
 echo.
 echo Requesting administrator privileges...
@@ -12,7 +12,7 @@ if %errorLevel% neq 0 (
     exit /b 1
 )
 
-echo Registering PhoneCam Virtual Camera...
+echo Registering CamWisp Virtual Camera...
 "%~dp0phonecam-vcam-register.exe" --register
 
 echo.
@@ -20,5 +20,5 @@ echo Checking Virtual Camera status...
 "%~dp0phonecam-vcam-register.exe" --status
 
 echo.
-echo Done! PhoneCam Camera is now available in OBS, Discord, Zoom, and Windows Apps.
+echo Done! CamWisp Camera is now available in OBS, Discord, Zoom, and Windows Apps.
 pause

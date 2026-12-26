@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    Downloads and SHA-256 verifies PhoneCam's optional 100% local offline AI vision models
+    Downloads and SHA-256 verifies CamWisp's optional 100% local offline AI vision models
     and (optionally) the Windows x64 ONNX Runtime DirectML dynamic library.
 
 .DESCRIPTION
-    Stages open-source ONNX models locally so PhoneCam can run YuNet face detection,
+    Stages open-source ONNX models locally so CamWisp can run YuNet face detection,
     MediaPipe Selfie Segmentation portrait bokeh, and MediaPipe Palm + HandPose gesture
     recognition 100% offline with zero telemetry:
 
@@ -34,12 +34,12 @@
        - License: MIT License (Microsoft ONNX Runtime)
        - Package SHA-256: 6763468507B7CFC777B1334B3E174C11A540DDACB7BD4354BC2E0EC89E56EEC2
 
-    Without these files staged, PhoneCam automatically runs in "Fast CPU Fallback" mode with
+    Without these files staged, CamWisp automatically runs in "Fast CPU Fallback" mode with
     zero crashes or startup errors.
 
 .PARAMETER OutputDir
     Target directory for staged `.onnx` models (and `onnxruntime.dll` unless staged alongside
-    `phonecam.exe`). Defaults to `<repo>/dist/unpacked/models`.
+    `camwisp.exe`). Defaults to `<repo>/dist/unpacked/models`.
 
 .PARAMETER SkipOnnxRuntime
     Downloads only the `.onnx` models and skips downloading `Microsoft.ML.OnnxRuntime.DirectML`.
@@ -219,4 +219,4 @@ else {
     Write-Host "==> Skipping ONNX Runtime download (-SkipOnnxRuntime specified)."
 }
 
-Write-Host "==> Done! PhoneCam will automatically detect models in $ResolvedOut (or via PHONECAM_MODEL_DIR / PHONECAM_ORT_PATH)."
+Write-Host "==> Done! CamWisp will automatically detect models in $ResolvedOut (or via PHONECAM_MODEL_DIR / PHONECAM_ORT_PATH)."

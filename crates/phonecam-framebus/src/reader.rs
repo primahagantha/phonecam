@@ -360,6 +360,23 @@ mod imp {
                 }
             };
 
+            // Verify on the opened handle itself (fail-closed) to close TOCTOU symlink swaps.
+            {
+                use windows::Win32::Storage::FileSystem::{
+                    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+                };
+                let mut info = BY_HANDLE_FILE_INFORMATION::default();
+                // SAFETY: `file` is a valid open handle and `info` is aligned/writable.
+                let is_reparse = unsafe { GetFileInformationByHandle(file.get(), &mut info) }
+                    .is_err()
+                    || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+                if is_reparse {
+                    return Err(ReaderError::Open(
+                        "refusing to open reparse point as frame buffer".into(),
+                    ));
+                }
+            }
+
             // SAFETY: `file` is a valid open file handle checked above.
             let mut mapping = HandleGuard::new(
                 unsafe {

@@ -1,6 +1,6 @@
 @echo off
 echo ========================================================
-echo  PhoneCam - Unregister Windows Virtual Camera Driver
+echo  CamWisp - Unregister Windows Virtual Camera Driver
 echo ========================================================
 echo.
 net session >nul 2>&1
@@ -11,7 +11,7 @@ if %errorLevel% neq 0 (
     exit /b 1
 )
 
-echo Unregistering PhoneCam Virtual Camera...
+echo Unregistering CamWisp Virtual Camera...
 "%~dp0phonecam-vcam-register.exe" --unregister
 
 echo Done!

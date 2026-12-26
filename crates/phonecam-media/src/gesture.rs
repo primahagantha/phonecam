@@ -35,9 +35,9 @@ use std::f32::consts::{FRAC_PI_2, PI};
 #[serde(rename_all = "snake_case")]
 pub enum GestureMode {
     /// Full 6-gesture repertoire (OpenPalm, PeaceV, IndexPoint, ShakaCall, PinchOk, ThumbsUp).
-    #[default]
     AllSix,
     /// High-reliability 3-gesture mode (OpenPalm, PeaceV, ShakaCall).
+    #[default]
     CoreThree,
 }
 
@@ -269,6 +269,22 @@ impl GesturePrototypeBank {
     }
 
     /// Returns calibrated prototype counts for the 3 CoreThree poses `[OpenPalm, PeaceV, ShakaCall]`.
+    pub fn active_counts(&self, keypoints: bool) -> [u16; 3] {
+        [
+            HandGesture::OpenPalm,
+            HandGesture::PeaceV,
+            HandGesture::ShakaCall,
+        ]
+        .map(|pose| {
+            let count = if keypoints {
+                self.kp_entries.iter().filter(|s| s.gesture == pose).count()
+            } else {
+                self.entries.iter().filter(|s| s.gesture == pose).count()
+            };
+            count.min(u16::MAX as usize) as u16
+        })
+    }
+
     pub fn core_three_counts(&self) -> [u16; 3] {
         [
             self.count_for(HandGesture::OpenPalm).min(u16::MAX as usize) as u16,
@@ -1243,6 +1259,7 @@ pub struct GestureDetector {
     release_ms: u32,
     challenger: HandGesture,
     challenger_frames: u8,
+    hand_owner: Option<usize>,
     next_event_id: u64,
     prototypes: GesturePrototypeBank,
 }
@@ -1288,6 +1305,7 @@ impl GestureDetector {
             release_ms: 0,
             challenger: HandGesture::None,
             challenger_frames: 0,
+            hand_owner: None,
             next_event_id: 0,
             prototypes: GesturePrototypeBank::default(),
         }
@@ -1331,6 +1349,7 @@ impl GestureDetector {
 
     /// Resets gesture detection state and wall-clock debouncers.
     pub fn reset(&mut self) {
+        self.hand_owner = None;
         self.phase = GesturePhase::Idle;
         self.current_candidate = HandGesture::None;
         self.held_ms = 0;
@@ -1344,6 +1363,10 @@ impl GestureDetector {
     /// Replaces the active personal gesture prototype bank.
     pub fn set_prototype_bank(&mut self, bank: GesturePrototypeBank) {
         self.prototypes = bank;
+    }
+
+    pub(crate) fn swap_bank(&mut self, other: &mut GesturePrototypeBank) {
+        std::mem::swap(&mut self.prototypes, other);
     }
 
     /// Returns a reference to the current personal gesture prototype bank.
@@ -1362,6 +1385,33 @@ impl GestureDetector {
     }
 
     /// Captures the highest-confidence valid non-clutter hand candidate from `bgra` into `prototypes`.
+    pub fn capture_hand(&mut self, pose: HandGesture, hands: &[HandKeypoints]) -> bool {
+        let [hand] = hands else { return false };
+        if !(0.75..=1.).contains(&hand.confidence)
+            || !hand
+                .lm_img_norm
+                .iter()
+                .flatten()
+                .all(|x| (0.0..=1.).contains(x))
+        {
+            return false;
+        }
+        extract_keypoint_features(hand).is_some_and(|f| self.prototypes.add_kp_sample(pose, &f))
+    }
+
+    pub(crate) fn interrupt_hold(&mut self) {
+        if self.phase == GesturePhase::Candidate {
+            let cooldown = self.cooldown_remaining_ms;
+            self.reset();
+            self.cooldown_remaining_ms = cooldown;
+        }
+    }
+
+    pub fn require_release(&mut self) {
+        self.reset();
+        self.phase = GesturePhase::WaitingForRelease;
+    }
+
     pub fn capture_prototype_from_frame(
         &mut self,
         gesture: HandGesture,
@@ -1469,7 +1519,8 @@ impl GestureDetector {
         let mut best_cy = 0.5f32;
         let mut any_ambiguous = false;
 
-        for hand in hands {
+        let mut owner = None;
+        for (index, hand) in hands.iter().enumerate() {
             // Guard all gestures when the hand overlaps the face/mouth/chin exclusion zone
             // (prevents chin-rest, glasses-adjust, and drinking false triggers).
             if is_near_face_or_mouth(hand, face, face_landmarks) {
@@ -1481,10 +1532,12 @@ impl GestureDetector {
             let probs = compute_keypoint_mlp_probs(&feats);
             let (mut gesture, mut confidence, ambiguous) =
                 classify_keypoint_probs(&probs, self.mode);
-            if let Some((proto_g, proto_sim)) = self.prototypes.classify_kp(&feats, self.mode) {
-                if proto_sim >= confidence || gesture == HandGesture::None {
-                    gesture = proto_g;
-                    confidence = proto_sim;
+            if gesture == HandGesture::None && probs[0] < 0.50 {
+                if let Some((proto_g, proto_sim)) = self.prototypes.classify_kp(&feats, self.mode) {
+                    if proto_sim >= confidence || gesture == HandGesture::None {
+                        gesture = proto_g;
+                        confidence = proto_sim;
+                    }
                 }
             }
             if ambiguous && gesture == HandGesture::None {
@@ -1493,11 +1546,18 @@ impl GestureDetector {
             if gesture != HandGesture::None && confidence > best_conf {
                 best_conf = confidence;
                 best_gesture = gesture;
+                owner = Some(index);
                 best_cx = hand.lm_img_norm[9][0].clamp(0.0, 1.0);
                 best_cy = hand.lm_img_norm[9][1].clamp(0.0, 1.0);
             }
         }
 
+        if let Some(index) = owner {
+            if self.hand_owner != owner {
+                self.interrupt_hold();
+            }
+            self.hand_owner = Some(index);
+        }
         let min_conf = match self.mode {
             GestureMode::CoreThree => KP_SCORE_THRESHOLD_CORE_THREE,
             GestureMode::AllSix => KP_SCORE_THRESHOLD_ALL_SIX,
@@ -1577,7 +1637,7 @@ impl GestureDetector {
             }
             // Opt-in Personal Gesture Calibration: allowed only when global clutter score
             // (`probs[0]`) is below 0.50 so prototypes cannot bypass quality/clutter gates.
-            if probs[0] < 0.50 {
+            if gesture == HandGesture::None && probs[0] < 0.50 {
                 if let Some((proto_g, proto_sim)) = self.prototypes.classify(&feats, self.mode) {
                     let proto_conf = (0.62
                         + ((proto_sim - MIN_PROTOTYPE_COSINE) / (1.0 - MIN_PROTOTYPE_COSINE))
@@ -1629,6 +1689,9 @@ impl GestureDetector {
     ) -> GestureEvent {
         // 5. Wall-clock temporal stabilizer + Release-to-Rearm state machine (1 pose -> 1 action)
         let hold_dt_ms = if dt_ms > MAX_OBSERVATION_GAP_MS {
+            // A missing interval proves neither a sustained pose nor a neutral hand.
+            self.interrupt_hold();
+            self.release_ms = 0;
             0
         } else {
             dt_ms
@@ -1641,9 +1704,7 @@ impl GestureDetector {
                 self.held_ms = 0;
                 self.dropout_grace_ms = 0;
                 if best_gesture == HandGesture::None || best_conf < min_conf {
-                    self.release_ms = self
-                        .release_ms
-                        .saturating_add(dt_ms.min(MAX_OBSERVATION_GAP_MS));
+                    self.release_ms = self.release_ms.saturating_add(hold_dt_ms);
                     if self.release_ms >= RELEASE_HOLD_MS {
                         self.phase = GesturePhase::Idle;
                         self.current_candidate = HandGesture::None;
@@ -4807,12 +4868,59 @@ mod tests {
     }
 
     #[test]
+    fn gap_cannot_finish_hold_or_count_as_release() {
+        let mut detector = GestureDetector::with_mode(GestureMode::CoreThree);
+        let palm = HandGesture::OpenPalm;
+        for dt in [100, 100, 100, 100, 800, 100] {
+            assert!(
+                !detector
+                    .advance_temporal_state(palm, 1., 0.4, 0.3, false, 0.6, dt)
+                    .triggered
+            );
+        }
+        assert!(detector.hold_progress() <= 0.21);
+        detector.require_release();
+        detector.advance_temporal_state(HandGesture::None, 0., 0.4, 0.3, false, 0.6, 900);
+        for _ in 0..10 {
+            assert!(
+                !detector
+                    .advance_temporal_state(palm, 1., 0.4, 0.3, false, 0.6, 100)
+                    .triggered
+            );
+        }
+    }
+
+    #[test]
     fn keypoint_prototype_bank_stores_and_matches() {
         let mut bank = GesturePrototypeBank::default();
         assert_eq!(bank.total_count(), 0);
 
         let kp = make_test_hand_keypoints(true, true, true, true, true, false, false, [0.75, 0.45]);
         let feats = extract_keypoint_features(&kp).expect("extract 34-D feats");
+        let mut detector = GestureDetector::with_mode(GestureMode::CoreThree);
+        let mut staged = GesturePrototypeBank::default();
+        detector.swap_bank(&mut staged);
+        assert!(detector.capture_hand(HandGesture::OpenPalm, &[kp]));
+        detector.swap_bank(&mut staged);
+        assert_eq!(detector.prototype_bank().total_count(), 0);
+        assert_eq!(staged.total_count(), 1);
+        let mut invalid = kp;
+        invalid.confidence = 0.4;
+        assert!(!detector.capture_hand(HandGesture::OpenPalm, &[invalid]));
+        assert!(!detector.capture_hand(HandGesture::OpenPalm, &[kp, kp]));
+        for _ in 0..5 {
+            assert!(detector.capture_hand(HandGesture::OpenPalm, &[kp]));
+        }
+        assert_eq!(detector.prototype_bank().active_counts(true), [5, 0, 0]);
+        assert_eq!(detector.prototype_bank().active_counts(false), [0; 3]);
+        detector.require_release();
+        for _ in 0..100 {
+            assert!(
+                !detector
+                    .detect_from_keypoints_dt(&[kp], None, None, 100)
+                    .triggered
+            );
+        }
         assert!(bank.add_kp_sample(HandGesture::OpenPalm, &feats));
         assert_eq!(bank.count_for(HandGesture::OpenPalm), 1);
 

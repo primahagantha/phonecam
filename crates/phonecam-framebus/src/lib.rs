@@ -113,20 +113,14 @@ pub const BUFFER_PATH: &str = r"C:\ProgramData\PhoneCam\framebuffer-v2.bin";
 /// that killed the Frame Server on the first live frame. Frame pixels are still
 /// written only by the core.
 ///
-/// `IU` (Interactive Users, `S-1-5-4`) gets `GRGW` so the interactive desktop
-/// user running `phonecam.exe` unelevated can write frames even when the file
-/// was created by an elevated installer, registrar, or admin session (where
-/// Windows sets the file owner to `BUILTIN\Administrators`, so neither `BA` nor
-/// `OW` matches an unelevated UAC split token or standard user). `AU`
-/// (Authenticated Users) is intentionally excluded so non-interactive
-/// authenticated users/other sessions cannot read live webcam frames.
-pub const BUFFER_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GRGW;;;LS)";
+/// Owner and LocalService share the file. Interactive users can only create in the parent.
+pub const BUFFER_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;LS)";
 
 /// Restrictive DACL for the `C:\ProgramData\PhoneCam` directory itself so
 /// interactive users and LocalService can traverse/read `framebuffer-v2.bin`
 /// without planting DLLs or allowing non-interactive authenticated users access.
 pub const BUFFER_DIR_SDDL: &str =
-    "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGX;;;IU)(A;;GRGX;;;LS)";
+    "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x1200ab;;;IU)(A;;GRGX;;;LS)";
 
 /// Why a frame publish was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,13 +200,13 @@ mod tests {
         assert_eq!(BUFFER_PATH, r"C:\ProgramData\PhoneCam\framebuffer-v2.bin");
         assert_eq!(
             BUFFER_SDDL,
-            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GRGW;;;LS)"
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;LS)"
         );
         assert_eq!(
             BUFFER_DIR_SDDL,
-            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGX;;;IU)(A;;GRGX;;;LS)"
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x1200ab;;;IU)(A;;GRGX;;;LS)"
         );
-        assert!(BUFFER_SDDL.contains("(A;;GRGW;;;IU)"));
+        assert!(!BUFFER_SDDL.contains(";;;IU)"));
         assert!(BUFFER_SDDL.contains("(A;;GRGW;;;LS)"));
         assert!(!BUFFER_SDDL.contains(";;;AU)"));
         assert!(!BUFFER_DIR_SDDL.contains(";;;AU)"));

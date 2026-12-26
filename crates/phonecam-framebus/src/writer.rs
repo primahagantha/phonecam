@@ -365,7 +365,7 @@ mod imp {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: `handle` is a valid open Win32 handle and `info` is aligned/writable.
         if unsafe { GetFileInformationByHandle(handle, &mut info) }.is_err() {
-            return false;
+            return true;
         }
         (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
     }
@@ -420,7 +420,15 @@ mod imp {
                 }
             }
 
-            let (file, is_fresh) = open_or_recover_file(path, &path_w)?;
+            let (file, _) = open_or_recover_file(path, &path_w)?;
+            // SAFETY: the live guard owns this file until CloseHandle releases the lock.
+            // Reserve one byte beyond the mapping, shared with the C++ writer.
+            unsafe { windows::Win32::Storage::FileSystem::LockFile(file.get(), 0, 1, 1, 0) }
+                .map_err(|_| {
+                    WriterError::Open(
+                        "Another session owns the camera output. Close it and retry.".into(),
+                    )
+                })?;
 
             // Grow only: truncation fails while the Frame Server holds a view.
             let current = file_size(file.get())?;
@@ -436,7 +444,7 @@ mod imp {
 
             // Apply DACL directly on the opened handle (no path TOCTOU).
             // Never silently swallow ERROR_ACCESS_DENIED when creating a fresh file.
-            apply_sddl_acl_handle(file.get(), crate::BUFFER_SDDL, "framebuffer", !is_fresh)?;
+            apply_sddl_acl_handle(file.get(), crate::BUFFER_SDDL, "framebuffer", false)?;
 
             let file_size_now = file_size(file.get())?;
             if file_size_now < needed {
@@ -607,11 +615,35 @@ mod imp {
                 return Err(PublishRejection::NoBuffer);
             }
 
+            struct SeqWriteGuard<'a> {
+                seq: &'a AtomicU32,
+            }
+            impl<'a> SeqWriteGuard<'a> {
+                fn enter(seq: &'a AtomicU32) -> Self {
+                    let cur = seq.load(Ordering::Acquire);
+                    if cur & 1 == 0 {
+                        seq.fetch_add(1, Ordering::SeqCst);
+                    }
+                    fence(Ordering::SeqCst);
+                    Self { seq }
+                }
+            }
+            impl Drop for SeqWriteGuard<'_> {
+                fn drop(&mut self) {
+                    fence(Ordering::SeqCst);
+                    let cur = self.seq.load(Ordering::Acquire);
+                    if cur & 1 == 1 {
+                        self.seq.fetch_add(1, Ordering::SeqCst);
+                        fence(Ordering::SeqCst);
+                    }
+                }
+            }
+
             let seq = self.seq();
             // Odd means a write is in progress. `SeqCst` matches the C++
             // `InterlockedIncrement`, which is a full fence: the reader depends
             // on that ordering to see the payload rather than a torn frame.
-            seq.fetch_add(1, Ordering::SeqCst);
+            let _guard = SeqWriteGuard::enter(seq);
 
             // SAFETY: `HEADER_SIZE + capacity <= self.mapped_bytes` and `frame.len() == capacity`;
             // `seq` is odd so readers discard any overlapping read.
@@ -624,8 +656,7 @@ mod imp {
                 self.write_u32(OFF_PAYLOAD_BYTES, capacity as u32);
             }
 
-            seq.fetch_add(1, Ordering::SeqCst);
-            fence(Ordering::SeqCst);
+            drop(_guard);
             Ok(())
         }
 
@@ -655,8 +686,32 @@ mod imp {
                 return Err(PublishRejection::NoBuffer);
             }
 
+            struct SeqWriteGuard<'a> {
+                seq: &'a AtomicU32,
+            }
+            impl<'a> SeqWriteGuard<'a> {
+                fn enter(seq: &'a AtomicU32) -> Self {
+                    let cur = seq.load(Ordering::Acquire);
+                    if cur & 1 == 0 {
+                        seq.fetch_add(1, Ordering::SeqCst);
+                    }
+                    fence(Ordering::SeqCst);
+                    Self { seq }
+                }
+            }
+            impl Drop for SeqWriteGuard<'_> {
+                fn drop(&mut self) {
+                    fence(Ordering::SeqCst);
+                    let cur = self.seq.load(Ordering::Acquire);
+                    if cur & 1 == 1 {
+                        self.seq.fetch_add(1, Ordering::SeqCst);
+                        fence(Ordering::SeqCst);
+                    }
+                }
+            }
+
             let seq = self.seq();
-            seq.fetch_add(1, Ordering::SeqCst);
+            let _guard = SeqWriteGuard::enter(seq);
 
             let wrote = {
                 // SAFETY: `HEADER_SIZE + capacity <= self.mapped_bytes` and writer owns `&mut self` while `seq` is odd.
@@ -665,8 +720,7 @@ mod imp {
                 write_fn(dst)
             };
             if !wrote {
-                seq.fetch_add(1, Ordering::SeqCst);
-                fence(Ordering::SeqCst);
+                drop(_guard);
                 return Err(PublishRejection::SizeMismatch {
                     expected: capacity,
                     actual: 0,
@@ -682,8 +736,7 @@ mod imp {
                 self.write_u32(OFF_PAYLOAD_BYTES, capacity as u32);
             }
 
-            seq.fetch_add(1, Ordering::SeqCst);
-            fence(Ordering::SeqCst);
+            drop(_guard);
 
             let mean = sample_luma_dims.map(|(w, h)| {
                 // SAFETY: `HEADER_SIZE + capacity <= self.mapped_bytes` and `seq` is even with no concurrent writer.
@@ -1111,9 +1164,16 @@ mod imp {
                 )));
             }
 
-            let capacity = crate::checked_nv12_size(width, height)
-                .ok_or(WriterError::BadDimensions { width, height })?
-                as usize;
+            let capacity = match crate::checked_nv12_size(width, height) {
+                Some(n) => n as usize,
+                None => {
+                    // SAFETY: `fd` is valid and owned by this function on error path.
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    return Err(WriterError::BadDimensions { width, height });
+                }
+            };
             let (out_width, out_height, stride) =
                 match Self::configure_v4l2_format(fd, width, height) {
                     Ok(v) => v,
@@ -1498,6 +1558,8 @@ mod tests {
         expected[..(w * h) as usize].fill(120);
 
         let mut writer = FrameWriter::open_at(&path_str, w, h).expect("open writer");
+        #[cfg(windows)]
+        assert!(FrameWriter::open_at(&path_str, w, h).is_err());
         writer
             .publish_with(42_000, FrameState::Live, None, |dst| {
                 assert_eq!(dst.len(), cap);
@@ -1539,6 +1601,8 @@ mod tests {
 
         let (w, h) = (16u32, 8u32);
         let mut writer = FrameWriter::open_at(&path_str, w, h).expect("open writer");
+        #[cfg(windows)]
+        assert!(FrameWriter::open_at(&path_str, w, h).is_err());
         let ptr_before = writer.placeholder_buf.as_ptr();
         let cap_before = writer.placeholder_buf.capacity();
 

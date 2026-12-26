@@ -117,6 +117,10 @@ struct SettingsFile {
     #[serde(default)]
     auto_framing: Option<bool>,
     #[serde(default)]
+    person_focus: Option<bool>,
+    #[serde(default)]
+    face_exposure: Option<bool>,
+    #[serde(default)]
     group_framing: Option<bool>,
     #[serde(default)]
     hand_gestures: Option<bool>,
@@ -280,6 +284,8 @@ fn coerce(file: SettingsFile) -> Settings {
             .background_image_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        person_focus: file.person_focus.or(file.auto_framing).unwrap_or_default(),
+        face_exposure: file.face_exposure.or(file.auto_framing).unwrap_or_default(),
         auto_framing: file.auto_framing.unwrap_or(defaults.auto_framing),
         group_framing: file.group_framing.unwrap_or(defaults.group_framing),
         hand_gestures: file.hand_gestures.unwrap_or(defaults.hand_gestures),
@@ -482,6 +488,8 @@ fn save_at(
         seg_failure_policy: Some(settings.seg_failure_policy),
         background_image_name: settings.background_image_name.clone(),
         background_image_path: preserved_bg_image_path,
+        person_focus: Some(settings.person_focus),
+        face_exposure: Some(settings.face_exposure),
         auto_framing: Some(settings.auto_framing),
         group_framing: Some(settings.group_framing),
         hand_gestures: Some(settings.hand_gestures),
@@ -517,7 +525,14 @@ pub fn gesture_prototypes_path() -> PathBuf {
 
 /// Loads saved personal gesture prototypes, falling back to an empty bank on error.
 pub fn load_gesture_prototypes() -> phonecam_media::GesturePrototypeBank {
+    const MAX_PROTOTYPES_BYTES: u64 = 256 * 1024;
     let path = gesture_prototypes_path();
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return phonecam_media::GesturePrototypeBank::default();
+    };
+    if meta.len() > MAX_PROTOTYPES_BYTES {
+        return phonecam_media::GesturePrototypeBank::default();
+    }
     let Ok(bytes) = std::fs::read(&path) else {
         return phonecam_media::GesturePrototypeBank::default();
     };
@@ -531,10 +546,7 @@ pub fn save_gesture_prototypes(bank: &phonecam_media::GesturePrototypeBank) -> s
         std::fs::create_dir_all(parent)?;
     }
     let text = serde_json::to_string_pretty(bank).map_err(std::io::Error::other)?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, &path)?;
-    Ok(())
+    write_private_atomic(&path, text.as_bytes())
 }
 
 #[cfg(test)]
@@ -543,6 +555,22 @@ mod tests {
 
     fn parse(json: &str) -> Settings {
         coerce(serde_json::from_str::<SettingsFile>(json).unwrap_or_default())
+    }
+
+    #[test]
+    fn person_metering_migrates_without_overwriting_explicit_choices() {
+        let old = parse(r#"{"auto_framing":true,"seg_failure_policy":"convenience"}"#);
+        assert!(old.person_focus && old.face_exposure);
+        assert_eq!(
+            old.seg_failure_policy,
+            phonecam_media::SegFailurePolicy::Convenience
+        );
+        let new = parse(r#"{"auto_framing":true,"person_focus":false,"face_exposure":false}"#);
+        assert!(!new.person_focus && !new.face_exposure);
+        assert_eq!(
+            new.seg_failure_policy,
+            phonecam_media::SegFailurePolicy::PrivacySafe
+        );
     }
 
     #[test]
@@ -1041,6 +1069,7 @@ fn write_private_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Res
     let mut file = opts.open(&temp)?;
     file.write_all(contents)?;
     file.flush()?;
+    file.sync_all()?;
     drop(file);
     std::fs::rename(&temp, path)?;
     Ok(())

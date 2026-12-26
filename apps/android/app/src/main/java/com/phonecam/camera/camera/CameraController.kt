@@ -204,6 +204,10 @@ class CameraController(private val context: Context) {
     @Volatile
     private var tapAeRegion: SensorMeteringRect? = null
 
+    @Volatile private var remoteAf = false
+    @Volatile private var remoteAe = false
+    @Volatile private var tapPriorityUntil = 0L
+
     /** Latest focus distance / exposure / sensitivity reported by the HAL. */
     @Volatile
     private var lastFocusDistance: Float? = null
@@ -1427,6 +1431,9 @@ class CameraController(private val context: Context) {
             activeRight = active.right,
             activeBottom = active.bottom,
         )
+        tapPriorityUntil = SystemClock.elapsedRealtime() + 3000L
+        remoteAf = false
+        remoteAe = false
         if (maxAf > 0) tapAfRegion = rect
         if (maxAe > 0) tapAeRegion = rect
         afLocked = false
@@ -1465,61 +1472,43 @@ class CameraController(private val context: Context) {
         w: Float?,
         h: Float?,
         autoAe: Boolean = true,
-        displayRotationDegrees: Int = 0,
-        mirror: Boolean = false,
     ): Boolean {
         val cameraId = device?.id ?: return false
         val characteristics = getCharacteristics(cameraId) ?: return false
         val active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return false
         val maxAf = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
         val maxAe = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
-        val builder = requestBuilder
-
-        if (cx == null || cy == null) {
-            tapAfRegion = null
-            tapAeRegion = null
-            if (builder == null) return false
-            return runCatching {
-                if (maxAf > 0) builder.set(CaptureRequest.CONTROL_AF_REGIONS, null)
-                if (maxAe > 0) builder.set(CaptureRequest.CONTROL_AE_REGIONS, null)
-                applyRequest(builder)
-            }.isSuccess
-        }
-
-        if (maxAf <= 0 && maxAe <= 0) return false
-        val fraction = maxOf(w ?: 0.2f, h ?: 0.2f).let {
-            if (it.isFinite()) it.coerceIn(0.05f, 1f) else 0.2f
-        }
-        val frame = effectiveMeteringFrame(characteristics, active)
-        val rect = tapNormalizedToSensorRect(
-            tapU = cx,
-            tapV = cy,
-            mirror = mirror,
-            displayRotationDegrees = displayRotationDegrees,
-            sensorOrientationDegrees = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
-            frameLeft = frame.left,
-            frameTop = frame.top,
-            frameRight = frame.right,
-            frameBottom = frame.bottom,
-            activeLeft = active.left,
-            activeTop = active.top,
-            activeRight = active.right,
-            activeBottom = active.bottom,
-            regionFraction = fraction,
-        )
-        val updateAf = maxAf > 0 && manualFocusDistance == null
-        val updateAe = autoAe && maxAe > 0
-        if (updateAf) tapAfRegion = rect
-        if (updateAe) tapAeRegion = rect
-        if (builder == null) return false
+        val builder = requestBuilder ?: return false
+        val clearing = cx == null || cy == null
+        if (!clearing && SystemClock.elapsedRealtime() < tapPriorityUntil) return false
+        val updateAf = maxAf > 0 && manualFocusDistance == null && !afLocked &&
+            (characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f) > 0f
+        val updateAe = autoAe && maxAe > 0 && !aeLocked &&
+            manualExposureTimeNs == null && manualSensitivityIso == null
+        val rect = if (cx != null && cy != null) {
+            if (!cx.isFinite() || !cy.isFinite()) return false
+            val size = sessionRequest?.targetSize ?: return false
+            remoteSensorRect(effectiveMeteringFrame(characteristics, active),
+                size.width, size.height, cx, cy, maxOf(w ?: 0.2f, h ?: 0.2f))
+        } else null
+        val af = if (updateAf) rect else null
+        val ae = if (updateAe) rect else null
+        // Clearing a remote target must leave a later local tap intact.
+        val writeAf = maxAf > 0 && (af != null || remoteAf) && af != tapAfRegion
+        val writeAe = maxAe > 0 && (ae != null || remoteAe) && ae != tapAeRegion
+        if (!writeAf && !writeAe) return false
         return runCatching {
-            if (updateAf) {
-                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect.toMeteringRectangle()))
-            }
-            if (updateAe) {
-                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect.toMeteringRectangle()))
-            }
+            if (writeAf) builder.set(CaptureRequest.CONTROL_AF_REGIONS, af?.let { arrayOf(it.toMeteringRectangle()) })
+            if (writeAe) builder.set(CaptureRequest.CONTROL_AE_REGIONS, ae?.let { arrayOf(it.toMeteringRectangle()) })
             applyRequest(builder)
+            if (writeAf) {
+                tapAfRegion = af
+                remoteAf = af != null
+            }
+            if (writeAe) {
+                tapAeRegion = ae
+                remoteAe = ae != null
+            }
         }.isSuccess
     }
 
@@ -1807,7 +1796,14 @@ class CameraController(private val context: Context) {
         requestBuilder = null
         activeConfig = null
         sessionRequest = null
+        remoteAf = false
+        remoteAe = false
+        tapAfRegion = null
+        tapAeRegion = null
+        tapPriorityUntil = 0L
         activePhysicalCameraId = null
+        zoom = 1f
+        torchEnabled = false
         if (pendingLatch != null && awaitClosedMs > 0L && Looper.myLooper() != thread?.looper) {
             val closed = runCatching { pendingLatch.await(awaitClosedMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
             if (!closed) {
@@ -1968,6 +1964,24 @@ class CameraController(private val context: Context) {
          * [regionFraction] of the frame, even-aligned, and shifted to stay
          * fully inside the active array.
          */
+        // Desktop undoes display rotation before sending the raw encoder coordinates.
+        // Centre-crop to the stream aspect once. Mirroring only affects display.
+        internal fun remoteSensorRect(
+            frame: SensorMeteringRect, width: Int, height: Int,
+            x: Float, y: Float, fraction: Float,
+        ): SensorMeteringRect {
+            require(width > 0 && height > 0)
+            val cw = minOf(frame.width, (frame.height.toLong() * width / height).toInt()).coerceAtLeast(2)
+            val ch = minOf(frame.height, (frame.width.toLong() * height / width).toInt()).coerceAtLeast(2)
+            val left = (frame.left + (frame.width - cw) / 2 + 1) and -2
+            val top = (frame.top + (frame.height - ch) / 2 + 1) and -2
+            val right = (frame.right - (frame.width - cw) / 2) and -2
+            val bottom = (frame.bottom - (frame.height - ch) / 2) and -2
+            return tapNormalizedToSensorRect(x, y, false, 0, 0,
+                left, top, right, bottom, left, top, right, bottom,
+                fraction.coerceIn(0.05f, 1f))
+        }
+
         internal fun tapNormalizedToSensorRect(
             tapU: Float,
             tapV: Float,

@@ -73,40 +73,47 @@ STDAPI DllRegisterServer() {
 
   // Register under HKCU (works without admin privileges)
   HKEY hKey = nullptr;
-  LSTATUS status = RegCreateKeyExW(
+  LSTATUS hkcuStatus = RegCreateKeyExW(
       HKEY_CURRENT_USER, subKey.c_str(), 0, nullptr,
       REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, nullptr);
 
-  if (status == ERROR_SUCCESS) {
-    RegSetValueExW(hKey, nullptr, 0, REG_SZ,
+  if (hkcuStatus == ERROR_SUCCESS) {
+    LSTATUS v1 = RegSetValueExW(hKey, nullptr, 0, REG_SZ,
                    reinterpret_cast<const BYTE*>(dllPath.c_str()),
                    static_cast<DWORD>((dllPath.size() + 1) * sizeof(wchar_t)));
 
     const wchar_t threadingModel[] = L"Both";
-    RegSetValueExW(hKey, L"ThreadingModel", 0, REG_SZ,
+    LSTATUS v2 = RegSetValueExW(hKey, L"ThreadingModel", 0, REG_SZ,
                    reinterpret_cast<const BYTE*>(threadingModel),
                    sizeof(threadingModel));
     RegCloseKey(hKey);
+    if (v1 != ERROR_SUCCESS) hkcuStatus = v1;
+    else if (v2 != ERROR_SUCCESS) hkcuStatus = v2;
   }
 
   // Also attempt HKLM if running with administrator privileges
   HKEY hKeyLM = nullptr;
-  status = RegCreateKeyExW(
+  LSTATUS hklmStatus = RegCreateKeyExW(
       HKEY_LOCAL_MACHINE, subKey.c_str(), 0, nullptr,
       REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKeyLM, nullptr);
 
-  if (status == ERROR_SUCCESS) {
-    RegSetValueExW(hKeyLM, nullptr, 0, REG_SZ,
+  if (hklmStatus == ERROR_SUCCESS) {
+    LSTATUS v1 = RegSetValueExW(hKeyLM, nullptr, 0, REG_SZ,
                    reinterpret_cast<const BYTE*>(dllPath.c_str()),
                    static_cast<DWORD>((dllPath.size() + 1) * sizeof(wchar_t)));
 
     const wchar_t threadingModel[] = L"Both";
-    RegSetValueExW(hKeyLM, L"ThreadingModel", 0, REG_SZ,
+    LSTATUS v2 = RegSetValueExW(hKeyLM, L"ThreadingModel", 0, REG_SZ,
                    reinterpret_cast<const BYTE*>(threadingModel),
                    sizeof(threadingModel));
     RegCloseKey(hKeyLM);
+    if (v1 != ERROR_SUCCESS) hklmStatus = v1;
+    else if (v2 != ERROR_SUCCESS) hklmStatus = v2;
   }
 
+  if (hkcuStatus != ERROR_SUCCESS && hklmStatus != ERROR_SUCCESS) {
+    return HRESULT_FROM_WIN32(hklmStatus != ERROR_SUCCESS ? hklmStatus : hkcuStatus);
+  }
   return S_OK;
 }
 
@@ -114,8 +121,11 @@ STDAPI DllUnregisterServer() {
   std::wstring subKey = L"Software\\Classes\\CLSID\\";
   subKey += phonecam::vcam::kClsidVirtualCameraString;
 
-  RegDeleteTreeW(HKEY_CURRENT_USER, subKey.c_str());
-  RegDeleteTreeW(HKEY_LOCAL_MACHINE, subKey.c_str());
-
+  LSTATUS hkcuStatus = RegDeleteTreeW(HKEY_CURRENT_USER, subKey.c_str());
+  LSTATUS hklmStatus = RegDeleteTreeW(HKEY_LOCAL_MACHINE, subKey.c_str());
+  if ((hkcuStatus != ERROR_SUCCESS && hkcuStatus != ERROR_FILE_NOT_FOUND) &&
+      (hklmStatus != ERROR_SUCCESS && hklmStatus != ERROR_FILE_NOT_FOUND)) {
+    return HRESULT_FROM_WIN32(hklmStatus);
+  }
   return S_OK;
 }

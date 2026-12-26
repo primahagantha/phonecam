@@ -197,6 +197,10 @@ class AudioStreamer(
                     AudioFormat.ENCODING_PCM_16BIT,
                 )
             }
+            if (minBuf <= 0) {
+                Log.w(TAG, "AudioRecord.getMinBufferSize failed for both 48kHz and 16kHz (minBuf=$minBuf)")
+                return
+            }
             val recordBufferSize = maxOf(minBuf * 2, 4096)
             val record = AudioRecord(
                 MediaRecorder.AudioSource.MIC,
@@ -231,15 +235,33 @@ class AudioStreamer(
 
             // Buffer pools: reuse pre-allocated ByteArrays and AudioTimestamp to keep the audio hot path zero-alloc.
             val chunkBuffer = ByteArray(CHUNK_SIZE)
-            val packetBuffer = ByteArray(Proto.AUDIO_HEADER_SIZE + CHUNK_SIZE)
+            val sendBuffer = ByteArray(CHUNK_SIZE + 2)
+            val packetBuffer = ByteArray(Proto.AUDIO_HEADER_SIZE + CHUNK_SIZE + 2)
             val audioTimestamp = AudioTimestamp()
             var totalSamplesRead = 0L
             var lastPtsUs = -1L
+            var hasCarryByte = false
+            var carryByte: Byte = 0
 
             while (running.get() && sessionGeneration.get() == generation && connection.isOpen) {
                 val bytesRead = record.read(chunkBuffer, 0, chunkBuffer.size)
                 if (bytesRead > 0) {
-                    val samplesInChunk = bytesRead / BYTES_PER_MONO_16BIT_SAMPLE
+                    val srcOffset = if (hasCarryByte) {
+                        sendBuffer[0] = carryByte
+                        System.arraycopy(chunkBuffer, 0, sendBuffer, 1, bytesRead)
+                        hasCarryByte = false
+                        bytesRead + 1
+                    } else {
+                        System.arraycopy(chunkBuffer, 0, sendBuffer, 0, bytesRead)
+                        bytesRead
+                    }
+                    val alignedBytes = srcOffset and 1.inv()
+                    if (srcOffset > alignedBytes) {
+                        carryByte = sendBuffer[alignedBytes]
+                        hasCarryByte = true
+                    }
+                    if (alignedBytes == 0) continue
+                    val samplesInChunk = alignedBytes / BYTES_PER_MONO_16BIT_SAMPLE
                     val capturePtsUs = computeCapturePtsUs(
                         record = record,
                         audioTimestamp = audioTimestamp,
@@ -255,9 +277,9 @@ class AudioStreamer(
                             flags = AudioFlags.NONE,
                             channels = MONO_CHANNELS,
                             ptsUs = capturePtsUs,
-                            pcmPayload = chunkBuffer,
+                            pcmPayload = sendBuffer,
                             payloadOffset = 0,
-                            payloadLength = bytesRead,
+                            payloadLength = alignedBytes,
                             packetBuffer = packetBuffer,
                             flush = true,
                         )

@@ -1,6 +1,6 @@
-# Contributing to PhoneCam
+# Contributing to CamWisp
 
-Thank you for your interest in contributing to PhoneCam! Whether you are reporting an issue, optimizing media pipelines, improving UI ergonomics, or enhancing documentation, your efforts help make PhoneCam the fastest, most reliable open-source webcam solution.
+Use the CamWisp name for new user-facing text. Keep the phonecam crate names, Android application ID, data paths and update URLs compatible during migration. See [the migration checklist](docs/camwisp-migration.md).
 
 This document outlines our conventions, development workflows, testing requirements, and code standards.
 
@@ -53,7 +53,7 @@ To contribute to both the desktop application and the Android client, ensure you
 
 ## Conventional Commits Specification
 
-PhoneCam strictly enforces the [Conventional Commits](https://www.conventionalcommits.org/) standard. Automated CI systems validate all commit messages and PR titles against this specification.
+CamWisp strictly enforces the [Conventional Commits](https://www.conventionalcommits.org/) standard. Automated CI systems validate all commit messages and PR titles against this specification.
 
 ### Commit Format
 

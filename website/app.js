@@ -1,9 +1,24 @@
 document.addEventListener("DOMContentLoaded", () => {
+  const contents = document.getElementById("guide-contents");
+  if (contents) {
+    const narrow = window.matchMedia("(max-width: 960px)");
+    const update = () => { contents.open = !narrow.matches; };
+    update();
+    narrow.addEventListener("change", update);
+  }
+
   // Mobile navigation drawer
   const menuToggle = document.getElementById("mobile-menu-toggle");
   const mobileDrawer = document.getElementById("mobile-nav-drawer");
 
   if (menuToggle && mobileDrawer) {
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !mobileDrawer.hidden) {
+        mobileDrawer.hidden = true;
+        menuToggle.setAttribute("aria-expanded", "false");
+        menuToggle.focus();
+      }
+    });
     menuToggle.addEventListener("click", () => {
       const expanded = menuToggle.getAttribute("aria-expanded") === "true";
       menuToggle.setAttribute("aria-expanded", String(!expanded));
@@ -18,14 +33,62 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  const scene = document.getElementById("demo-scene");
+  if (scene) {
+    let locked = false;
+    let zoomed = false;
+    let overlay = "";
+    const pointer = document.getElementById("demo-pointer");
+    const halo = document.getElementById("demo-halo");
+    const lock = document.getElementById("demo-lock");
+    const zoom = document.getElementById("demo-zoom");
+    function draw() {
+      const pointing = overlay === "pointer";
+      lock.disabled = zoom.disabled = pointing;
+      pointer.setAttribute("aria-pressed", String(pointing));
+      halo.setAttribute("aria-pressed", String(overlay === "halo"));
+      for (const id of ["demo-tip", "demo-tip-ring"]) {
+        document.getElementById(id).setAttribute("visibility", pointing ? "visible" : "hidden");
+      }
+      document.getElementById("demo-halo-mark").setAttribute("visibility", overlay === "halo" ? "visible" : "hidden");
+      lock.setAttribute("aria-pressed", String(locked));
+      zoom.setAttribute("aria-pressed", String(zoomed));
+      scene.setAttribute("transform", zoomed ? "translate(-44 -18) scale(2)" : "scale(1)");
+      document.getElementById("demo-state").textContent =
+        (locked ? "Framing locked" : "Following presenter") + (zoomed ? " · 2×" : " · 1×") +
+        (pointing ? " · Pointer on, gesture commands paused" : overlay ? " · Halo" : "");
+    }
+    pointer.onclick = () => {
+      overlay = overlay === "pointer" ? "" : "pointer";
+      if (overlay) zoomed = false;
+      draw();
+    };
+    halo.onclick = () => { overlay = overlay === "halo" ? "" : "halo"; draw(); };
+    lock.onclick = () => { locked = !locked; draw(); };
+    zoom.onclick = () => { zoomed = !zoomed; draw(); };
+    document.getElementById("demo-reset").onclick = () => { locked = zoomed = false; overlay = ""; draw(); };
+  }
+
   // Studio Lab tabs
   const tabs = document.querySelectorAll(".lab-tab");
   const panels = document.querySelectorAll(".lab-panel");
 
   if (tabs.length && panels.length) {
-    tabs.forEach((tab) => {
+    tabs.forEach((tab, index) => {
+      tab.tabIndex = index === 0 ? 0 : -1;
+      tab.addEventListener("keydown", (event) => {
+        const move = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: tabs.length - 1 }[event.key];
+        if (move === undefined) return;
+        event.preventDefault();
+        const next = tabs[(move + tabs.length) % tabs.length];
+        next.focus();
+        next.click();
+      });
       tab.addEventListener("click", () => {
-        tabs.forEach((t) => t.setAttribute("aria-selected", "false"));
+        tabs.forEach((t) => {
+          t.setAttribute("aria-selected", "false");
+          t.tabIndex = t === tab ? 0 : -1;
+        });
         panels.forEach((p) => (p.hidden = true));
 
         tab.setAttribute("aria-selected", "true");
@@ -63,15 +126,15 @@ document.addEventListener("DOMContentLoaded", () => {
     if (detectedOS === "android") {
       heroIcon.innerHTML = OS_ICONS.android;
       heroLabel.textContent = "Download APK (Android)";
-      heroBtn.href = "https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam.apk";
+      heroBtn.href = document.getElementById("dl-android-apk").href;
     } else if (detectedOS === "linux") {
       heroIcon.innerHTML = OS_ICONS.linux;
       heroLabel.textContent = "Download for Linux";
-      heroBtn.href = "https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-v1.6.4-linux-x64.tar.gz";
+      heroBtn.href = document.getElementById("dl-linux-tar").href;
     } else {
       heroIcon.innerHTML = OS_ICONS.windows;
       heroLabel.textContent = "Download for Windows";
-      heroBtn.href = "https://github.com/primahagantha/phonecam/releases/download/v1.6.4/PhoneCam-Setup-1.6.4.exe";
+      heroBtn.href = document.getElementById("dl-win-exe").href;
     }
   }
 
@@ -93,7 +156,27 @@ document.addEventListener("DOMContentLoaded", () => {
       dlMenu.hidden = expanded;
     });
 
-    dlMenu.querySelectorAll("a").forEach((link) => {
+    const choices = [...dlMenu.querySelectorAll("a")];
+    dlSplit.addEventListener("keydown", (event) => {
+      if (event.target !== dlToggle && !dlMenu.contains(event.target)) return;
+      const index = choices.indexOf(event.target);
+      let next;
+      switch (event.key) {
+        case "ArrowDown": next = (index + 1) % choices.length; break;
+        case "ArrowUp": next = index <= 0 ? choices.length - 1 : index - 1; break;
+        case "Home": next = 0; break;
+        case "End": next = choices.length - 1; break;
+        default: return;
+      }
+      event.preventDefault();
+      dlToggle.setAttribute("aria-expanded", "true");
+      dlMenu.hidden = false;
+      choices[next].focus();
+    });
+    dlSplit.addEventListener("focusout", (event) => {
+      if (event.relatedTarget && !dlSplit.contains(event.relatedTarget)) closeMenu();
+    });
+    choices.forEach((link) => {
       link.addEventListener("click", () => closeMenu());
     });
 
@@ -108,61 +191,4 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
   }
-
-  // Fetch latest GitHub release version & direct Windows installer URL (graceful fallback to v1.6.4)
-  fetch("https://api.github.com/repos/primahagantha/phonecam/releases/latest")
-    .then((res) => (res.ok ? res.json() : null))
-    .then((data) => {
-      if (!data) return;
-      if (data.tag_name) {
-        const navBadge = document.getElementById("nav-version-text");
-        const dlVersion = document.getElementById("download-version-text");
-        if (navBadge) navBadge.textContent = data.tag_name;
-        if (dlVersion) dlVersion.textContent = data.tag_name;
-      }
-      if (Array.isArray(data.assets)) {
-        const setHref = (id, predicate) => {
-          const el = document.getElementById(id);
-          const asset = data.assets.find(predicate);
-          if (el && asset && asset.browser_download_url) {
-            el.href = asset.browser_download_url;
-          }
-        };
-        if (detectedOS === "android") {
-          setHref("hero-download-btn", (a) => a.name === "PhoneCam.apk" || a.name === "PhoneCam-universal.apk");
-        } else if (detectedOS === "linux") {
-          setHref("hero-download-btn", (a) => a.name && a.name.endsWith(".tar.gz"));
-        } else {
-          setHref("hero-download-btn", (a) => a.name && a.name.endsWith(".exe"));
-        }
-        setHref("dl-win-exe", (a) => a.name && a.name.endsWith(".exe"));
-        setHref("dl-win-zip", (a) => a.name && a.name.endsWith("windows-x64.zip"));
-        setHref("dl-android-apk", (a) => a.name === "PhoneCam.apk" || a.name === "PhoneCam-universal.apk");
-        setHref("dl-android-arm64", (a) => a.name === "PhoneCam-arm64-v8a.apk");
-        setHref("dl-android-armv7", (a) => a.name === "PhoneCam-armeabi-v7a.apk");
-        setHref("dl-android-x86_64", (a) => a.name === "PhoneCam-x86_64.apk");
-        setHref("dl-linux-tar", (a) => a.name && a.name.endsWith(".tar.gz"));
-        setHref("dl-sha256", (a) => a.name === "SHA256SUMS.txt");
-
-        setHref("menu-win-exe", (a) => a.name && a.name.endsWith(".exe"));
-        setHref("menu-win-zip", (a) => a.name && a.name.endsWith("windows-x64.zip"));
-        setHref("menu-android-universal", (a) => a.name === "PhoneCam.apk" || a.name === "PhoneCam-universal.apk");
-        setHref("menu-android-arm64", (a) => a.name === "PhoneCam-arm64-v8a.apk");
-        setHref("menu-android-armv7", (a) => a.name === "PhoneCam-armeabi-v7a.apk");
-        setHref("menu-android-x86_64", (a) => a.name === "PhoneCam-x86_64.apk");
-        setHref("menu-linux-tar", (a) => a.name && a.name.endsWith(".tar.gz"));
-        setHref("menu-sha256", (a) => a.name === "SHA256SUMS.txt");
-
-        setHref("quick-win-exe", (a) => a.name && a.name.endsWith(".exe"));
-        setHref("quick-win-zip", (a) => a.name && a.name.endsWith("windows-x64.zip"));
-        setHref("quick-android-apk", (a) => a.name === "PhoneCam.apk" || a.name === "PhoneCam-universal.apk");
-        setHref("quick-android-arm64", (a) => a.name === "PhoneCam-arm64-v8a.apk");
-        setHref("quick-android-armv7", (a) => a.name === "PhoneCam-armeabi-v7a.apk");
-        setHref("quick-android-x86_64", (a) => a.name === "PhoneCam-x86_64.apk");
-        setHref("quick-linux-tar", (a) => a.name && a.name.endsWith(".tar.gz"));
-      }
-    })
-    .catch(() => {
-      // Offline or rate-limited; keep static v1.6.4 fallback
-    });
 });

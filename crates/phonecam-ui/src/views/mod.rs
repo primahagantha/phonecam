@@ -944,8 +944,8 @@ impl Render for AppView {
 /// The window title, which names the phone so a screenshot is self-describing.
 pub fn window_title(state: &AppState) -> String {
     match state.device_name() {
-        Some(name) => format!("PhoneCam - {name}"),
-        None => "PhoneCam".to_string(),
+        Some(name) => format!("CamWisp - {name}"),
+        None => "CamWisp".to_string(),
     }
 }
 
@@ -955,7 +955,7 @@ mod tests {
 
     #[test]
     fn the_title_names_the_phone_when_there_is_one() {
-        assert_eq!(window_title(&AppState::default()), "PhoneCam");
+        assert_eq!(window_title(&AppState::default()), "CamWisp");
     }
 
     #[test]

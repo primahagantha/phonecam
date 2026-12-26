@@ -219,8 +219,13 @@ impl Default for GestureResult {
 /// Lightweight snapshot of the latest async vision outputs consumed by the 60 FPS render/publish loop.
 #[derive(Debug, Clone)]
 pub struct VisionSnapshot {
+    pub submitted: Option<Instant>,
+    pub source_size: (u32, u32),
     /// Primary detected face in upright frame coordinates `[0.0, 1.0]`.
     pub face: Option<FaceRect>,
+    /// Current single subject, never the group union or a held YuNet box.
+    pub focus_face: Option<FaceRect>,
+    pub pointer: Option<(f32, f32)>,
     /// Latest `256×144` person segmentation alpha matte (present only when `selfie_segmenter.onnx`
     /// is loaded and `want_matte` was requested).
     pub matte: Option<SegmentationMatte>,
@@ -262,18 +267,35 @@ pub struct VisionSnapshot {
     pub landmarks: Option<FaceLandmarks5>,
     /// Calibrated prototype counts for CoreThree `[OpenPalm, PeaceV, ShakaCall]`.
     pub prototype_counts: [u16; 3],
+    pub calibration_samples: u8,
+    pub keypoint_gestures: bool,
     /// Total calibrated personal gesture prototypes across all poses.
     pub prototype_total: u16,
     /// Monotonic counter bumped whenever the personal prototype bank changes.
     pub prototype_generation: u64,
+    /// Last completed write (generation, success). Loaded profiles are never re-saved.
+    pub profile_write: Option<(u64, bool)>,
     /// Currently calibrating gesture pose (`None` when idle).
     pub calibrating_gesture: Option<HandGesture>,
+}
+
+impl VisionSnapshot {
+    pub fn usable_for_controls(&self, size: (u32, u32), rotation: u32) -> bool {
+        self.frame_seq != 0
+            && self.source_size == size
+            && self.source_rotation_deg == rotation
+            && self
+                .submitted
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250))
+    }
 }
 
 impl Default for VisionSnapshot {
     fn default() -> Self {
         Self {
             face: None,
+            focus_face: None,
+            pointer: None,
             matte: None,
             gesture: None,
             active_candidate: None,
@@ -287,13 +309,18 @@ impl Default for VisionSnapshot {
             source_rotation_deg: 0,
             generation: 0,
             transform_generation: 0,
+            submitted: None,
+            source_size: (0, 0),
             observed_at_us: 0,
             last_inference_us: 0,
             active_compute_mode: VisionComputeMode::CpuOnly,
             landmarks: None,
             prototype_counts: [0, 0, 0],
+            keypoint_gestures: false,
             prototype_total: 0,
             prototype_generation: 0,
+            profile_write: None,
+            calibration_samples: 0,
             calibrating_gesture: None,
         }
     }
@@ -751,7 +778,7 @@ impl YunetModel {
         height: usize,
         prev_face: Option<FaceRect>,
         group_framing: bool,
-    ) -> Option<(FaceRect, Option<FaceLandmarks5>)> {
+    ) -> Option<(FaceRect, FaceRect, Option<FaceLandmarks5>)> {
         if width == 0 || height == 0 || bgra.len() < width * height * 4 {
             return None;
         }
@@ -918,7 +945,7 @@ impl YunetModel {
             })
             .and_then(|c| c.landmarks);
         let framed = keep_group_union_if_enabled(&self.rects_scratch, prev_face, group_framing)?;
-        Some((framed, landmarks))
+        Some((framed, primary, landmarks))
     }
 }
 
@@ -1162,6 +1189,9 @@ pub(crate) fn select_primary_face(
 ) -> Option<FaceRect> {
     let mut best: Option<(FaceRect, f32)> = None;
     for &f in faces {
+        if !f.confidence.is_finite() || !(f.width > 0.0 && f.height > 0.0) {
+            continue;
+        }
         let area = (f.width * f.height).clamp(0.0, 1.0);
         let size_bonus = (area * 2.5).min(0.25);
         let temporal_bonus = if let Some(prev) = prev_face {
@@ -1170,7 +1200,13 @@ pub(crate) fn select_primary_face(
             let dy = f.center_y - prev.center_y;
             let dist = (dx * dx + dy * dy).sqrt();
             let prox = (1.0 - (dist / 0.25).min(1.0)) * 0.15;
-            iou * 0.20 + prox
+            iou * 0.20
+                + prox
+                + if iou >= 0.45 && f.confidence >= 0.70 {
+                    0.22
+                } else {
+                    0.0
+                }
         } else {
             0.0
         };
@@ -2153,6 +2189,156 @@ impl HandPoseModel {
     }
 }
 
+// This gesture is deliberately scoped to practice. It cannot change camera settings.
+fn closed_fist(hands: &[HandKeypoints]) -> bool {
+    let [h] = hands else {
+        return false;
+    };
+    let p = &h.lm_img_norm;
+    if !(0.8..=1.0).contains(&h.confidence)
+        || !(0.1..=10.).contains(&h.img_aspect)
+        || !p.iter().flatten().all(|v| (0.0..=1.).contains(v))
+    {
+        return false;
+    }
+    let dist = |i: usize, j: usize| ((p[i][0] - p[j][0]) * h.img_aspect).hypot(p[i][1] - p[j][1]);
+    let palm = dist(0, 9);
+    palm >= 0.035
+        && dist(4, 9) < 0.85 * palm
+        && [8, 12, 16, 20].into_iter().all(|i| {
+            dist(i, 0) < 1.1 * palm
+                && dist(i, 0) + 0.1 * palm < dist(i - 2, 0)
+                && dist(i, i - 3) < 0.7 * palm
+        })
+}
+
+#[derive(Default)]
+struct CancelHold(Option<(Instant, Instant)>);
+impl CancelHold {
+    fn observe(&mut self, at: Instant, fist: bool) -> bool {
+        if !fist {
+            self.0 = None;
+            return false;
+        }
+        let start = match self.0 {
+            Some((start, prev))
+                if at > prev && at.duration_since(prev) <= Duration::from_millis(200) =>
+            {
+                start
+            }
+            _ => at,
+        };
+        self.0 = Some((start, at));
+        at.duration_since(start) >= Duration::from_millis(500)
+    }
+}
+
+#[test]
+fn fist_cancel_requires_continuous_single_hand() {
+    let mut hand = HandKeypoints {
+        lm_img_norm: [[0.5, 0.6]; 21],
+        lm_world: [[0.; 3]; 21],
+        lm_crop: [[0.; 3]; 21],
+        confidence: 0.9,
+        handedness: 0.5,
+        img_aspect: 1.,
+    };
+    hand.lm_img_norm[0] = [0.5, 0.8];
+    for i in [6, 10, 14, 18] {
+        hand.lm_img_norm[i] = [0.5, 0.54];
+    }
+    assert!(closed_fist(&[hand]));
+    assert!(!closed_fist(&[hand, hand]));
+    hand.lm_img_norm[8] = [0.5, 0.3];
+    assert!(!closed_fist(&[hand]));
+    let mut hold = CancelHold::default();
+    let t = Instant::now();
+    for ms in [0, 100, 200, 600, 700, 800, 900, 1000] {
+        assert!(!hold.observe(t + Duration::from_millis(ms), true));
+    }
+    assert!(hold.observe(t + Duration::from_millis(1100), true));
+    assert!(!hold.observe(t + Duration::from_millis(1200), false));
+}
+
+// Require one extended index finger and three folded fingers. Never infer a
+// pointer location from a silhouette or choose between competing hands.
+fn pointing_tip(hands: &[HandKeypoints]) -> Option<(f32, f32)> {
+    let [hand] = hands else {
+        return None;
+    };
+    if !(0.75..=1.).contains(&hand.confidence) || !(0.1..=10.).contains(&hand.img_aspect) {
+        return None;
+    }
+    let p = &hand.lm_img_norm;
+    if !p.iter().flatten().all(|v| (0.0..=1.).contains(v)) {
+        return None;
+    }
+    let dist =
+        |i: usize, j: usize| ((p[i][0] - p[j][0]) * hand.img_aspect).hypot(p[i][1] - p[j][1]);
+    let palm = dist(0, 9);
+    if palm < 0.035
+        || dist(8, 0) < 1.45 * palm
+        || dist(8, 0) < dist(6, 0) + 0.25 * palm
+        || dist(5, 8) < 0.85 * (dist(5, 6) + dist(6, 7) + dist(7, 8))
+        || [12, 16, 20]
+            .into_iter()
+            .any(|i| dist(i, 0) > dist(i - 2, 0) + 0.10 * palm)
+    {
+        return None;
+    }
+    Some((p[8][0], p[8][1]))
+}
+
+#[test]
+fn pointer_requires_one_confident_index() {
+    let mut hand = HandKeypoints {
+        lm_img_norm: [[0.5, 0.6]; 21],
+        lm_world: [[0.; 3]; 21],
+        lm_crop: [[0.; 3]; 21],
+        confidence: 0.9,
+        handedness: 0.5,
+        img_aspect: 1.,
+    };
+    hand.lm_img_norm[0] = [0.5, 0.8];
+    for i in 5..=8 {
+        hand.lm_img_norm[i] = [0.5, 0.6 - (i - 5) as f32 * 0.1];
+    }
+    assert!(pointing_tip(&[hand]).is_some());
+    assert!(pointing_tip(&[hand, hand]).is_none());
+    hand.lm_img_norm[12] = [0.5, 0.3];
+    assert!(pointing_tip(&[hand]).is_none());
+    hand.lm_img_norm[12] = [0.5, 0.6];
+    hand.confidence = 0.2;
+    assert!(pointing_tip(&[hand]).is_none());
+}
+
+fn align_palms(cur: &mut [HandKeypoints], prev: &[HandKeypoints]) -> bool {
+    fn cost(a: &HandKeypoints, b: &HandKeypoints) -> f32 {
+        let [x, y] = a.lm_img_norm[9];
+        let [u, v] = b.lm_img_norm[9];
+        (x - u).hypot(y - v)
+            + if (a.handedness - b.handedness).abs() > 0.75 {
+                0.2
+            } else {
+                0.0
+            }
+    }
+    if cur.len() != prev.len() || cur.len() > 2 {
+        return false;
+    }
+    if cur.len() == 2 {
+        let straight = cost(&cur[0], &prev[0]) + cost(&cur[1], &prev[1]);
+        let swapped = cost(&cur[1], &prev[0]) + cost(&cur[0], &prev[1]);
+        if (straight - swapped).abs() < 0.04 {
+            return false;
+        }
+        if swapped < straight {
+            cur.swap(0, 1);
+        }
+    }
+    cur.iter().zip(prev).all(|(a, b)| cost(a, b) <= 0.15)
+}
+
 fn palm_from_keypoints(kp: &HandKeypoints, width: usize, height: usize) -> PalmDetection {
     const PALM_IDS: [usize; 7] = [0, 1, 2, 5, 9, 13, 17];
     let w = width as f32;
@@ -2237,6 +2423,7 @@ pub struct LocalVisionEngine {
     fallback_face: FaceDetector,
     gesture: GestureDetector,
     last_face: Option<FaceRect>,
+    primary: Option<FaceRect>,
     last_landmarks: Option<FaceLandmarks5>,
     frames_without_face: usize,
     tracked_palms: Vec<PalmDetection>,
@@ -2285,6 +2472,7 @@ impl LocalVisionEngine {
             fallback_face: FaceDetector::new(),
             gesture: GestureDetector::with_mode(config.gesture_mode),
             last_face: None,
+            primary: None,
             last_landmarks: None,
             frames_without_face: 100,
             tracked_palms: Vec::with_capacity(2),
@@ -2562,6 +2750,9 @@ impl LocalVisionEngine {
 
     /// Resets temporal tracking, face hold state, landmarks, and gesture debouncers.
     pub fn reset(&mut self) {
+        self.prev_hand_kps.clear();
+        self.hand_kp_scratch.clear();
+        self.primary = None;
         self.fallback_face.reset();
         self.gesture.reset();
         self.last_face = None;
@@ -2583,12 +2774,18 @@ impl LocalVisionEngine {
                 if jump > 0.28 {
                     curr
                 } else {
-                    const ALPHA: f32 = 0.65;
+                    // Dampen subpixel drift but follow fast head motion with little lag.
+                    let motion = curr
+                        .iter()
+                        .zip(prev)
+                        .map(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1))
+                        .fold(0.0_f32, f32::max);
+                    let alpha = (0.32 + 12.0 * motion).min(0.93);
                     let mut out = [(0.0f32, 0.0f32); 5];
                     for k in 0..5 {
                         out[k] = (
-                            prev[k].0 + (curr[k].0 - prev[k].0) * ALPHA,
-                            prev[k].1 + (curr[k].1 - prev[k].1) * ALPHA,
+                            prev[k].0 + (curr[k].0 - prev[k].0) * alpha,
+                            prev[k].1 + (curr[k].1 - prev[k].1) * alpha,
                         );
                     }
                     out
@@ -2614,10 +2811,11 @@ impl LocalVisionEngine {
                 upright_bgra,
                 width,
                 height,
-                self.last_face,
+                self.primary,
                 self.config.group_framing,
             );
-            if let Some((f, raw_lm)) = detected {
+            if let Some((f, primary, raw_lm)) = detected {
+                self.primary = Some(primary);
                 self.frames_without_face = 0;
                 self.last_face = Some(f);
                 let lm = self.smooth_landmarks(raw_lm);
@@ -2638,6 +2836,7 @@ impl LocalVisionEngine {
                     return (Some(prev), lm);
                 }
             }
+            self.primary = None;
             self.last_face = None;
             self.last_landmarks = None;
             return (None, None);
@@ -2699,16 +2898,20 @@ impl LocalVisionEngine {
                 &self.rotated_scratch[..active],
                 uw,
                 uh,
-                self.last_face,
+                self.primary,
                 self.config.group_framing,
             );
-            if let Some((f, raw_lm)) = detected {
+            if let Some((f, primary, raw_lm)) = detected {
+                self.primary = Some(primary);
                 self.frames_without_face = 0;
                 self.last_face = Some(f);
                 self.smooth_landmarks(raw_lm);
                 return Some(f);
             }
             self.frames_without_face += 1;
+            if self.frames_without_face > 2 {
+                self.last_landmarks = None;
+            }
             if self.frames_without_face <= 4 {
                 if let Some(mut prev) = self.last_face {
                     prev.confidence *= 0.85;
@@ -2716,6 +2919,7 @@ impl LocalVisionEngine {
                     return Some(prev);
                 }
             }
+            self.primary = None;
             self.last_face = None;
             self.last_landmarks = None;
             return None;
@@ -2813,6 +3017,11 @@ impl LocalVisionEngine {
                 self.palm_refresh_countdown = 0;
             }
 
+            // Detector order is unstable on palm refresh. Match before filtering.
+            if !align_palms(&mut self.hand_kp_scratch, &self.prev_hand_kps) {
+                self.prev_hand_kps.clear();
+                self.gesture.interrupt_hold();
+            }
             // Lightly smooth 21 hand keypoints with EMA (alpha = 0.65) to kill frame-to-frame
             // jitter and stabilize 500 ms holds before MLP classification.
             if !self.hand_kp_scratch.is_empty()
@@ -2890,6 +3099,8 @@ impl LocalVisionEngine {
 /* ------------------------------------------------------------------ */
 
 struct MailboxSlot {
+    submitted: Instant,
+    source_size: (u32, u32),
     bgra: Vec<u8>,
     width: usize,
     height: usize,
@@ -2903,6 +3114,8 @@ struct MailboxSlot {
 impl MailboxSlot {
     fn new() -> Self {
         Self {
+            submitted: Instant::now(),
+            source_size: (0, 0),
             bgra: vec![0u8; MAILBOX_MAX_BYTES],
             width: 0,
             height: 0,
@@ -2922,6 +3135,7 @@ struct SharedMailbox {
     generation: u64,
     transform_generation: u64,
     last_submitted_rotation: u32,
+    last_source_size: (u32, u32),
     gesture_mode_override: Option<GestureMode>,
     compute_mode_override: Option<VisionComputeMode>,
     max_fps_override: Option<u32>,
@@ -2929,6 +3143,7 @@ struct SharedMailbox {
     prototype_bank_override: Option<GesturePrototypeBank>,
     clear_prototypes_for: Option<Option<HandGesture>>,
     calibrate_request: Option<(HandGesture, u8)>,
+    cancel_practice: bool,
 }
 
 struct SharedState {
@@ -2972,6 +3187,12 @@ impl AsyncVisionPipeline {
     /// Spawns the dedicated `phonecam-vision` background thread and pre-allocates the
     /// triple-buffered `320×180` upright mailbox.
     pub fn spawn(config: VisionConfig) -> Self {
+        Self::spawn_with_profile_writer(config, None)
+    }
+
+    /// Persistence runs only after committing or clearing a bank on the worker,
+    /// outside the mailbox, snapshot and bank locks.
+    pub fn spawn_with_profile_writer(config: VisionConfig, writer: Option<ProfileWriter>) -> Self {
         let initial_compute_mode = config.compute_mode;
         let shared = Arc::new(SharedState {
             producer_slot: Mutex::new(MailboxSlot::new()),
@@ -2982,6 +3203,7 @@ impl AsyncVisionPipeline {
                 generation: 1,
                 transform_generation: 1,
                 last_submitted_rotation: 0,
+                last_source_size: (0, 0),
                 gesture_mode_override: None,
                 compute_mode_override: None,
                 max_fps_override: None,
@@ -2989,6 +3211,7 @@ impl AsyncVisionPipeline {
                 prototype_bank_override: None,
                 clear_prototypes_for: None,
                 calibrate_request: None,
+                cancel_practice: false,
             }),
             wake: Condvar::new(),
             snapshot: Mutex::new(VisionSnapshot {
@@ -3006,7 +3229,7 @@ impl AsyncVisionPipeline {
         let worker = std::thread::Builder::new()
             .name("phonecam-vision".to_string())
             .spawn(move || {
-                vision_worker_loop(thread_shared, config);
+                vision_worker_loop(thread_shared, config, writer);
             })
             .ok();
 
@@ -3036,6 +3259,8 @@ impl AsyncVisionPipeline {
             return false;
         };
 
+        prod.submitted = Instant::now();
+        prod.source_size = (width, height);
         let Some((dw, dh)) = downscale_upright_bgra(
             bgra,
             width as usize,
@@ -3059,7 +3284,10 @@ impl AsyncVisionPipeline {
             if mb.shutdown {
                 return false;
             }
-            if prod.rotation_deg != mb.last_submitted_rotation {
+            if prod.rotation_deg != mb.last_submitted_rotation
+                || prod.source_size != mb.last_source_size
+            {
+                mb.last_source_size = prod.source_size;
                 mb.last_submitted_rotation = prod.rotation_deg;
                 mb.transform_generation = mb.transform_generation.wrapping_add(1);
             }
@@ -3069,6 +3297,12 @@ impl AsyncVisionPipeline {
         } else {
             false
         }
+    }
+
+    pub fn is_current(&self, snap: &VisionSnapshot) -> bool {
+        self.shared.mailbox.try_lock().is_ok_and(|mb| {
+            mb.generation == snap.generation && mb.transform_generation == snap.transform_generation
+        })
     }
 
     /// Returns the latest snapshot of async vision results (`face`, `matte`, `gesture`, and
@@ -3171,11 +3405,27 @@ impl AsyncVisionPipeline {
             return;
         }
         let target_samples = samples.clamp(1, 8);
-        if let Ok(mut snap) = self.shared.snapshot.lock() {
-            snap.calibrating_gesture = Some(gesture);
-        }
         if let Ok(mut mb) = self.shared.mailbox.lock() {
+            if let Ok(mut snap) = self.shared.snapshot.lock() {
+                snap.gesture = None;
+                snap.calibration_samples = 0;
+                snap.calibrating_gesture = Some(gesture);
+            }
             mb.calibrate_request = Some((gesture, target_samples));
+            self.shared.wake.notify_one();
+        }
+    }
+
+    pub fn cancel_practice(&self) {
+        if let Ok(mut mb) = self.shared.mailbox.lock() {
+            mb.cancel_practice = true;
+            mb.calibrate_request = None;
+            mb.generation = mb.generation.wrapping_add(1);
+            if let Ok(mut snap) = self.shared.snapshot.lock() {
+                snap.calibrating_gesture = None;
+                snap.calibration_samples = 0;
+                snap.gesture = None;
+            }
             self.shared.wake.notify_one();
         }
     }
@@ -3203,11 +3453,14 @@ impl AsyncVisionPipeline {
         };
         if let Ok(mut snap) = self.shared.snapshot.lock() {
             snap.face = None;
+            snap.focus_face = None;
+            snap.pointer = None;
             snap.landmarks = None;
             snap.matte = None;
             snap.gesture = None;
             snap.active_candidate = None;
             snap.hold_progress = 0.0;
+            snap.calibration_samples = 0;
             snap.calibrating_gesture = None;
             snap.generation = next_gen;
         }
@@ -3226,7 +3479,21 @@ impl Drop for AsyncVisionPipeline {
     }
 }
 
-fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
+pub type ProfileWriter = fn(&GesturePrototypeBank) -> std::io::Result<()>;
+
+fn vision_worker_loop(
+    shared: Arc<SharedState>,
+    config: VisionConfig,
+    writer: Option<ProfileWriter>,
+) {
+    let persist = |bank: &GesturePrototypeBank, generation: u64| {
+        if let Some(write) = writer {
+            let ok = write(bank).is_ok();
+            if let Ok(mut snap) = shared.snapshot.lock() {
+                snap.profile_write = Some((generation, ok));
+            }
+        }
+    };
     let mut engine = LocalVisionEngine::new(&config);
     let backend = engine.backend_status();
     let has_face = engine.has_face_model();
@@ -3266,6 +3533,11 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
     let mut last_process = Instant::now();
     let mut frame_seq = 0u64;
     let mut prototype_generation = 0u64;
+    let mut staged = GesturePrototypeBank::default();
+    let mut last_sample = None;
+    let mut sample_goal = 0u8;
+    let mut cancel_hold = CancelHold::default();
+    let mut last_transform = None;
     let mut calibration_state: Option<(HandGesture, u8, u8)> = None;
 
     loop {
@@ -3283,6 +3555,7 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
                 && mb.group_framing_override.is_none()
                 && mb.prototype_bank_override.is_none()
                 && mb.clear_prototypes_for.is_none()
+                && !mb.cancel_practice
                 && mb.calibrate_request.is_none()
             {
                 match shared.wake.wait(mb) {
@@ -3301,6 +3574,7 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
             std::thread::sleep(min_interval - elapsed);
         }
 
+        let mut cleared = false;
         let (have_frame, active_generation, active_transform_gen) = {
             let Ok(mut mb) = shared.mailbox.lock() else {
                 break;
@@ -3327,6 +3601,7 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
                 bank_dirty = true;
             }
             if let Some(clear_target) = mb.clear_prototypes_for.take() {
+                cleared = true;
                 match clear_target {
                     Some(g) => engine.clear_gesture_prototypes(g),
                     None => engine.clear_prototypes(),
@@ -3334,13 +3609,24 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
                 calibration_state = None;
                 bank_dirty = true;
             }
+            if mb.cancel_practice {
+                mb.cancel_practice = false;
+                calibration_state = None;
+                engine.gesture.require_release();
+            }
             if let Some((g, count)) = mb.calibrate_request.take() {
-                calibration_state = Some((g, count, 45));
+                staged = engine.prototype_bank().clone();
+                staged.entries.reserve(count as usize);
+                staged.kp_entries.reserve(count as usize);
+                last_sample = None;
+                sample_goal = count;
+                cancel_hold = CancelHold::default();
+                calibration_state = Some((g, count, 100));
             }
             if bank_dirty {
                 prototype_generation = prototype_generation.wrapping_add(1);
                 let cloned = engine.prototype_bank().clone();
-                let counts = cloned.core_three_counts();
+                let counts = cloned.active_counts(engine.has_hand_models());
                 let total = cloned.total_count().min(u16::MAX as usize) as u16;
                 if let Ok(mut ab) = shared.active_bank.lock() {
                     *ab = cloned;
@@ -3367,10 +3653,20 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
             }
         };
 
+        if cleared {
+            persist(engine.prototype_bank(), prototype_generation);
+        }
         if !have_frame {
             continue;
         }
 
+        if last_transform
+            .replace(active_transform_gen)
+            .is_some_and(|last| last != active_transform_gen)
+        {
+            engine.reset();
+            calibration_state = None;
+        }
         let proc_now = Instant::now();
         let dt_ms = proc_now
             .saturating_duration_since(last_process)
@@ -3389,29 +3685,6 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
         } else {
             (None, None)
         };
-
-        if let Some((cal_g, mut remaining, mut attempts_left)) = calibration_state {
-            if engine.capture_prototype_from_upright(
-                cal_g,
-                frame_slice,
-                consumer.width,
-                consumer.height,
-                face,
-            ) {
-                remaining = remaining.saturating_sub(1);
-                prototype_generation = prototype_generation.wrapping_add(1);
-                let cloned = engine.prototype_bank().clone();
-                if let Ok(mut ab) = shared.active_bank.lock() {
-                    *ab = cloned;
-                }
-            }
-            attempts_left = attempts_left.saturating_sub(1);
-            calibration_state = if remaining > 0 && attempts_left > 0 {
-                Some((cal_g, remaining, attempts_left))
-            } else {
-                None
-            };
-        }
 
         // Lazy per-model: asking for a matte is the segmenter's first-need
         // trigger (`segment_person_upright` builds the session on demand).
@@ -3450,7 +3723,8 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
             None
         };
 
-        let (gesture, active_candidate, hold_progress) = if consumer.want_gesture {
+        let training = calibration_state.is_some();
+        let (gesture, active_candidate, hold_progress) = if consumer.want_gesture || training {
             let res = engine.detect_gesture_upright_with_landmarks(
                 frame_slice,
                 consumer.width,
@@ -3466,6 +3740,51 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
             )
         } else {
             (None, None, 0.0)
+        };
+
+        let fist = training
+            && engine.has_hand_models()
+            && consumer.submitted.elapsed() < Duration::from_millis(250)
+            && closed_fist(&engine.hand_kp_scratch);
+        if cancel_hold.observe(consumer.submitted, fist) {
+            calibration_state = None;
+        }
+        let mut commit_training = false;
+        if let Some((cal_g, mut remaining, mut attempts_left)) = calibration_state {
+            let eligible = last_sample.is_none_or(|t| {
+                consumer.submitted.saturating_duration_since(t) >= Duration::from_millis(160)
+            }) && consumer.submitted.elapsed() < Duration::from_millis(250);
+            if eligible && !fist {
+                // Only the staging bank is modified until the final, current sample.
+                engine.gesture.swap_bank(&mut staged);
+                let captured = if engine.has_hand_models() {
+                    engine.gesture.capture_hand(cal_g, &engine.hand_kp_scratch)
+                } else {
+                    engine.capture_prototype_from_upright(
+                        cal_g,
+                        frame_slice,
+                        consumer.width,
+                        consumer.height,
+                        face,
+                    )
+                };
+                engine.gesture.swap_bank(&mut staged);
+                if captured {
+                    last_sample = Some(consumer.submitted);
+                    remaining = remaining.saturating_sub(1);
+                }
+            }
+            attempts_left = attempts_left.saturating_sub(1);
+            commit_training = remaining == 0;
+            calibration_state =
+                (remaining > 0 && attempts_left > 0).then_some((cal_g, remaining, attempts_left));
+        }
+
+        let (gesture, active_candidate, hold_progress) = if training {
+            engine.gesture.require_release();
+            (None, None, 0.0)
+        } else {
+            (gesture, active_candidate, hold_progress)
         };
 
         frame_seq = frame_seq.wrapping_add(1);
@@ -3486,15 +3805,26 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
             .store(engine_has_seg, Ordering::Release);
 
         // Discard stale results if reset or generation changed while inference was in flight.
-        let stale_cycle = shared
-            .mailbox
-            .lock()
-            .map(|mb| mb.reset_requested || mb.generation != active_generation)
-            .unwrap_or(true);
-        if stale_cycle {
+        // Serialize the last training sample with cancel/reset. The producer uses try_lock.
+        let Ok(mailbox) = shared.mailbox.lock() else {
+            break;
+        };
+        if mailbox.reset_requested
+            || mailbox.calibrate_request.is_some()
+            || mailbox.clear_prototypes_for.is_some()
+            || mailbox.transform_generation != active_transform_gen
+            || mailbox.generation != active_generation
+        {
             continue;
         }
-
+        let training_guard = training.then_some(mailbox);
+        if commit_training {
+            engine.gesture.swap_bank(&mut staged);
+            prototype_generation = prototype_generation.wrapping_add(1);
+            if let Ok(mut active) = shared.active_bank.lock() {
+                active.clone_from(engine.prototype_bank());
+            }
+        }
         let completed_at = Instant::now();
         let observed_at_us = completed_at
             .saturating_duration_since(started_at)
@@ -3507,8 +3837,26 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
             snap.has_face_model = engine_has_face;
             snap.has_segmentation_model = engine_has_seg;
             snap.portrait_bokeh_status = engine.portrait_bokeh_status_label();
+            snap.pointer = if consumer.want_gesture && !training && engine.has_hand_models() {
+                pointing_tip(&engine.hand_kp_scratch)
+            } else {
+                None
+            };
+            snap.focus_face = if !consumer.want_face {
+                None
+            } else if engine.yunet.is_some() {
+                engine.primary.filter(|_| engine.frames_without_face == 0)
+            } else if engine.config.group_framing
+                || engine.fallback_face.frames_since_detection != 0
+            {
+                None
+            } else {
+                face
+            };
             snap.face = if consumer.want_face { face } else { None };
             snap.landmarks = if consumer.want_face { landmarks } else { None };
+            snap.submitted = Some(consumer.submitted);
+            snap.source_size = consumer.source_size;
             snap.matte = matte;
             snap.gesture = gesture;
             snap.active_candidate = active_candidate;
@@ -3521,16 +3869,69 @@ fn vision_worker_loop(shared: Arc<SharedState>, config: VisionConfig) {
             snap.last_inference_us = last_inference_us;
             snap.active_compute_mode = active_compute_mode;
             let bank = engine.prototype_bank();
-            snap.prototype_counts = bank.core_three_counts();
+            snap.keypoint_gestures = engine.has_hand_models();
+            snap.calibration_samples = calibration_state
+                .map_or(0, |(_, remaining, _)| sample_goal.saturating_sub(remaining));
+            snap.prototype_counts = bank.active_counts(snap.keypoint_gestures);
             snap.prototype_total = bank.total_count().min(u16::MAX as usize) as u16;
             snap.prototype_generation = prototype_generation;
             snap.calibrating_gesture = calibration_state.map(|(g, _, _)| g);
+        }
+        drop(training_guard);
+        if commit_training {
+            persist(engine.prototype_bank(), prototype_generation);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_and_misaligned_controls_are_ignored() {
+        let mut snapshot = VisionSnapshot {
+            frame_seq: 1,
+            source_size: (640, 480),
+            submitted: Some(Instant::now()),
+            ..Default::default()
+        };
+        assert!(snapshot.usable_for_controls((640, 480), 0));
+        assert!(!snapshot.usable_for_controls((480, 640), 0));
+        assert!(!snapshot.usable_for_controls((640, 480), 90));
+        snapshot.submitted = Some(Instant::now() - Duration::from_millis(251));
+        assert!(!snapshot.usable_for_controls((640, 480), 0));
+    }
+
+    #[test]
+    fn presenter_survives_larger_bystander() {
+        let a = FaceRect::new(0.1, 0.3, 0.13, 0.2, 0.75);
+        let b = FaceRect::new(0.53, 0.2, 0.4, 0.6, 0.99);
+        assert_eq!(select_primary_face(&[b, a], Some(a)), Some(a));
+        assert_eq!(select_primary_face(&[b], Some(a)), Some(b));
+        assert_eq!(select_primary_face(&[b, a], None), Some(b));
+        assert_ne!(keep_group_union_if_enabled(&[b, a], Some(a), true), Some(a));
+    }
+
+    #[test]
+    fn palm_order_and_crossing() {
+        let hand = |x| HandKeypoints {
+            lm_img_norm: [[x, 0.4]; 21],
+            lm_crop: [[0.; 3]; 21],
+            lm_world: [[0.; 3]; 21],
+            confidence: 1.,
+            img_aspect: 1.,
+            handedness: 0.5,
+        };
+        let prev = [hand(0.2), hand(0.8)];
+        let mut cur = [hand(0.79), hand(0.19)];
+        assert!(align_palms(&mut cur, &prev));
+        assert_eq!(cur[0], hand(0.19));
+        assert!(!align_palms(
+            &mut [hand(0.49), hand(0.5)],
+            &[hand(0.45), hand(0.55)]
+        ));
+        assert!(!align_palms(&mut [hand(0.9)], &[hand(0.2)]));
+    }
+
     use super::*;
 
     fn make_synthetic_face_bgra(w: usize, h: usize) -> Vec<u8> {
@@ -3853,7 +4254,14 @@ mod tests {
             gesture_mode: GestureMode::CoreThree,
             ..VisionConfig::default()
         };
-        let pipeline = AsyncVisionPipeline::spawn(cfg);
+        let pipeline = AsyncVisionPipeline::spawn_with_profile_writer(
+            cfg,
+            Some(|bank| {
+                assert_eq!(bank.total_count(), 5);
+                assert_eq!(std::thread::current().name(), Some("phonecam-vision"));
+                Err(std::io::Error::other("simulated storage failure"))
+            }),
+        );
 
         // Draw a face on the left (with eye contrast) and an OpenPalm on the right in 16:9 (640x360)
         // so downscale_upright_bgra (320x180) preserves exact 1:1 aspect ratio.
@@ -3910,6 +4318,50 @@ mod tests {
         assert!(snap.frame_seq >= 1);
         assert_eq!(snap.active_candidate, Some(HandGesture::OpenPalm));
         assert!(snap.hold_progress > 0.0 && snap.hold_progress <= 1.0);
+        let next_sample = || {
+            let seq = pipeline.latest_results().frame_seq;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !pipeline.submit_frame_bgra(&bgra, w as u32, h as u32, 0, true, false, true) {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            loop {
+                let next = pipeline.latest_results();
+                if next.frame_seq != seq {
+                    break next;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        pipeline.start_gesture_calibration(HandGesture::OpenPalm, 5);
+        let partial = next_sample();
+        assert_eq!(partial.calibration_samples, 1);
+        assert!(partial.gesture.is_none());
+        pipeline.cancel_practice();
+        assert_eq!(pipeline.prototype_bank().total_count(), 0);
+        assert!(pipeline.latest_results().calibrating_gesture.is_none());
+        pipeline.start_gesture_calibration(HandGesture::OpenPalm, 5);
+        for n in 0..5 {
+            if n != 0 {
+                std::thread::sleep(Duration::from_millis(170));
+            }
+            let sample = next_sample();
+            assert!(sample.gesture.is_none());
+            if n < 4 {
+                assert_eq!(pipeline.prototype_bank().total_count(), 0);
+            }
+        }
+        assert_eq!(pipeline.prototype_bank().total_count(), 5);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pipeline.latest_results().profile_write.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(pipeline.latest_results().profile_write, Some((1, false)));
+        pipeline.start_gesture_calibration(HandGesture::OpenPalm, 5);
+        assert_eq!(next_sample().calibration_samples, 1);
+        pipeline.cancel_practice();
+        assert_eq!(pipeline.prototype_bank().total_count(), 5);
         drop(pipeline);
     }
 

@@ -9,13 +9,26 @@ on:
     branches:
       - master
       - main
+  workflow_call:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: quality-${{ github.run_id }}
   cancel-in-progress: true
 
 jobs:
+  offline-checks:
+    name: Release and lab validation
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/test_release_guard.py
+      - run: python3 scripts/test_prepare_site.py
+      - run: python3 scripts/test_call_lab.py
+      - run: python3 scripts/gesture_eval/test_episodes.py
+
   commitlint:
     name: Lint Commit Messages
     runs-on: ubuntu-latest
@@ -300,3 +313,14 @@ jobs:
           name: android-ci-apks
           path: apps/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+  security-audit:
+    name: Cargo Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Run cargo-audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

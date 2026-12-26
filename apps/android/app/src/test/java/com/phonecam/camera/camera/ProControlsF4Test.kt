@@ -12,6 +12,24 @@ import org.junit.Test
  * `CameraPreviewTransformTest` (no device, no Android framework calls).
  */
 class ProControlsF4Test {
+    @Test
+    fun `raw face metering respects encoded aspect and zoom bounds`() {
+        for (frame in listOf(SensorMeteringRect(0,0,4000,3000), SensorMeteringRect(1000,750,3000,2250))) {
+            for (width in listOf(1440,1920)) {
+                val inset = ((frame.height - frame.width * 1080 / width) / 2 + 1) and -2
+                for (x in listOf(0f, 0.5f, 1f)) for (y in listOf(0f, 0.5f, 1f)) {
+                    val r = CameraController.remoteSensorRect(frame,width,1080,x,y,0.2f)
+                    assertTrue(r.left >= frame.left && r.right <= frame.right)
+                    assertTrue(r.top >= frame.top + inset && r.bottom <= frame.bottom - inset)
+                    if (x == 0f) assertEquals(frame.left,r.left)
+                    if (y == 0f) assertEquals(frame.top + inset,r.top)
+                    if (x == 1f) assertEquals(frame.right,r.right)
+                    if (y == 1f) assertEquals(frame.bottom - inset,r.bottom)
+                }
+            }
+        }
+    }
+
 
     // ---------------------------------------------------------------- CCM --
 

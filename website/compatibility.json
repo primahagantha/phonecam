@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "product": "CamWisp",
+  "previousName": "PhoneCam",
+  "channel": "development",
+  "plannedRepository": "primahagantha/camwisp",
+  "windowsExecutable": "camwisp.exe",
+  "cameraName": "CamWisp Camera",
+  "experimentalControls": {
+    "personFocus": "Requires a supported autofocus lens. Manual focus takes precedence.",
+    "fingerPointer": "Local hand landmark models required. Suspends gesture commands.",
+    "backgroundReplacement": "Local segmentation model required. Check edges in the receiving app."
+  },
+  "repository": "https://github.com/primahagantha/phonecam",
+  "downloads": "https://github.com/primahagantha/phonecam/releases/latest",
+  "setup": "https://primahagantha.github.io/phonecam/docs.html#getting-started",
+  "requirements": {
+    "source": "Android 10+ recommended, TLS 1.3 required",
+    "host": "Windows x64",
+    "transport": [
+      "trusted Wi-Fi LAN",
+      "USB data cable with developer debugging authorization"
+    ]
+  },
+  "outputs": [
+    {
+      "host": "Windows 10",
+      "backend": "DirectShow",
+      "advertisedCeiling": "1080p60"
+    },
+    {
+      "host": "Windows 11",
+      "backend": "Media Foundation",
+      "advertisedCeiling": "2160p30 or 1080p60"
+    }
+  ],
+  "limitations": [
+    "Camera modes depend on handset, encoder, CPU and receiving app. No guaranteed frame rate or latency.",
+    "No built-in virtual microphone. Use separate routing for phone audio.",
+    "No iOS or macOS support. Linux is experimental.",
+    "Background replacement and gestures are experimental. Do not rely on masking for confidentiality.",
+    "Released versions may have older names and pairing steps."
+  ],
+  "license": "MIT OR Apache-2.0"
+}

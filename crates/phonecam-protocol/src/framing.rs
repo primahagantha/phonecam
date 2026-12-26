@@ -360,7 +360,7 @@ impl AudioPacketHeader {
         }
         let flags = AudioFlags(h[4]);
         let channels = h[5];
-        if channels == 0 {
+        if channels != 1 || h[6] != 0 || h[7] != 0 {
             return Err(ProtocolError::MalformedAuth);
         }
         let pts_us = u64::from_be_bytes(h[8..16].try_into().unwrap());
@@ -370,6 +370,9 @@ impl AudioPacketHeader {
                 len: payload_len as usize,
                 limit: MAX_AUDIO_PAYLOAD,
             });
+        }
+        if !payload_len.is_multiple_of(2) {
+            return Err(ProtocolError::MalformedAuth);
         }
         Ok(Self {
             pts_us,

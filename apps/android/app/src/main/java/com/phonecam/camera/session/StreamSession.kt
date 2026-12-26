@@ -1000,7 +1000,7 @@ class StreamSession(
                 if (secret != null && secret.hexToBytesOrNull() != null && serverId != null) {
                     identity.rememberPairing(
                         serverId = serverId,
-                        serverName = serverName ?: "PhoneCam Desktop",
+                        serverName = serverName ?: "CamWisp Desktop",
                         secretHex = secret,
                         deviceId = assignedId,
                         tlsCertSha256 = verifiedCert,
@@ -1045,7 +1045,7 @@ class StreamSession(
                 Log.i("awaiting pairing approval on the desktop")
                 _state.value = _state.value.copy(
                     phase = SessionState.Phase.CONNECTING,
-                    notice = "Check your PC: approve the connection request from ${identity.deviceName}.",
+                    notice = "Check your PC and approve only the matching request: " + (jsonBody?.get("deviceId")?.jsonPrimitive?.contentOrNullSafe()?.removePrefix("android-") ?: identity.deviceName),
                     // Not a substitution, so it gets its own heading; see
                     // [NoticeKind].
                     noticeKind = NoticeKind.Approval,
@@ -1076,13 +1076,13 @@ class StreamSession(
             }
 
             DialResult.Denied -> fail("The PC declined the connection. Approve the request on your PC and try again.")
-            DialResult.VersionMismatch -> fail("Your PhoneCam apps need to be updated. This phone and the PC are running incompatible versions.")
+            DialResult.VersionMismatch -> fail("Your CamWisp apps need to be updated. This phone and the PC are running incompatible versions.")
             DialResult.Busy -> fail("Another phone is already connected to that PC. Disconnect it first.")
             // Only reachable when a QR token was used, since an unrecognised
             // device is handled by pairing again rather than by failing.
             DialResult.CredentialsRejected ->
                 fail("This PC no longer recognises this phone. Pair again with a fresh QR code.")
-            DialResult.TokenExpired -> fail("That pairing code has expired. Ask PhoneCam Desktop to show a new QR code.")
+            DialResult.TokenExpired -> fail("That pairing code has expired. Ask CamWisp Desktop to show a new QR code.")
             DialResult.BadRequest -> fail("The PC didn't accept the connection. Try pairing again.")
             DialResult.UnauthorizedSource -> fail("The PC rejected the connection source. Check your network settings.")
             is DialResult.Unreachable -> {
@@ -1106,7 +1106,7 @@ class StreamSession(
                     nextHost,
                     port,
                     token,
-                    "PhoneCam couldn't reach your PC. Check that it is on and on the same network, then try again.",
+                    "CamWisp couldn't reach your PC. Check that it is on and on the same network, then try again.",
                     expectedCertSha256,
                 )
             }
@@ -1590,6 +1590,8 @@ class StreamSession(
         // its decoder. Tearing the encoder down and starting another one is what
         // used to cost a quarter second of deliberate delay plus a codec start,
         // and is what the camera switch used to look like on the PC: a freeze.
+        camera.setZoom(target.id, 1f)
+        camera.setTorch(false)
         _state.value = _state.value.copy(
             selectedCameraId = target.id,
             error = null,

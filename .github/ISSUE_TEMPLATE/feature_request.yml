@@ -1,12 +1,12 @@
 name: "💡 Feature Request"
-description: "Suggest an idea or enhancement for PhoneCam"
+description: "Suggest an idea or enhancement for CamWisp"
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thank you for suggesting a feature! Please explain the use case and how this would benefit PhoneCam users.
+        Thank you for suggesting a feature! Please explain the use case and how this would benefit CamWisp users.
 
   - type: textarea
     id: problem
@@ -30,7 +30,7 @@ body:
     id: component
     attributes:
       label: Target Component
-      description: Which component of PhoneCam does this feature request affect?
+      description: Which component of CamWisp does this feature request affect?
       options:
         - Desktop App (Windows/Linux UI)
         - Android App (Camera Client)

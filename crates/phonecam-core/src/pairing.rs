@@ -130,10 +130,10 @@ impl PairingManager {
         self.qr_token = Some(ArmedToken {
             token: token.clone(),
             device_id: String::new(),
-            expires_at_ms: now_ms + ttl_ms,
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
         });
         self.pairing_id = Some(pairing_id);
-        self.expires_at_ms = now_ms + ttl_ms;
+        self.expires_at_ms = now_ms.saturating_add(ttl_ms);
         Some(token)
     }
 
@@ -167,7 +167,7 @@ impl PairingManager {
             ArmedToken {
                 token: token.clone(),
                 device_id: device_id.to_string(),
-                expires_at_ms: now_ms + ttl_ms,
+                expires_at_ms: now_ms.saturating_add(ttl_ms),
             },
         );
         self.pending.remove(device_id);
@@ -258,9 +258,18 @@ impl PairingManager {
     ///
     /// The nonce must strictly increase. Equal is a replay.
     pub fn accept_nonce(&mut self, device_id: &str, nonce: u64) -> bool {
+        const MAX_NONCE_ENTRIES: usize = 512;
         match self.last_nonce.get(device_id) {
             Some(&last) if nonce <= last => false,
-            _ => {
+            Some(_) => {
+                self.last_nonce.insert(device_id.to_string(), nonce);
+                true
+            }
+            None => {
+                if self.last_nonce.len() >= MAX_NONCE_ENTRIES {
+                    // Fail closed against unbounded unpaired device_id spraying.
+                    return false;
+                }
                 self.last_nonce.insert(device_id.to_string(), nonce);
                 true
             }
@@ -300,6 +309,16 @@ impl PairingManager {
     }
 
     pub fn add_pending_request(&mut self, request: PendingRequest) {
+        const MAX_PENDING_REQUESTS: usize = 8;
+        const PENDING_TTL_MS: i64 = 5 * 60 * 1000;
+        let now_ms = request.requested_at_ms;
+        self.pending
+            .retain(|_, existing| now_ms.saturating_sub(existing.requested_at_ms) < PENDING_TTL_MS);
+        if self.pending.len() >= MAX_PENDING_REQUESTS
+            && !self.pending.contains_key(&request.device_id)
+        {
+            return;
+        }
         self.pending.insert(request.device_id.clone(), request);
     }
 

@@ -11,11 +11,11 @@ members = [
 ]
 
 [workspace.package]
-version = "1.6.4"
+version = "1.6.5"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/primahagantha/phonecam"
-description = "Ultra-low latency, 60 FPS Android-to-PC webcam companion in native Rust + GPUI"
+description = "CamWisp turns an Android phone into a Windows webcam over USB or Wi-Fi"
 keywords = ["webcam", "android", "virtual-camera", "gpui", "streaming"]
 categories = ["multimedia::video", "gui"]
 

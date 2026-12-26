@@ -401,12 +401,15 @@ impl Connection {
                                 return false;
                             }
                             if e.kind() == ErrorKind::WouldBlock {
+                                drop(tls);
                                 std::thread::sleep(Duration::from_millis(5));
+                                tls = tls_mutex.lock();
                             }
                         }
                         ErrorKind::Interrupted => continue,
                         _ => {
-                            self.closed.store(true, Ordering::Relaxed);
+                            drop(tls);
+                            self.close();
                             return false;
                         }
                     },
@@ -505,12 +508,20 @@ pub struct Listener {
 
 impl Listener {
     pub fn bind(port: u16) -> Result<Self, TransportError> {
-        let inner = TcpListener::bind(("0.0.0.0", port)).map_err(|e| {
+        Self::bind_address("0.0.0.0", port)
+    }
+
+    pub fn loopback() -> Result<Self, TransportError> {
+        Self::bind_address("127.0.0.1", 0)
+    }
+
+    fn bind_address(host: &str, port: u16) -> Result<Self, TransportError> {
+        let inner = TcpListener::bind((host, port)).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AddrInUse {
                 TransportError::PortInUse { port }
             } else {
                 TransportError::Bind {
-                    address: format!("0.0.0.0:{port}"),
+                    address: format!("{host}:{port}"),
                     source: e,
                 }
             }

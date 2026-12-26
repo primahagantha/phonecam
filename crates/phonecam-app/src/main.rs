@@ -1,4 +1,4 @@
-//! PhoneCam: one process.
+//! CamWisp: one process.
 //!
 //! The Electron build was three processes and two decodes: a renderer decoding
 //! H.264 with WebCodecs for the preview, a C++ service decoding the same stream
@@ -92,7 +92,7 @@ fn main() -> anyhow::Result<()> {
         console::set_visible(true, console_flag);
     }
     logging::init(settings.log_level);
-    tracing::info!("PhoneCam starting");
+    tracing::info!("CamWisp starting");
 
     Application::new().run(move |cx: &mut App| {
         if let Err(err) = cx.text_system().add_fonts(phonecam_ui::bundled_fonts()) {
@@ -112,7 +112,7 @@ fn main() -> anyhow::Result<()> {
                 phonecam_ui::views::FailureCode::Generic,
                 vec![(
                     "message".into(),
-                    "Port 48721 is in use. Another PhoneCam may be running.".into(),
+                    "Port 48721 is in use. Another CamWisp may be running.".into(),
                 )],
                 "core-error:port_unavailable",
             ),
@@ -774,6 +774,8 @@ fn apply_effect(
                 .set_toast("Cleared background image", Timing::TOAST_MS as i64);
             runtime.bump_state_version();
         }
+        SideEffect::SetPersonFocus(enabled) => runtime.set_person_metering(Some(enabled), None),
+        SideEffect::SetFaceExposure(enabled) => runtime.set_person_metering(None, Some(enabled)),
         SideEffect::SetAutoFraming(enabled) => runtime.set_auto_framing(enabled),
         SideEffect::ResetAutoFraming => {
             runtime.reset_auto_framing();
@@ -788,6 +790,7 @@ fn apply_effect(
         SideEffect::SetFramingPreset(preset) => runtime.apply_framing_preset(preset),
         SideEffect::SetHandGestures(enabled) => runtime.set_hand_gestures(enabled),
         SideEffect::SetGestureMode(mode) => runtime.set_gesture_mode(mode),
+        SideEffect::CancelGesturePractice => runtime.cancel_gesture_practice(),
         SideEffect::StartGestureCalibration(gesture) => runtime.start_gesture_calibration(gesture),
         SideEffect::ClearGestureCalibration(gesture) => runtime.clear_gesture_calibration(gesture),
         SideEffect::SetArOverlayMode(mode) => runtime.set_ar_overlay_mode(mode),
@@ -1205,7 +1208,7 @@ pub fn initial_settings() -> Settings {
 
 /// Logs one line at startup, so a fresh install's diagnostics tab is not empty.
 pub fn greet(state: &mut AppState) {
-    state.push_log(LogLevel::Info, LogSource::App, "PhoneCam ready");
+    state.push_log(LogLevel::Info, LogSource::App, "CamWisp ready");
 }
 
 /// The tab a fresh window opens on.
@@ -1231,7 +1234,7 @@ mod tests {
 
     #[test]
     fn the_title_names_the_phone_when_there_is_one() {
-        assert_eq!(title_for(&AppState::default()), "PhoneCam");
+        assert_eq!(title_for(&AppState::default()), "CamWisp");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-PhoneCam takes local network security, cryptographic authentication, and system privilege boundaries seriously.
+CamWisp keeps media processing local. Use the private reporting channel below for sensitive issues.
 
 **Please do not report security vulnerabilities through public GitHub issues.**
 
@@ -30,7 +30,7 @@ We aim to acknowledge new private reports within **72 hours**, confirm severity 
 ## Security Architecture & Threat Model
 
 ### 1. Local-Only Operation & Zero Telemetry
-- PhoneCam has **no cloud backend**, analytics, or background telemetry.
+- CamWisp has **no cloud backend**, analytics, or background telemetry.
 - All video decoding, 3D LUT grading, Auto-Framing, Portrait Bokeh, and optional ONNX vision execute locally on the user's phone and desktop.
 - The GitHub Release update checker is strictly opt-in and only contacts `api.github.com` when explicitly triggered by the user.
 
@@ -56,12 +56,9 @@ We aim to acknowledge new private reports within **72 hours**, confirm severity 
 ### 5. Shared Memory Framebus & Windows Privileges
 - `PhoneCamVirtualCamera.dll` runs inside Windows Camera Frame Server (`svchost.exe -k Camera`, `NT AUTHORITY\LocalService`) and `PhoneCamDirectShowCam.dll` runs in-process within user-mode video apps. Neither uses a kernel-mode driver.
 - The backing file `C:\ProgramData\PhoneCam\framebuffer-v2.bin` uses an explicit SDDL in both Rust and C++ (no `AU` cross-user read grant; reparse points rejected on open and ACLs applied by handle):
-  - Directory: `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGX;;;IU)(A;;GRGX;;;LS)`
-  - File: `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GRGW;;;LS)`
-  - `IU` (Interactive Users) has `GRGW` so unelevated desktop runs can write even when initialized by an elevated installer.
-  - `LS` (`LocalService`) has `GRGW` so the Frame Server can interlocked-update the 4-byte `readers` counter.
-  - `AU` (Authenticated Users) has **no** access grant, blocking non-interactive cross-user frame eavesdropping.
-  - **Accepted residual risk**: Because `IU` holds `GRGW` until the `readers` counter is separated into a distinct section, another process running inside the same interactive session can read/write frames. `C:\ProgramData\PhoneCam` is cleaned on uninstall.
+  - The directory uses `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x1200ab;;;IU)(A;;GRGX;;;LS)`.
+  - The file uses `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;LS)`. The owner, administrators, SYSTEM and LocalService have access. LocalService updates the reader counter.
+  - Another process under the same Windows account can access frames. The writer lock coordinates cooperating publishers. It does not isolate sessions sharing an account.
 - Windows Defender Firewall rules added by `scripts/installer.nsi` (`TCP 48721`, `UDP 48720`) are scoped to `profile=private`.
 
 ### 6. Dynamic ML Runtime & Supply Chain

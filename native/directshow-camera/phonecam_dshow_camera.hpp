@@ -38,7 +38,7 @@ extern const CLSID CLSID_PhoneCamDirectShowCamera;
 
 inline constexpr const wchar_t* kClsidDirectShowCameraString =
     L"{C84A21E7-4F3B-4E91-9A2D-6D7E5C1B8A42}";
-inline constexpr const wchar_t* kDirectShowCameraFriendlyName = L"PhoneCam Camera";
+inline constexpr const wchar_t* kDirectShowCameraFriendlyName = L"CamWisp Camera";
 inline constexpr const wchar_t* kCapturePinId = L"Capture";
 
 void AddRefModule();

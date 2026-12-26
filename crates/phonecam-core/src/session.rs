@@ -211,7 +211,22 @@ impl SessionState {
         }
     }
 
-    /// Promotes to `streaming`. Called only when a frame has actually decoded.
+    /// A decoder callback alone does not prove that the camera received a frame.
+    pub fn note_output(&self, committed: bool) {
+        if committed {
+            if !self.live_frame_seen.load(Ordering::Relaxed) {
+                self.note_decoded_frame();
+            }
+        } else {
+            self.live_frame_seen.store(false, Ordering::Relaxed);
+            let mut phase = self.phase.lock();
+            if *phase == StreamPhase::Streaming {
+                *phase = StreamPhase::Connected;
+            }
+        }
+    }
+
+    /// Called after the first successful framebus commit.
     pub fn note_decoded_frame(&self) {
         self.live_frame_seen.store(true, Ordering::Relaxed);
         let mut phase = self.phase.lock();
@@ -513,7 +528,11 @@ impl Authenticator<'_> {
                 Some(bound_to) => self.is_busy_for(bound_to),
                 None => !self.session.device_id.lock().is_empty(),
             };
-            if is_busy {
+            if is_busy
+                || pairing
+                    .pending_requests()
+                    .any(|p| self.now_ms.saturating_sub(p.requested_at_ms) < APPROVAL_WAIT_MS)
+            {
                 drop(pairing);
                 self.refuse(conn, handshake.role, HandshakeStatus::Busy, "{}");
                 return HandshakeOutcome::refused("busy with another phone");
@@ -526,13 +545,38 @@ impl Authenticator<'_> {
             return HandshakeOutcome::refused("the pairing token expired or was already used");
         };
 
-        // A bound token names the device that asked for it and that id must be
-        // reused; an unbound QR token mints a fresh one.
-        let device_id = consumed.device_id.unwrap_or_else(|| {
-            new_device_id().unwrap_or_else(|| format!("android-{:08x}", self.now_ms as u32))
-        });
+        let Some(device_id) = consumed.device_id else {
+            let Some(id) = new_device_id() else {
+                drop(pairing);
+                self.refuse(conn, handshake.role, HandshakeStatus::Denied, "{}");
+                return HandshakeOutcome::refused("cannot allocate pairing identity");
+            };
+            let name = format!("QR {}", id.trim_start_matches("android-"));
+            pairing.add_pending_request(PendingRequest {
+                device_id: id.clone(),
+                name: name.clone(),
+                model: "Android".into(),
+                requested_at_ms: self.now_ms,
+            });
+            drop(pairing);
+            let body = serde_json::json!({"deviceId":id,"serverId":self.server_id,"tlsCertSha256":tls_cert_sha256,"capabilities":phonecam_protocol::protocol_capabilities()});
+            if let Ok(bytes) =
+                write_server_response(HandshakeStatus::ApprovalPending, handshake.role, &body)
+            {
+                conn.write_all(&bytes);
+            }
+            return HandshakeOutcome {
+                ok: true,
+                device_id: id,
+                device_name: name,
+                role: handshake.role,
+                is_loopback: conn.is_loopback(),
+                approval_pending: true,
+                nonce_advanced: false,
+                error: String::new(),
+            };
+        };
         drop(pairing);
-
         let Some(secret) = new_device_secret() else {
             self.refuse(conn, handshake.role, HandshakeStatus::Denied, "{}");
             return HandshakeOutcome::refused("secure random generation failed");
@@ -1656,4 +1700,17 @@ mod tests {
         assert!(legit_outcome.nonce_advanced);
         assert_eq!(registry.lock()[0].last_nonce, 11);
     }
+}
+
+#[test]
+fn output_requires_commit() {
+    let state = SessionState::default();
+    state.note_video_channel_opened();
+    state.note_output(false);
+    assert_ne!(state.phase(), StreamPhase::Streaming);
+    state.note_output(true);
+    state.note_output(true);
+    assert_eq!(state.phase(), StreamPhase::Streaming);
+    state.note_output(false);
+    assert_ne!(state.phase(), StreamPhase::Streaming);
 }

@@ -10,11 +10,11 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag or release version (e.g. v1.6.4)'
+        description: 'Tag or release version (e.g. v1.6.5)'
         required: false
-        default: 'v1.6.4'
+        default: 'v1.6.5'
       force_release:
-        description: 'Bypass release-gate.json and force release'
+        description: 'Build a dry run with the gate closed. Never publish.'
         required: false
         type: boolean
         default: false
@@ -25,9 +25,14 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    needs: check-gate
+    if: needs.check-gate.outputs.release_enabled == 'true'
+    uses: ./.github/workflows/ci.yml
+
   check-gate:
     name: Check Release Gatekeeper
     runs-on: ubuntu-latest
@@ -42,6 +47,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Validate release versions
+        env:
+          REQUESTED_TAG: ${{ inputs.tag_name }}
+        run: |
+          python3 scripts/test_release_guard.py
+          python3 scripts/release_guard.py
+
       - name: Evaluate Release Gate (release-gate.json)
         id: gate
         shell: bash
@@ -51,8 +63,8 @@ jobs:
           EVENT_NAME="${{ github.event_name }}"
 
           if [ "$FORCE" = "true" ]; then
-            echo "Force release requested via workflow_dispatch."
-            TAG="${{ github.event.inputs.tag_name || 'v1.6.4' }}"
+            echo "Dry run requested via workflow_dispatch."
+            TAG=$(jq -r .version release-gate.json)
             if [[ ! "$TAG" =~ ^v ]]; then
               TAG="v$TAG"
             fi
@@ -76,18 +88,18 @@ jobs:
           if [ ! -f "release-gate.json" ]; then
             echo "::warning::release-gate.json not found! Release publishing is disabled by default."
             echo "release_enabled=false" >> "$GITHUB_OUTPUT"
-            echo "tag_name=v1.6.4" >> "$GITHUB_OUTPUT"
+            echo "tag_name=v1.6.5" >> "$GITHUB_OUTPUT"
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
             echo "require_android_signing=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           ENABLED=$(jq -r '.release_enabled // false' release-gate.json)
-          VERSION=$(jq -r '.version // "1.6.4"' release-gate.json)
+          VERSION=$(jq -r '.version // "1.6.5"' release-gate.json)
           IS_PRERELEASE=$(jq -r '.allow_prerelease // false' release-gate.json)
 
-          if [ -n "${{ github.ref_name }}" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            VERSION="${{ github.ref_name }}"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            VERSION="$GITHUB_REF_NAME"
           fi
 
           if [[ ! "$VERSION" =~ ^v ]]; then
@@ -102,7 +114,7 @@ jobs:
 
           # Require persistent Android signing on all stable (non-prerelease) releases,
           # unless explicitly overridden on a manual workflow_dispatch dry-run.
-          if [ "$PRERELEASE" = "true" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$ALLOW_UNSIGNED" = "true" ]; }; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$ALLOW_UNSIGNED" = "true" ]; then
             REQUIRE_SIGNING="false"
           else
             REQUIRE_SIGNING="true"
@@ -154,7 +166,7 @@ jobs:
           prefix-key: "rust-release-android-host"
 
       - name: Build phonecam-android-core host library for JVM tests
-        run: cargo build -p phonecam-android-core --release
+        run: cargo build --locked -p phonecam-android-core --release
 
       - name: Build Android JNI libraries via cargo-ndk
         shell: bash
@@ -279,6 +291,24 @@ jobs:
           echo "Organized release APKs:"
           ls -la dist/android/
 
+      - name: Verify package, version and signing identity
+        env:
+          # Certificate verified against the published v1.6.4 universal APK.
+          PIN: ${{ vars.ANDROID_SIGNER_SHA256 || 'be939d7780cca4853b78e4504254078682d0f2d108662a1cd8607b6d4317c5b0' }}
+          TAG: ${{ needs.check-gate.outputs.tag_name }}
+          REQUIRED: ${{ needs.check-gate.outputs.require_android_signing }}
+        run: |
+          set -euo pipefail
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          for apk in dist/android/*.apk; do
+            meta=$("$tools/aapt" dump badging "$apk" | sed -n '1p')
+            [[ "$meta" == *"name='com.phonecam.camera'"* && "$meta" == *"versionName='${TAG#v}'"* ]]
+            if [[ "$REQUIRED" == true ]]; then
+              actual=$("$tools/apksigner" verify --print-certs "$apk" | awk '/certificate SHA-256 digest:/ {print $NF}')
+              [[ "$PIN" =~ ^[A-Fa-f0-9]{64}$ && "${actual,,}" == "${PIN,,}" ]]
+            fi
+          done
+
       - name: Upload Android APK artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -310,7 +340,12 @@ jobs:
           prefix-key: "rust-release-windows"
 
       - name: Build PhoneCam Windows binary
-        run: cargo build --release -p phonecam-app
+        shell: pwsh
+        run: |
+          if ("${{ needs.check-gate.outputs.require_android_signing }}" -eq "true") {
+            $env:PHONECAM_APK_SHA256 = (Get-FileHash dist/android/PhoneCam.apk -Algorithm SHA256).Hash
+          }
+          cargo build --locked --release -p phonecam-app
 
       - name: Build Windows Virtual Camera C++ binaries (Win11 MF + Win10 DirectShow)
         shell: pwsh
@@ -365,7 +400,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/unpacked
-          Copy-Item target/release/phonecam.exe -Destination dist/unpacked/phonecam.exe -Force
+          Copy-Item assets/camwisp.ico -Destination dist/unpacked/icon.ico -Force
+          Copy-Item target/release/camwisp.exe -Destination dist/unpacked/camwisp.exe -Force
           if (-not (Test-Path "dist/android/PhoneCam.apk" -PathType Leaf)) {
             throw "Required Android APK 'dist/android/PhoneCam.apk' is missing; refusing to bundle an empty placeholder APK."
           }
@@ -407,7 +443,7 @@ jobs:
         run: |
           $bundleDir = "${{ runner.temp }}\signpath-binaries-in"
           New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
-          foreach ($file in @("phonecam.exe", "PhoneCamVirtualCamera.dll", "PhoneCamDirectShowCam.dll", "phonecam-vcam-register.exe")) {
+          foreach ($file in @("camwisp.exe", "PhoneCamVirtualCamera.dll", "PhoneCamDirectShowCam.dll", "phonecam-vcam-register.exe")) {
             Copy-Item (Join-Path "dist/unpacked" $file) -Destination $bundleDir -Force
           }
           Compress-Archive -Path "$bundleDir\*" -DestinationPath "${{ runner.temp }}\signpath-binaries-in.zip" -Force
@@ -446,7 +482,7 @@ jobs:
             Sort-Object FullName -Descending |
             Select-Object -First 1 -ExpandProperty FullName
           if (-not $signtool) { throw "signtool.exe not found in Windows SDK." }
-          foreach ($file in @("phonecam.exe", "PhoneCamVirtualCamera.dll", "PhoneCamDirectShowCam.dll", "phonecam-vcam-register.exe")) {
+          foreach ($file in @("camwisp.exe", "PhoneCamVirtualCamera.dll", "PhoneCamDirectShowCam.dll", "phonecam-vcam-register.exe")) {
             $target = Join-Path "dist/unpacked" $file
             & $signtool sign /f $pfxPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $target
             if ($LASTEXITCODE -ne 0) { throw "signtool failed on $target ($LASTEXITCODE)" }
@@ -468,7 +504,11 @@ jobs:
               $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
             }
           }
+          Get-ChildItem dist/unpacked -Include *.dll,*.exe -Recurse | Get-AuthenticodeSignature | Format-Table Path,Status
           makensis scripts/installer.nsi
+          if ($LASTEXITCODE -ne 0) {
+            throw "makensis failed with exit code $LASTEXITCODE"
+          }
           
           # Ensure PhoneCam-Setup-<version>.exe matches target release tag
           $tag = "${{ needs.check-gate.outputs.tag_name }}"
@@ -477,7 +517,7 @@ jobs:
           if ($installer -and $version) {
             $targetName = "PhoneCam-Setup-$version.exe"
             if ($installer.Name -ne $targetName) {
-              Move-Item $installer.FullName -Destination "dist/installer/$targetName" -Force
+              throw "Installer version mismatch"
             }
             "installer_path=dist/installer/$targetName" >> $env:GITHUB_OUTPUT
           } elseif ($installer) {
@@ -588,14 +628,14 @@ jobs:
           prefix-key: "rust-release-linux"
 
       - name: Build PhoneCam Linux binary
-        run: cargo build --release -p phonecam-app
+        run: cargo build --locked --release -p phonecam-app
 
       - name: Package Linux tar.gz
         shell: bash
         run: |
           TAG="${{ needs.check-gate.outputs.tag_name }}"
           mkdir -p dist/staging-linux
-          cp target/release/phonecam dist/staging-linux/
+          cp target/release/camwisp dist/staging-linux/
           [ -f README.md ] && cp README.md dist/staging-linux/ || true
           [ -f LICENSE ] && cp LICENSE* dist/staging-linux/ || true
           tar -czvf "dist/PhoneCam-${TAG}-linux-x64.tar.gz" -C dist/staging-linux .
@@ -610,9 +650,11 @@ jobs:
           if-no-files-found: error
 
   publish-release:
+    permissions:
+      contents: write
     name: Publish GitHub Release
-    needs: [check-gate, build-windows, build-linux, build-android]
-    if: needs.check-gate.outputs.release_enabled == 'true'
+    needs: [check-gate, verify, build-windows, build-linux, build-android]
+    if: needs.verify.result == 'success' && inputs.force_release != true && inputs.allow_unsigned != true && needs.check-gate.outputs.release_enabled == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -668,6 +710,12 @@ jobs:
           echo "--- SHA256SUMS.txt ---"
           cat SHA256SUMS.txt
 
+      - name: Generate and validate package manifests
+        run: python3 scripts/release_guard.py --manifests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-manifests
+          path: release-manifests/
       - name: Generate Release Notes with Contributor Avatars & Changelog
         shell: bash
         run: |
@@ -685,7 +733,8 @@ jobs:
             release-assets/PhoneCam-*-linux-x64.tar.gz
             release-assets/PhoneCam*.apk
             release-assets/SHA256SUMS.txt
-          name: ${{ needs.check-gate.outputs.is_prerelease == 'true' && format('PhoneCam Pre-Release {0}', needs.check-gate.outputs.tag_name) || format('PhoneCam Release {0}', needs.check-gate.outputs.tag_name) }}
+          name: ${{ needs.check-gate.outputs.is_prerelease == 'true' && format('CamWisp Pre-Release {0}', needs.check-gate.outputs.tag_name) || (needs.check-gate.outputs.tag_name == 'v1.6.5' && 'CamWisp v1.6.5 — Live Score' || format('CamWisp Release {0}', needs.check-gate.outputs.tag_name)) }}
+          target_commitish: ${{ github.sha }}
           tag_name: ${{ needs.check-gate.outputs.tag_name }}
           body_path: release-notes.md
           generate_release_notes: true

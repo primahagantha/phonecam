@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PhoneCam Release Notes & Contributor Profile Generator
+CamWisp Release Notes & Contributor Profile Generator
 =====================================================
 Generates structured Markdown release notes from Conventional Commits
 with author GitHub avatars, categorized changelogs, and pull request links.
@@ -125,15 +125,23 @@ def generate_markdown(version, commits):
         categorized[ctype].append(entry)
 
     md = []
-    md.append(f"## PhoneCam Release {version}\n")
-    md.append("> Ultra-low latency, native Rust PC webcam system for Android with zero cloud dependencies.\n")
+    title = "CamWisp v1.6.5 — Live Score" if version.lstrip("v") == "1.6.5" else f"CamWisp {version}"
+    md.append(f"## {title}\n")
+    md.append("Your phone. Your webcam. Effortlessly.\n")
+    if version.lstrip("v") == "1.6.5":
+        md.append("PhoneCam is now CamWisp. Existing package names remain compatible. Select CamWisp Camera in your calling app.\n")
+        md.append("This build separates face focus from framing and adds gesture practice, Finger pointer and new face overlays. New profiles cover the video on mask loss. Vision is experimental. Hardware quality, multi-session behavior and application compatibility still require validation.\n")
     
+        md.append("### Validation limits")
+        md.append("- No physical Android phone or USB upgrade test. Camera2 focus, thermal behavior, gesture accuracy, mask edges and AR tracking need device validation.")
+        md.append("- Windows multi-user sessions, upgrades and end-to-end video call compatibility remain unverified. Windows packages may be unsigned.")
+        md.append("- The 20-run call lab, eight-person setup study and screen reader checks are pending. Live Score is the release name, not a measured performance score.\n")
     raw_ver = version.lstrip('v')
     # Highlights / Summary table
     md.append("### Release Assets & Artifacts")
-    md.append(f"- **Windows 11 x64 Installer**: `PhoneCam-Setup-{raw_ver}.exe` (NSIS installer including desktop app, prebuilt Media Foundation virtual camera binaries, bundled ADB, firewall rules, and Android APK)")
+    md.append(f"- **Windows 10/11 x64 Installer**: `PhoneCam-Setup-{raw_ver}.exe` (NSIS installer including desktop app, open-source Win11 Media Foundation & Win10 DirectShow virtual camera binaries, bundled ADB, firewall rules, and Android APK)")
     md.append(f"- **Windows 64-bit Portable**: `PhoneCam-v{raw_ver}-windows-x64.zip` (Standalone bundle with `run-portable.bat` and virtual camera registration scripts)")
-    md.append(f"- **Linux 64-bit Binary (Experimental)**: `PhoneCam-v{raw_ver}-linux-x64.tar.gz` (Native binary; `v4l2loopback` virtual camera writer in progress)")
+    md.append(f"- **Linux 64-bit Binary (Experimental)**: `PhoneCam-v{raw_ver}-linux-x64.tar.gz` (Experimental native binary with `v4l2loopback` NV12 writer)")
     md.append("- **Android APKs**: Universal package (`PhoneCam.apk`) + Multi-ABI splits (`arm64-v8a`, `armeabi-v7a`, `x86_64`)")
     md.append("")
 

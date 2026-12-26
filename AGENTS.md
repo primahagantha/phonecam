@@ -1,6 +1,6 @@
-# AGENTS.md — PhoneCam System Architecture & Agent Standards
+# AGENTS.md — CamWisp System Architecture & Agent Standards
 
-> **Canonical agent guide.** (`CLAUDE.md` is only a stub pointing here.) PhoneCam is an ultra-low-latency open-source webcam system turning Android devices into PC webcams: one native Rust process, GPUI rendering, in-process `openh264` decode, Windows Shared Memory seqlock framebus for the Media Foundation virtual camera, zero cloud dependencies.
+> **Canonical agent guide.** (`CLAUDE.md` is only a stub pointing here.) CamWisp (formerly PhoneCam) is an ultra-low-latency open-source webcam system turning Android devices into PC webcams: one native Rust process, GPUI rendering, in-process `openh264` decode, Windows Shared Memory seqlock framebus for the Media Foundation virtual camera, zero cloud dependencies.
 
 Every agent/contributor must adhere to these invariants.
 
@@ -9,7 +9,7 @@ Every agent/contributor must adhere to these invariants.
 ## 1. Non-Negotiable Architectural Invariants
 
 ### 1.1 Single Native Process Architecture
-- Desktop app is **one native binary** (`phonecam.exe`), coordinated by `phonecam-app` (lifetime, Win32 message loop, tray, GPUI runtime).
+- Desktop app is **one native binary** (`camwisp.exe`), coordinated by `phonecam-app` (lifetime, Win32 message loop, tray, GPUI runtime).
 - Do **not** spawn daemon/helper subprocesses or loopback HTTP/IPC servers (legacy port `48723` retired).
 
 ### 1.2 Single Decode Invariant
@@ -20,7 +20,7 @@ Every agent/contributor must adhere to these invariants.
 - Backing file `C:\ProgramData\PhoneCam\framebuffer-v2.bin` (grow-only, pre-allocated to 4K NV12 capacity on first open; never truncate — Windows rejects truncation while mapped).
 - Header pinned at **68 bytes** packed (`#[repr(C, packed)]`): `magic=0x5043414D` (`PCAM`), `layout_version=2`, `width`, `height`, `stride_y`, `stride_uv`, `capacity`, `pts_us` (`u64`), `frame_index` (monotonic `u64`), `state` (`FrameState`: `0=Waiting`, `1=Live`, `2=Stale`, `3=Disconnected`), `mirror`, `rotation`, `seq` (seqlock: odd=write in progress, even=consistent), `payload_bytes`, `readers` (active reader count).
 - Writer keeps `seq` odd during metadata/resolution reopens and never resets `seq = 0`, increments `seq` to odd before copying NV12 payload at offset 68, and increments to even after. Readers read `width`/`height`/`capacity` inside the seqlock retry loop with `Acquire` fencing. `readers` is updated **exclusively** by consumers (virtual camera DLL); the writer must **never** zero/reset it.
-- Explicit ACLs on `C:\ProgramData\PhoneCam` (`BUFFER_DIR_SDDL` `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGX;;;AU)(A;;GRGX;;;LS)`) and `BUFFER_SDDL` `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GR;;;AU)(A;;GRGW;;;LS)` (aligned in Rust and C++): `IU` (`Interactive`) has `GRGW` so unelevated desktop runs can write even when created by an elevated installer/session (`Owner = BUILTIN\Administrators`); `AU` has read-only (`GR`) access; `LS` (`LocalService`) has `GRGW` to update `readers`.
+- The framebus file is restricted to owner, SYSTEM, administrators and LocalService. Interactive users may create files in the parent directory. Both writers reserve a byte at 4 GiB with LockFile. Keep Rust and C++ ACLs aligned.
 
 ### 1.4 Virtual Camera Driver Isolation
 - `PhoneCamVirtualCamera.dll` (Win11 Media Foundation) runs inside `svchost.exe -k Camera` (`NT AUTHORITY\LocalService`); `PhoneCamDirectShowCam.dll` (Win10 DirectShow COM) runs in-process inside user-mode consumers. Both talk to the app only via the framebus file.
@@ -120,7 +120,7 @@ ctest --test-dir target\vcam-build -C Release --output-on-failure
 .\scripts\build-android-core.ps1  # JNI .so for arm64-v8a, armeabi-v7a, x86_64
 cd apps\android; .\gradlew.bat test lint; .\gradlew.bat assembleRelease; cd ..\..
 
-Copy-Item target\release\phonecam.exe dist\unpacked\phonecam.exe -Force
+Copy-Item target\release\camwisp.exe dist\unpacked\camwisp.exe -Force
 makensis scripts\installer.nsi    # -> dist\installer\PhoneCam-Setup-<version>.exe
 ```
 

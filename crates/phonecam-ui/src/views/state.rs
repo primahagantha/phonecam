@@ -63,7 +63,7 @@ impl FailureCode {
             Self::Denied => "That pairing was declined",
             Self::TokenExpired => "That code expired",
             Self::Busy => "Another phone is using this PC",
-            Self::VersionMismatch => "This phone needs a newer PhoneCam",
+            Self::VersionMismatch => "This phone needs a newer CamWisp",
             Self::BadRequest => "The phone sent something unreadable",
             Self::ApprovalPending => "Waiting for your approval",
             Self::StreamEnded => "The stream stopped",
@@ -77,7 +77,7 @@ impl FailureCode {
             Self::DecoderFailed => "No preview",
             Self::DecoderUnsupported => "This build cannot show the preview",
             Self::PairOk => "Phone paired",
-            Self::PhoneAppMissing => "PhoneCam app not installed",
+            Self::PhoneAppMissing => "CamWisp app not installed",
         }
     }
 
@@ -91,25 +91,25 @@ impl FailureCode {
                 .unwrap_or_default()
         };
         match self {
-            Self::CoreUnreachable => "PhoneCam is retrying automatically.".into(),
+            Self::CoreUnreachable => "CamWisp is retrying automatically.".into(),
             Self::CoreReconnecting => {
-                "The last frame stays on the virtual camera while PhoneCam retries.".into()
+                "The last frame stays on the virtual camera while CamWisp retries.".into()
             }
             Self::NoDevice => {
-                "Scan the pairing QR code with PhoneCam on your phone, or plug in a USB cable.".into()
+                "Scan the pairing QR code with CamWisp on your phone, or plug in a USB cable.".into()
             }
             Self::Denied => "Approve the next request on this PC to connect.".into(),
             Self::TokenExpired => "Each pairing code works once and expires after 5 minutes. Show a new code to pair.".into(),
             Self::Busy => "Stop the stream on the other phone, then try again.".into(),
             Self::VersionMismatch => {
-                "Update the PhoneCam app on your phone to match this PC.".into()
+                "Update the CamWisp app on your phone to match this PC.".into()
             }
             Self::BadRequest => "Could not read the message from your phone. Make sure both apps are up to date and reconnect.".into(),
             Self::ApprovalPending => "Check the pairing prompt on this PC to allow or deny your phone.".into(),
             Self::StreamEnded => "The phone stopped sending. Click Start Streaming to try again.".into(),
             Self::Generic => get("message"),
             Self::UsbMissing => {
-                "Android platform tools (adb.exe) are missing from this install. Reinstall PhoneCam or download platform-tools.".into()
+                "Android platform tools (adb.exe) are missing from this install. Reinstall CamWisp or download platform-tools.".into()
             }
             Self::UsbUnauthorized => {
                 "USB cable detected. Unlock your phone and tap Allow on the USB debugging prompt.".into()
@@ -120,10 +120,10 @@ impl FailureCode {
             Self::VcamUnavailable => {
                 let msg = get("message");
                 if msg.is_empty() {
-                    "Virtual camera could not start. Click Re-register camera or restart PhoneCam as administrator.".into()
+                    "Virtual camera could not start. Click Re-register camera or restart CamWisp as administrator.".into()
                 } else if msg.to_ascii_lowercase().contains("access is denied") {
                     format!(
-                        "Windows denied write access to the shared camera buffer. Click Re-register camera or restart PhoneCam as administrator. ({msg})"
+                        "Windows denied write access to the shared camera buffer. Click Re-register camera or restart CamWisp as administrator. ({msg})"
                     )
                 } else {
                     msg
@@ -145,7 +145,7 @@ impl FailureCode {
             Self::PhoneAppMissing => {
                 let msg = get("message");
                 if msg.is_empty() {
-                    "The PhoneCam app is not installed on this Android phone. Install PhoneCam on your phone, then reconnect.".into()
+                    "The CamWisp app is not installed on this Android phone. Install CamWisp on your phone, then reconnect.".into()
                 } else {
                     msg
                 }
@@ -246,7 +246,7 @@ impl LogSource {
     pub fn label(self) -> &'static str {
         match self {
             Self::Core => "Service",
-            Self::App => "PhoneCam",
+            Self::App => "CamWisp",
             Self::Renderer => "App",
             Self::Media => "media",
             Self::Phone => "phone",
@@ -377,6 +377,8 @@ pub struct Settings {
     pub background_mode: phonecam_media::BackgroundMode,
     pub seg_failure_policy: phonecam_media::SegFailurePolicy,
     pub background_image_name: Option<String>,
+    pub person_focus: bool,
+    pub face_exposure: bool,
     pub auto_framing: bool,
     pub group_framing: bool,
     pub hand_gestures: bool,
@@ -444,8 +446,10 @@ impl Default for Settings {
             portrait_blur: false,
             portrait_blur_intensity: 0.70,
             background_mode: phonecam_media::BackgroundMode::Blur,
-            seg_failure_policy: phonecam_media::SegFailurePolicy::Convenience,
+            seg_failure_policy: phonecam_media::SegFailurePolicy::PrivacySafe,
             background_image_name: None,
+            person_focus: false,
+            face_exposure: false,
             auto_framing: false,
             group_framing: false,
             hand_gestures: false,
@@ -498,7 +502,7 @@ impl Default for CoreStatus {
     }
 }
 
-/// Metadata for a newer PhoneCam release published on GitHub Releases.
+/// Metadata for a newer CamWisp release published on GitHub Releases.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
     pub version: String,
@@ -540,6 +544,7 @@ pub struct UsbTetheringEndpoint {
 /// Everything the window draws.
 #[derive(Debug, Clone)]
 pub struct AppState {
+    pub preview_without_output: bool,
     pub core: Option<CoreState>,
     pub status: CoreStatus,
     pub settings: Settings,
@@ -581,7 +586,9 @@ pub struct AppState {
     /// Whether auto-framing tracking is currently locked via Open Palm gesture.
     pub tracking_locked: bool,
     /// Personal gesture calibration counts `[OpenPalm, PeaceV, ShakaCall]`.
+    pub calibration_samples: u8,
     pub prototype_counts: [u16; 3],
+    pub keypoint_gestures: Option<bool>,
     /// Currently calibrating gesture pose (`None` when idle).
     pub calibrating_gesture: Option<phonecam_media::HandGesture>,
     /// Serial of the specific ADB device currently holding the `adb reverse` tunnel, if any.
@@ -599,6 +606,7 @@ pub struct AppState {
     /// from `VisionSnapshot.portrait_bokeh_status` in phonecam-media; `None`
     /// (the default) hides the badge entirely.
     pub portrait_bokeh_status: Option<String>,
+    pub background_output: Option<&'static str>,
     /// Latest zebra/clipping report for the preview indicator. Filled by the
     /// runtime from `phonecam_media::effects::analyze_zebra` on the decoded
     /// BGRA frame; `None` (the default) hides the indicator.
@@ -620,6 +628,7 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
+            preview_without_output: false,
             core: None,
             status: CoreStatus::default(),
             settings: Settings::default(),
@@ -644,13 +653,16 @@ impl Default for AppState {
             gesture_action: None,
             tracking_locked: false,
             prototype_counts: [0, 0, 0],
+            keypoint_gestures: None,
             calibrating_gesture: None,
+            calibration_samples: 0,
             active_forwarding_serial: None,
             update_status: UpdateStatus::Idle,
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             vcam: VcamState::default(),
             ml_status: None,
             portrait_bokeh_status: None,
+            background_output: None,
             zebra_report: None,
             vcam_diagnostic_status: None,
             vcam_diagnostic_detail: None,
@@ -695,6 +707,32 @@ impl AppState {
     }
 
     pub fn status_summary(&self) -> StatusSummary {
+        if self.preview_without_output
+            && self.status.connected
+            && self.has_device()
+            && matches!(self.phase(), "connecting" | "connected")
+            && self.core.as_ref().is_some_and(|c| c.error.is_none())
+        {
+            let enabled = self.settings.vcam_enabled;
+            return StatusSummary {
+                headline: if enabled {
+                    "Camera output unavailable"
+                } else {
+                    "Preview only"
+                }
+                .into(),
+                detail: Some(
+                    if enabled {
+                        "Check virtual camera setup and retry."
+                    } else {
+                        "Enable virtual camera for calls."
+                    }
+                    .into(),
+                ),
+                tone: crate::theme::rules::StatusTone::Warn,
+                attention: enabled,
+            };
+        }
         crate::theme::rules::summarise_status(
             &crate::theme::rules::StatusInput {
                 connected: self.status.connected,
@@ -712,7 +750,7 @@ impl AppState {
                             || lower.contains("phonecam app") && lower.contains("not found")
                             || lower.contains("service") && lower.contains("not found")
                         {
-                            "Could not start PhoneCam on the phone. Please open the PhoneCam app on your phone and try again.".to_string()
+                            "Could not start CamWisp on the phone. Please open the CamWisp app on your phone and try again.".to_string()
                         } else if lower.contains("couldn't start video encoding") || lower.contains("encoder_failed") {
                             "The phone could not start video encoding. Try switching camera or lowering the resolution.".to_string()
                         } else {

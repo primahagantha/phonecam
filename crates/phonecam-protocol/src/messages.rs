@@ -710,7 +710,8 @@ impl FpsValue {
         match value {
             serde_json::Value::Number(n) => n
                 .as_u64()
-                .map(|v| Self::Fixed(v as u32))
+                .and_then(|v| u32::try_from(v).ok())
+                .map(Self::Fixed)
                 .unwrap_or(Self::Auto),
             _ => Self::Auto,
         }

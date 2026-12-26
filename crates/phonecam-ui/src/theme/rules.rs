@@ -68,13 +68,13 @@ pub struct StatusSummary {
 /// said "Camera ready" next to "No phone".
 pub fn summarise_status(input: &StatusInput) -> StatusSummary {
     if !input.connected {
-        // "PhoneCam is restarting it" would be a lie: the core is started once
+        // "CamWisp is restarting it" would be a lie: the core is started once
         // at app startup and never respawned. What continues in this state is
         // the retry.
         return StatusSummary {
             tone: StatusTone::Danger,
             headline: "Service not reachable".into(),
-            detail: Some("PhoneCam is retrying automatically.".into()),
+            detail: Some("CamWisp is retrying automatically.".into()),
             attention: true,
         };
     }
@@ -113,7 +113,7 @@ pub fn summarise_status(input: &StatusInput) -> StatusSummary {
             tone: StatusTone::Neutral,
             headline: "No phone connected".into(),
             detail: Some(if input.has_remembered_phone {
-                "Open PhoneCam on your phone and it reconnects on its own.".into()
+                "Open CamWisp on your phone and it reconnects on its own.".into()
             } else {
                 "Pair one to get started.".into()
             }),
@@ -195,7 +195,7 @@ pub fn vcam_chip_label(state: Option<&str>, registered: bool, name: Option<&str>
         return "Failed to register".into();
     }
     if state == Some("running") {
-        return name.unwrap_or("PhoneCam Camera").to_string();
+        return name.unwrap_or("CamWisp Camera").to_string();
     }
     if registered {
         return "Off".into();
@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(s.headline, "No phone connected");
         assert_eq!(
             s.detail.as_deref(),
-            Some("Open PhoneCam on your phone and it reconnects on its own.")
+            Some("Open CamWisp on your phone and it reconnects on its own.")
         );
 
         i.has_remembered_phone = false;
@@ -547,8 +547,8 @@ mod tests {
             "Failed to register"
         );
         assert_eq!(
-            vcam_chip_label(Some("running"), true, Some("PhoneCam Camera")),
-            "PhoneCam Camera"
+            vcam_chip_label(Some("running"), true, Some("CamWisp Camera")),
+            "CamWisp Camera"
         );
         assert_eq!(vcam_chip_label(Some("stopped"), true, None), "Off");
         assert_eq!(

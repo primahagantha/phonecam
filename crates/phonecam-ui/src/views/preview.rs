@@ -118,7 +118,7 @@ pub fn stage_content(state: &AppState, pairing_selected: usize) -> StageContent 
     let has_device = state.has_device();
 
     let title = if !connected {
-        "Starting PhoneCam"
+        "Starting CamWisp"
     } else if state.phase() == "reconnecting" {
         "Reconnecting to your phone"
     } else if has_device {
@@ -128,13 +128,13 @@ pub fn stage_content(state: &AppState, pairing_selected: usize) -> StageContent 
     };
 
     let body = if !connected {
-        "Starting local PhoneCam service. This usually takes a moment."
+        "Starting local CamWisp service. This usually takes a moment."
     } else if state.phase() == "reconnecting" {
-        "Your virtual camera holds the last frame while PhoneCam reconnects."
+        "Your virtual camera holds the last frame while CamWisp reconnects."
     } else if has_device {
         "Your phone is connected and ready to stream."
     } else {
-        "Scan the QR code with PhoneCam on your phone, or plug in a USB cable."
+        "Scan the QR code with CamWisp on your phone, or plug in a USB cable."
     };
 
     let action = if !connected {
@@ -143,7 +143,7 @@ pub fn stage_content(state: &AppState, pairing_selected: usize) -> StageContent 
         EmptyAction::StartStreaming {
             enabled: connected,
             title: (!connected)
-                .then(|| "The PhoneCam service is not connected".to_string())
+                .then(|| "The CamWisp service is not connected".to_string())
                 .or_else(|| (!has_device).then(|| "No phone is connected".to_string())),
         }
     } else {
@@ -420,7 +420,7 @@ pub fn pairing_stage_with_context(
     let title = if *expired {
         "Pairing code expired"
     } else {
-        "Scan QR code with PhoneCam"
+        "Scan QR code with CamWisp"
     };
     let sub = if *expired {
         "Codes work once and last five minutes.".to_string()
@@ -558,21 +558,18 @@ pub fn pairing_stage_with_context(
     }
 
     if !expired && *no_phone_broadcasting {
-        card = card.child(
-            div()
-                .mt(px(Space::PAD))
-                .w_full()
-                .child(crate::views::widgets::tinted_box(
-                    Tone::Warn,
-                    vec![div()
+        card = card.child(div().mt(px(Space::PAD)).w_full().child(
+            crate::views::widgets::tinted_box(
+                Tone::Neutral,
+                vec![div()
                         .font(Fonts::sans())
                         .text_size(px(Type::XS))
                         .line_height(px(Type::LINE_XS))
-                        .text_color(Status::WARN)
-                        .child("No phone is broadcasting on this network yet. Open PhoneCam on your phone and confirm both devices share the same Wi-Fi.")
+                        .text_color(Text::BODY)
+                        .child("On the same Wi-Fi, open CamWisp on your phone and scan this code.")
                         .into_any_element()],
-                )),
-        );
+            ),
+        ));
     }
 
     let copy_btn = (!*expired && !payload.is_empty()).then(|| {
@@ -711,9 +708,9 @@ fn empty_body(content: &StageContent, mut focus: Option<&mut FocusContext<'_>>) 
                     .text_center()
                     .text_color(Text::MUTED)
                     .child(if *remembered {
-                        "This PC remembers your phone. Open PhoneCam on it to reconnect automatically."
+                        "This PC remembers your phone. Open CamWisp on it to reconnect automatically."
                     } else {
-                        "Once connected, pick \"PhoneCam Camera\" in OBS, Zoom, Meet, or Discord."
+                        "Once connected, pick \"CamWisp Camera\" in OBS, Zoom, Meet, or Discord."
                     }),
             )
             .into_any_element(),
@@ -1540,7 +1537,7 @@ mod tests {
         let state = AppState::default();
         match stage_content(&state, 0) {
             StageContent::Empty { title, action, .. } => {
-                assert_eq!(title, "Starting PhoneCam");
+                assert_eq!(title, "Starting CamWisp");
                 assert_eq!(action, EmptyAction::WaitingForService);
             }
             other => panic!("expected the empty stage, got {other:?}"),

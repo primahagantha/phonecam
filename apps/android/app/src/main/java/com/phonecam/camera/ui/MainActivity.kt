@@ -328,7 +328,14 @@ private fun PhoneCamScreen(viewModel: PhoneCamViewModel) {
         permissionLauncher.launch(context.permissionsToRequest())
     }
     val scanQr: () -> Unit = {
-        scanLauncher.launch(Intent(context, QrScanActivity::class.java))
+        val supported = runCatching {
+            "TLSv1.3" in javax.net.ssl.SSLContext.getDefault().supportedSSLParameters.protocols
+        }.getOrDefault(false)
+        if (supported) {
+            scanLauncher.launch(Intent(context, QrScanActivity::class.java))
+        } else {
+            android.widget.Toast.makeText(context, R.string.tls_required, android.widget.Toast.LENGTH_LONG).show()
+        }
     }
     val startOrRequestCamera: () -> Unit = {
         if (cameraGranted) startOrRequestAudio() else requestCamera()
@@ -376,61 +383,34 @@ private fun PhoneCamScreen(viewModel: PhoneCamViewModel) {
         val report = pendingCrashReport!!
         val crashClipLabel = stringResource(R.string.clipboard_crash_report)
         AlertDialog(
-            onDismissRequest = {
-                com.phonecam.camera.protocol.CrashReporter.clearPendingCrashReport(context)
-                pendingCrashReport = null
-            },
-            containerColor = MaterialTheme.colorScheme.surface,
+            onDismissRequest = { pendingCrashReport = null },
             title = { Text(stringResource(R.string.crash_dialog_title)) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        stringResource(R.string.crash_dialog_body),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    InsetWell {
-                        Text(
-                            report.take(300) + if (report.length > 300) "..." else "",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(stringResource(R.string.crash_dialog_body))
+                    Text(report, style = MaterialTheme.typography.bodySmall)
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        clipboard.setPrimaryClip(ClipData.newPlainText(crashClipLabel, report))
-                        val intent = com.phonecam.camera.protocol.CrashReporter.buildGitHubIssueIntent(
-                            context = context,
-                            title = "[Crash] Android App Crash Report",
-                            bodyMarkdown = "### Crash Report\n```\n$report\n```",
-                        )
-                        runCatching { context.startActivity(intent) }
-                        com.phonecam.camera.protocol.CrashReporter.clearPendingCrashReport(context)
-                        pendingCrashReport = null
-                    },
-                    shape = PhoneCamShapes.Chip,
-                ) {
-                    Text(stringResource(R.string.action_report_github))
-                }
+                TextButton(onClick = {
+                    runCatching {
+                        context.startActivity(com.phonecam.camera.protocol.CrashReporter.buildGitHubIssueIntent(
+                            context, "[Crash] Android", report
+                        ))
+                    }.onFailure {
+                        android.widget.Toast.makeText(context, R.string.browser_failed, android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }) { Text(stringResource(R.string.action_report_github)) }
             },
             dismissButton = {
-                TextButton(
-                    onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        clipboard.setPrimaryClip(ClipData.newPlainText(crashClipLabel, report))
-                        com.phonecam.camera.protocol.CrashReporter.clearPendingCrashReport(context)
-                        pendingCrashReport = null
-                    },
-                    shape = PhoneCamShapes.Chip,
-                    colors = ButtonDefaults.textButtonColors(
-                        contentColor = PhoneCamStudioTheme.colors.actionText,
-                    ),
-                ) {
-                    Text(stringResource(R.string.action_copy_dismiss))
-                }
+                TextButton(onClick = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText(crashClipLabel, report))
+                }) { Text(stringResource(android.R.string.copy)) }
+                TextButton(onClick = {
+                    com.phonecam.camera.protocol.CrashReporter.clearPendingCrashReport(context)
+                    pendingCrashReport = null
+                }) { Text(stringResource(R.string.delete_report)) }
             },
         )
     }

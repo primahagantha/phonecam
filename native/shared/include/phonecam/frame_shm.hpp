@@ -96,6 +96,7 @@ class FrameWriter {
  private:
   FrameHeader* header_ = nullptr;
   uint8_t* base_ = nullptr;
+  size_t mappedBytes_ = 0;
   void* mapping_ = nullptr;
   void* backingFile_ = nullptr;
   uint32_t width_ = 0;
@@ -167,9 +168,9 @@ class FrameReader {
 };
 
 inline constexpr const wchar_t* kBufferSddl =
-    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)(A;;GRGW;;;LS)";
+    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;LS)";
 inline constexpr const wchar_t* kBufferDirSddl =
-    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGX;;;IU)(A;;GRGX;;;LS)";
+    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x1200ab;;;IU)(A;;GRGX;;;LS)";
 
 inline std::wstring SectionName() {
   // The Windows Frame Server may run as LocalService in another session. A
@@ -179,9 +180,7 @@ inline std::wstring SectionName() {
 }
 
 /**
- * Ensures `C:\ProgramData\PhoneCam` and `framebuffer-v2.bin` exist with
- * `kBufferDirSddl` and `kBufferSddl` (granting `IU` read/write so unelevated
- * interactive desktop runs work even after elevated install/registration).
+ * Secure the parent and any existing buffer. The publisher creates the file.
  * Sets `LastWriterError()` (including "Access is denied" when elevation is
  * needed) and returns false on failure.
  */

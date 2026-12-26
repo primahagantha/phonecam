@@ -339,7 +339,7 @@ class DiscoveryClient(
         val v: Int,
         val role: String,
         val serverId: String,
-        val name: String = "PhoneCam Desktop",
+        val name: String = "CamWisp Desktop",
         val host: String = "",
         val port: Int = Proto.SERVICE_PORT,
         val pairingOpen: Boolean = false,
@@ -380,7 +380,7 @@ class DiscoveryClient(
                 ?: return null
             return DiscoveredServer(
                 serverId = parsed.serverId,
-                name = parsed.name.ifBlank { "PhoneCam Desktop" },
+                name = parsed.name.ifBlank { "CamWisp Desktop" },
                 host = resolvedHost,
                 port = parsed.port,
                 pairingOpen = parsed.pairingOpen,

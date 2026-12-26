@@ -10,7 +10,7 @@
 //! **`--status` is the check that answers the real question.** Running
 //! `--register` and printing success only means the registrar did not error; the
 //! camera can still be missing from the device list, because of a stale CLSID key
-//! or a Frame Server that has not re-enumerated. A user then finds "PhoneCam
+//! or a Frame Server that has not re-enumerated. A user then finds "CamWisp
 //! camera not found" in OBS from an installer that said it worked. So the app
 //! asks `--status`, which exits non-zero unless the camera is actually
 //! enumerable, and reports that rather than assuming.
@@ -204,7 +204,7 @@ fn probe_linux_v4l2loopback() -> VcamStatusReport {
     } else {
         VcamStatusReport {
             state: RegistrationState::NotRegistered {
-                detail: "v4l2loopback is not loaded. Run: sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"PhoneCam Camera\"".into(),
+                detail: "v4l2loopback is not loaded. Run: sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"CamWisp Camera\"".into(),
             },
             backend: VcamBackend::V4l2Loopback,
             preferred_backend: VcamBackend::V4l2Loopback,
@@ -728,7 +728,7 @@ mod tests {
     #[test]
     fn parse_status_output_extracts_media_foundation_and_directshow_backends() {
         let mf_out = "\
-Virtual camera status check for 'PhoneCam Camera':
+Virtual camera status check for 'CamWisp Camera':
   backend: media_foundation
   preferred_backend: media_foundation
   installed: yes
@@ -740,7 +740,7 @@ Virtual camera status check for 'PhoneCam Camera':
         assert_eq!(mf.backend_label(), Some("Media Foundation (Windows 11)"));
 
         let ds_out = "\
-Virtual camera status check for 'PhoneCam Camera':
+Virtual camera status check for 'CamWisp Camera':
   backend: directshow
   preferred_backend: directshow
   installed: yes
@@ -752,7 +752,7 @@ Virtual camera status check for 'PhoneCam Camera':
         assert_eq!(ds.backend_label(), Some("DirectShow (Windows 10)"));
 
         let missing_out = "\
-Virtual camera status check for 'PhoneCam Camera':
+Virtual camera status check for 'CamWisp Camera':
   backend: none
   preferred_backend: directshow
   installed: no

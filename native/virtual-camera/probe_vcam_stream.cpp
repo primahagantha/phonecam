@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
   } else if (listOnly) {
     std::printf("\nRESULT: PhoneCam camera present.\n");
   } else {
-    std::printf("\nActivating PhoneCam Camera...\n");
+    std::printf("\nActivating CamWisp Camera...\n");
 
     IMFMediaSource* source = nullptr;
     hr = target->ActivateObject(IID_PPV_ARGS(&source));

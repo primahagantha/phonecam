@@ -4,7 +4,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=app.rc");
-    println!("cargo:rerun-if-changed=../../assets/icon.ico");
+    println!("cargo:rerun-if-changed=../../assets/camwisp.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -15,7 +15,7 @@ fn main() {
         Err(_) => return,
     };
     let rc_script = manifest_dir.join("app.rc");
-    let icon_path = manifest_dir.join("../../assets/icon.ico");
+    let icon_path = manifest_dir.join("../../assets/camwisp.ico");
     if !rc_script.is_file() || !icon_path.is_file() {
         println!(
             "cargo:warning=Skipping Windows icon embedding: missing {} or {}",
@@ -45,7 +45,7 @@ fn main() {
 
     match status {
         Ok(exit) if exit.success() && out_res.is_file() => {
-            println!("cargo:rustc-link-arg-bin=phonecam={}", out_res.display());
+            println!("cargo:rustc-link-arg-bin=camwisp={}", out_res.display());
         }
         Ok(exit) => {
             println!(

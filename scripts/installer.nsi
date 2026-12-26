@@ -4,8 +4,8 @@
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 
-Name "PhoneCam"
-OutFile "..\dist\installer\PhoneCam-Setup-1.6.4.exe"
+Name "CamWisp"
+OutFile "..\dist\installer\PhoneCam-Setup-1.6.5.exe"
 InstallDir "$PROGRAMFILES64\PhoneCam"
 InstallDirRegKey HKLM "Software\PhoneCam" "Install_Dir"
 RequestExecutionLevel admin
@@ -19,8 +19,8 @@ RequestExecutionLevel admin
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_RUN "$INSTDIR\phonecam.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Launch PhoneCam"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\camwisp.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Launch CamWisp"
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -28,21 +28,25 @@ RequestExecutionLevel admin
 
 !insertmacro MUI_LANGUAGE "English"
 
-Section "PhoneCam Core (required)" SecCore
+Section "CamWisp Core (required)" SecCore
   SectionIn RO
   SetRegView 64
 
-  ; Kill any running phonecam instances before installing
-  DetailPrint "Checking for running instances..."
-  nsExec::Exec 'taskkill /F /IM phonecam.exe'
+  DetailPrint "Android 10 or later with TLS 1.3 is required."
+  ; Preserve the user's live session if either version is running.
+  FindWindow $0 "PhoneCamTrayWindow"
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Quit CamWisp or PhoneCam from the system tray, then run setup again." /SD IDOK
+    Abort
+  ${EndIf}
 
-  ; Remove any pre-v1.6.4 shared-memory file/ACL so --register recreates it with tightened ACLs (no AU read)
+  ; Remove any pre-v1.6.4 shared-memory file/ACL so the unelevated publisher creates the owner-only mapping
   Delete "$COMMONPROGRAMDATA\PhoneCam\framebuffer-v2.bin"
 
   SetOutPath "$INSTDIR"
 
   ; Install unpacked binaries and resources (Windows 10 1809+ DirectShow & Windows 11 Media Foundation)
-  File "..\dist\unpacked\phonecam.exe"
+  File "..\dist\unpacked\camwisp.exe"
   File "..\dist\unpacked\PhoneCamVirtualCamera.dll"
   File "..\dist\unpacked\PhoneCamDirectShowCam.dll"
   File "..\dist\unpacked\phonecam-vcam-register.exe"
@@ -58,7 +62,7 @@ Section "PhoneCam Core (required)" SecCore
   SetOutPath "$INSTDIR"
 
   ; Register Virtual Camera (auto-selects Media Foundation on Win11, DirectShow on Win10 1809+)
-  DetailPrint "Registering PhoneCam virtual camera..."
+  DetailPrint "Registering CamWisp virtual camera..."
   nsExec::ExecToLog '"$INSTDIR\phonecam-vcam-register.exe" --register'
   Pop $0
   ${If} $0 != 0
@@ -69,38 +73,56 @@ Section "PhoneCam Core (required)" SecCore
   DetailPrint "Configuring Windows Defender Firewall rules..."
   nsExec::Exec 'netsh advfirewall firewall delete rule name="PhoneCam TCP"'
   nsExec::Exec 'netsh advfirewall firewall delete rule name="PhoneCam UDP"'
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="PhoneCam TCP" dir=in action=allow program="$INSTDIR\phonecam.exe" protocol=TCP localport=48721 profile=private'
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="PhoneCam UDP" dir=in action=allow program="$INSTDIR\phonecam.exe" protocol=UDP localport=48720 profile=private'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="PhoneCam TCP" dir=in action=allow program="$INSTDIR\camwisp.exe" protocol=TCP localport=48721 remoteip=localsubnet profile=private'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "Warning: failed to add PhoneCam TCP firewall rule (exit $0)."
+  ${EndIf}
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="PhoneCam UDP" dir=in action=allow program="$INSTDIR\camwisp.exe" protocol=UDP localport=48720 remoteip=localsubnet profile=private'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "Warning: failed to add PhoneCam UDP firewall rule (exit $0)."
+  ${EndIf}
 
   ; Write installation path into registry
   WriteRegStr HKLM "Software\PhoneCam" "Install_Dir" "$INSTDIR"
 
   ; Write uninstaller and Add/Remove Programs entry
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayName" "PhoneCam"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayVersion" "1.6.4"
-  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "Publisher" "PhoneCam"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayName" "CamWisp"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayVersion" "1.6.5"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "Publisher" "CamWisp"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "DisplayIcon" "$INSTDIR\icon.ico"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "NoModify" 1
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneCam" "NoRepair" 1
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  ; Retire only known old shortcuts and the legacy executable after installation.
+  Delete "$DESKTOP\PhoneCam.lnk"
+  Delete "$SMPROGRAMS\PhoneCam\PhoneCam.lnk"
+  Delete "$SMPROGRAMS\PhoneCam\Uninstall PhoneCam.lnk"
+  RMDir "$SMPROGRAMS\PhoneCam"
+  Delete "$INSTDIR\phonecam.exe"
 
   ; Shortcuts
-  CreateDirectory "$SMPROGRAMS\PhoneCam"
-  CreateShortcut "$SMPROGRAMS\PhoneCam\PhoneCam.lnk" "$INSTDIR\phonecam.exe" "" "$INSTDIR\icon.ico" 0
-  CreateShortcut "$SMPROGRAMS\PhoneCam\Uninstall PhoneCam.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\icon.ico" 0
-  CreateShortcut "$DESKTOP\PhoneCam.lnk" "$INSTDIR\phonecam.exe" "" "$INSTDIR\icon.ico" 0
+  CreateDirectory "$SMPROGRAMS\CamWisp"
+  CreateShortcut "$SMPROGRAMS\CamWisp\CamWisp.lnk" "$INSTDIR\camwisp.exe" "" "$INSTDIR\icon.ico" 0
+  CreateShortcut "$SMPROGRAMS\CamWisp\Uninstall CamWisp.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\icon.ico" 0
+  CreateShortcut "$DESKTOP\CamWisp.lnk" "$INSTDIR\camwisp.exe" "" "$INSTDIR\icon.ico" 0
 
 SectionEnd
 
 Section "Uninstall"
   SetRegView 64
   ; Stop running phonecam
-  nsExec::Exec 'taskkill /F /IM phonecam.exe'
+  nsExec::Exec 'taskkill /F /IM camwisp.exe'
 
   ; Unregister Virtual Camera
-  DetailPrint "Unregistering PhoneCam virtual camera..."
+  DetailPrint "Unregistering CamWisp virtual camera..."
   nsExec::ExecToLog '"$INSTDIR\phonecam-vcam-register.exe" --unregister'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "Warning: virtual camera unregistration exited with code $0."
+  ${EndIf}
 
   ; Remove Windows Defender Firewall rules
   DetailPrint "Removing Windows Defender Firewall rules..."
@@ -108,10 +130,10 @@ Section "Uninstall"
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="PhoneCam UDP"'
 
   ; Remove shortcuts
-  Delete "$DESKTOP\PhoneCam.lnk"
-  Delete "$SMPROGRAMS\PhoneCam\PhoneCam.lnk"
-  Delete "$SMPROGRAMS\PhoneCam\Uninstall PhoneCam.lnk"
-  RMDir "$SMPROGRAMS\PhoneCam"
+  Delete "$DESKTOP\CamWisp.lnk"
+  Delete "$SMPROGRAMS\CamWisp\CamWisp.lnk"
+  Delete "$SMPROGRAMS\CamWisp\Uninstall CamWisp.lnk"
+  RMDir "$SMPROGRAMS\CamWisp"
 
   ; Remove optional local AI vision models, checksum sidecars & ONNX Runtime
   Delete "$INSTDIR\models\*.onnx"
@@ -122,10 +144,10 @@ Section "Uninstall"
   ; Remove shared-memory framebus backing file & ProgramData directory
   DetailPrint "Cleaning $COMMONPROGRAMDATA\PhoneCam framebus..."
   Delete "$COMMONPROGRAMDATA\PhoneCam\framebuffer-v2.bin"
-  RMDir /r "$COMMONPROGRAMDATA\PhoneCam"
+  RMDir "$COMMONPROGRAMDATA\PhoneCam"
 
   ; Remove installed files
-  Delete "$INSTDIR\phonecam.exe"
+  Delete "$INSTDIR\camwisp.exe"
   Delete "$INSTDIR\PhoneCamVirtualCamera.dll"
   Delete "$INSTDIR\PhoneCamDirectShowCam.dll"
   Delete "$INSTDIR\phonecam-vcam-register.exe"

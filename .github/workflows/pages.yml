@@ -6,6 +6,8 @@ on:
       - master
     paths:
       - "website/**"
+      - "release-gate.json"
+      - "scripts/prepare_site.py"
       - "assets/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -30,10 +32,17 @@ jobs:
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
+      - name: Match downloads to the latest published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/release.json"
+          python3 scripts/prepare_site.py "$RUNNER_TEMP/release.json"
+
       - name: Copy root assets into website
         run: |
           mkdir -p website/assets
-          cp assets/demo.gif assets/hero-showcase.png assets/optics-compare.png assets/benchmarks-v1.6.4.svg assets/logo.png assets/logo.svg assets/screenshot-android.png assets/screenshot-desktop.png website/assets/
+          cp assets/demo.gif assets/hero-showcase.png assets/optics-compare.png assets/benchmarks-v1.6.4.svg assets/camwisp.png assets/camwisp.svg assets/screenshot-android.png assets/screenshot-desktop.png website/assets/
 
       - name: Upload website artifact
         uses: actions/upload-pages-artifact@v3

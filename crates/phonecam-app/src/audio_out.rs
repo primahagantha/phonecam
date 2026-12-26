@@ -56,12 +56,11 @@ pub const MAX_SYNC_OFFSET_US: i64 = 1_000_000;
 /// the video timestamps — the audio is *behind* the video (lip-sync lag).
 /// Negative means the audio is ahead of the video.
 ///
-/// Note: the phone wire format carries no audio timestamp (audio is raw PCM
-/// chunks), so the runtime feeds desktop-monotonic arrival times for both
-/// streams; the result is therefore a desktop arrival-skew measurement, not
-/// a phone-clock PTS difference. Arrival jitter between the two independent
-/// channels (network, decode queueing) also shows up in the samples; the
-/// EMA attenuates that jitter so the readout tracks the sustained skew.
+/// Note: the phone wire format carries a 20-byte big-endian `PCMA` header with
+/// `pts_us` timestamps aligned to the video monotonic clock base, allowing the
+/// runtime to measure end-to-end phone-clock A/V skew directly (falling back to
+/// arrival skew if timestamps are absent). Arrival jitter between the two
+/// independent channels (network, decode queueing) is attenuated by the EMA.
 #[derive(Debug, Clone, Copy)]
 pub struct SyncEstimator {
     /// EMA of the clamped sample offset in microseconds, scaled by 256.

@@ -1,6 +1,6 @@
 //! On-demand Win32 debug console management.
 //!
-//! PhoneCam launches on Windows with `windows_subsystem = "windows"` so normal
+//! CamWisp launches on Windows with `windows_subsystem = "windows"` so normal
 //! desktop sessions never flash an unwanted `CMD` window. When `--console` is
 //! passed on the CLI or the user toggles "Show debug console (CMD)" in
 //! Preferences, this module attaches to a parent console or allocates a hidden-`[X]`
@@ -53,7 +53,7 @@ mod imp {
         // SAFETY: `hwnd` is a non-null HWND returned by `GetConsoleWindow`.
         // `GetSystemMenu(hwnd, false)` returns either null or the window's system
         // menu handle, and `DeleteMenu` with `MF_BYCOMMAND` safely removes `SC_CLOSE`
-        // if present so closing the debug console cannot terminate `phonecam.exe`.
+        // if present so closing the debug console cannot terminate `camwisp.exe`.
         unsafe {
             let hmenu = GetSystemMenu(hwnd, false);
             if !hmenu.0.is_null() {
@@ -86,10 +86,10 @@ mod imp {
 
                 if let Some(hwnd) = has_console_window() {
                     if allocated_new {
-                        // SAFETY: `w!("PhoneCam Debug Console")` is a static null-terminated
+                        // SAFETY: `w!("CamWisp Debug Console")` is a static null-terminated
                         // UTF-16 string literal; `SetConsoleTitleW` reads it synchronously.
                         unsafe {
-                            let _ = SetConsoleTitleW(w!("PhoneCam Debug Console"));
+                            let _ = SetConsoleTitleW(w!("CamWisp Debug Console"));
                         }
                         disable_close_button(hwnd);
                     }

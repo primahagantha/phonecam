@@ -324,7 +324,7 @@ class PeerConnection(
                 mapped
             } catch (timeout: SocketTimeoutException) {
                 runCatching { activeSocket.close() }
-                DialResult.Unreachable("The PC didn't respond. Check that PhoneCam Desktop is running.")
+                DialResult.Unreachable("The PC didn't respond. Check that CamWisp Desktop is running.")
             } catch (ssl: SSLException) {
                 runCatching { activeSocket.close() }
                 Log.w(TAG, "TLS handshake to $host:$port failed: ${ssl.javaClass.simpleName}: ${ssl.message}")

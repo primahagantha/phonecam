@@ -237,7 +237,7 @@ object BugReport {
     ): String {
         val builder = StringBuilder()
 
-        builder.appendLine("PhoneCam bug report")
+        builder.appendLine("CamWisp bug report")
         builder.appendLine(SEPARATOR)
         builder.appendLine("App version   : $appVersion")
         builder.appendLine("Device id     : ${Log.redact(deviceId)}")

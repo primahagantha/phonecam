@@ -1,4 +1,4 @@
-# PhoneCam Platform Support & Roadmap
+# CamWisp Platform Support & Roadmap
 
 This document reflects the **verified current status** of each platform and output pipeline in PhoneCam, separating what works today from experimental work and future roadmap targets.
 
@@ -48,7 +48,7 @@ The NSIS installer (`PhoneCam-Setup-<version>.exe`) registers the appropriate ba
    ```cmd
    phonecam-vcam-register.exe --status
    ```
-3. Launch via `run-portable.bat` or `phonecam.exe`.
+3. Launch via `run-portable.bat` or `camwisp.exe`.
 4. To unregister later, run `phonecam-vcam-register.exe --unregister` (or `uninstall-virtual-camera.bat`) as administrator.
 
 ---

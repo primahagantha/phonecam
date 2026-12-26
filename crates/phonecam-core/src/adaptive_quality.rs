@@ -289,6 +289,7 @@ pub struct AdaptiveQuality {
     /// phone actually reached was dropped, and the ladder walked two steps for
     /// one period of trouble.
     pending: Option<QualityRung>,
+    pending_since_ms: i64,
 }
 
 impl Default for AdaptiveQuality {
@@ -298,6 +299,8 @@ impl Default for AdaptiveQuality {
 }
 
 impl AdaptiveQuality {
+    const PENDING_TIMEOUT_MS: i64 = 10_000;
+
     pub fn new() -> Self {
         Self {
             enabled: true,
@@ -305,6 +308,7 @@ impl AdaptiveQuality {
             bad_since_ms: -1,
             clean_since_ms: -1,
             pending: None,
+            pending_since_ms: -1,
         }
     }
 
@@ -319,6 +323,7 @@ impl AdaptiveQuality {
     pub fn confirm(&mut self, rung: QualityRung) {
         if self.pending == Some(rung) {
             self.pending = None;
+            self.pending_since_ms = -1;
         }
     }
 
@@ -349,6 +354,7 @@ impl AdaptiveQuality {
     /// so stale dwell timers or unconfirmed adaptive targets do not fight the user.
     pub fn reset_pending_and_streaks(&mut self) {
         self.pending = None;
+        self.pending_since_ms = -1;
         self.reset_streaks();
     }
 
@@ -388,7 +394,14 @@ impl AdaptiveQuality {
         // One change at a time: waiting costs at most one dwell and keeps the
         // request and the announcement paired.
         if self.pending.is_some() {
-            return QualityDecision::hold();
+            if self.pending_since_ms >= 0
+                && now_ms.saturating_sub(self.pending_since_ms) >= Self::PENDING_TIMEOUT_MS
+            {
+                self.pending = None;
+                self.pending_since_ms = -1;
+            } else {
+                return QualityDecision::hold();
+            }
         }
 
         let can_step_down = sample.current.step_down().is_some();
@@ -401,6 +414,7 @@ impl AdaptiveQuality {
             if let Some(target) = sample.current.step_down() {
                 self.reset_streaks();
                 self.pending = Some(target);
+                self.pending_since_ms = now_ms;
                 return QualityDecision {
                     action: QualityAction::StepDown(target),
                     reason:
@@ -421,6 +435,7 @@ impl AdaptiveQuality {
                 };
                 self.reset_streaks();
                 self.pending = Some(target);
+                self.pending_since_ms = now_ms;
                 return QualityDecision {
                     action: QualityAction::StepDown(target),
                     reason,
@@ -435,6 +450,7 @@ impl AdaptiveQuality {
             if let Some(target) = sample.current.step_up() {
                 self.reset_streaks();
                 self.pending = Some(target);
+                self.pending_since_ms = now_ms;
                 return QualityDecision {
                     action: QualityAction::StepUp(target),
                     reason: "The stream has been stable. Raising quality.",

@@ -1,11 +1,11 @@
 ========================================================================
-                     PHONECAM v1.5.3
+                     CamWisp
   100% Open-Source Android-to-PC Webcam in Native Rust + GPUI + C++
 ========================================================================
 
 CONTENTS OF THIS PACKAGE:
 -------------------------
-1. phonecam.exe                  - Native Rust desktop app (GPUI + openh264)
+1. camwisp.exe                  - Native Rust desktop app (GPUI + openh264)
 2. run-portable.bat              - Portable launcher (checks vcam + sets ADB PATH)
 3. PhoneCam.apk                  - Android Camera2 + MediaCodec H.264 client app
 4. PhoneCamVirtualCamera.dll     - Windows 11 Media Foundation vcam DLL (built via scripts/build-vcam.ps1)
@@ -21,21 +21,21 @@ Step 1: Register the Windows Virtual Camera (One-Time Setup)
   - Right-click `install-virtual-camera.bat` and choose "Run as administrator".
   - This automatically selects Windows 11 Media Foundation (`PhoneCamVirtualCamera.dll`)
     or Windows 10 DirectShow (`PhoneCamDirectShowCam.dll`) and registers
-    "PhoneCam Camera" so OBS, Zoom, Discord, Teams, and browsers can select it.
+    "CamWisp Camera" so OBS, Zoom, Discord, Teams, and browsers can select it.
 
-Step 2: Install PhoneCam on your Android phone
+Step 2: Install CamWisp on your Android phone
   - Copy `PhoneCam.apk` to your phone and install it (allow "Install unknown apps"),
     OR connect via USB with USB Debugging enabled and click "Install app on phone"
-    in the PhoneCam desktop Setup tab.
+    in the CamWisp desktop Setup tab.
   - Note: If `PhoneCam.apk` is missing or empty in a dev build, download the latest
     APK from https://github.com/primahagantha/phonecam/releases
 
 Step 3: Allow Firewall Ports (Wi-Fi Mode) & Connect
-  - USB: Plug in your phone with USB Debugging ON. PhoneCam runs
+  - USB: Plug in your phone with USB Debugging ON. CamWisp runs
     `adb reverse tcp:48721 tcp:48721` automatically.
   - Wi-Fi: Ensure PC and phone are on the same LAN. If Windows Defender Firewall
-    prompts for `phonecam.exe`, allow Private networks (TCP 48721 & UDP 48720).
-    Scan the QR code in the desktop app from the Android app.
+    prompts for `camwisp.exe`, allow Private networks (TCP 48721 & UDP 48720).
+    Scan the desktop QR code with CamWisp and approve the matching code on your PC.
 
 AUDIO ROUTING:
 --------------

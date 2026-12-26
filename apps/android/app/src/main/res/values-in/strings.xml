@@ -1,16 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">PhoneCam</string>
+    <string name="app_name">CamWisp</string>
     <string name="app_tagline">Ponsel Anda, sebagai webcam untuk PC</string>
 
     <!-- Foreground service notification -->
-    <string name="notification_channel_name">Sesi PhoneCam</string>
-    <string name="notification_channel_description">Menampilkan apakah PhoneCam siap atau sedang streaming.</string>
-    <string name="notification_title_ready">PhoneCam siap</string>
-    <string name="notification_title_connecting">PhoneCam sedang menghubungkan</string>
-    <string name="notification_title_streaming">PhoneCam sedang streaming</string>
-    <string name="notification_title_error">PhoneCam perlu perhatian</string>
-    <string name="notification_text_idle">Menunggu PhoneCam Desktop.</string>
+    <string name="notification_channel_name">Sesi CamWisp</string>
+    <string name="notification_channel_description">Menampilkan apakah CamWisp siap atau sedang streaming.</string>
+    <string name="notification_title_ready">CamWisp siap</string>
+    <string name="notification_title_connecting">CamWisp sedang menghubungkan</string>
+    <string name="notification_title_streaming">CamWisp sedang streaming</string>
+    <string name="notification_title_error">CamWisp perlu perhatian</string>
+    <string name="notification_text_idle">Menunggu CamWisp Desktop.</string>
     <string name="notification_text_connecting">Mencari PC Anda...</string>
     <string name="notification_text_connecting_to">Menghubungi %1$s</string>
     <string name="notification_text_connected">Terhubung ke %1$s</string>
@@ -18,14 +18,14 @@
     <string name="notification_text_streaming_unknown">Streaming ke PC Anda</string>
     <string name="notification_action_stop">Berhenti</string>
     <string name="toast_stream_stopped">Stream dihentikan.</string>
-    <string name="toast_session_stopped">PhoneCam dihentikan.</string>
+    <string name="toast_session_stopped">CamWisp dihentikan.</string>
 
     <!-- Permissions -->
     <string name="permission_title">Akses kamera</string>
-    <string name="permission_rationale">PhoneCam mengirimkan kamera ponsel ini ke PC melalui jaringan Anda sendiri. Tidak ada yang direkam dan tidak ada yang diunggah.</string>
+    <string name="permission_rationale">CamWisp mengirimkan kamera ponsel ini ke PC melalui jaringan Anda sendiri. Tidak ada yang direkam dan tidak ada yang diunggah.</string>
     <string name="permission_action_grant">Izinkan akses kamera</string>
     <string name="permission_denied_title">Akses kamera mati</string>
-    <string name="permission_denied_body">PhoneCam tidak dapat streaming tanpa akses kamera. Aktifkan di Pengaturan lalu jalankan PhoneCam kembali.</string>
+    <string name="permission_denied_body">CamWisp tidak dapat streaming tanpa akses kamera. Aktifkan di Pengaturan lalu jalankan CamWisp kembali.</string>
     <string name="permission_action_settings">Buka pengaturan</string>
     <string name="notification_permission_warning">Notifikasi mati, sehingga status streaming tidak akan muncul di panel notifikasi. Streaming tetap berjalan.</string>
     <string name="usb_hint_title">Debugging USB</string>
@@ -35,8 +35,8 @@
     <!-- Connection -->
     <string name="section_connection">Koneksi</string>
     <string name="section_connection_subtitle">Wi-Fi (Jaringan Sama) atau Kabel USB</string>
-    <string name="action_start_session">Mulai PhoneCam</string>
-    <string name="action_stop_session">Hentikan PhoneCam</string>
+    <string name="action_start_session">Mulai CamWisp</string>
+    <string name="action_stop_session">Hentikan CamWisp</string>
     <string name="action_start_short">Mulai</string>
     <string name="action_stop_short">Hentikan</string>
     <string name="action_oled_short">OLED</string>
@@ -45,16 +45,16 @@
     <string name="action_scan_qr">Pindai kode pairing</string>
     <string name="action_connect">Hubungkan</string>
     <string name="action_forget_pairing">Lupakan PC ini</string>
-    <string name="session_stopped">PhoneCam berhenti. Mulai untuk mencari PC Anda.</string>
-    <string name="session_running">PhoneCam tetap berjalan saat layar ini dibuka atau ditutup.</string>
-    <string name="stream_start_hint">PhoneCam Desktop memulai dan menghentikan stream. Ponsel ini dapat mengakhirinya dengan memutus koneksi.</string>
+    <string name="session_stopped">CamWisp berhenti. Mulai untuk mencari PC Anda.</string>
+    <string name="session_running">CamWisp tetap berjalan saat layar ini dibuka atau ditutup.</string>
+    <string name="stream_start_hint">CamWisp Desktop memulai dan menghentikan stream. Ponsel ini dapat mengakhirinya dengan memutus koneksi.</string>
     <string name="section_phone_preview">Ponsel ini</string>
     <string name="preview_toggle_title">Tampilkan gambar di ponsel ini</string>
     <string name="preview_toggle_body">Viewfinder adalah output kamera kedua. Mematikannya menghemat daya dan suhu — PC Anda tetap menerima gambar.</string>
     <string name="preview_toggle_streaming_note">Perubahan langsung diterapkan. PC Anda tetap menerima gambar dalam kondisi apa pun.</string>
     <string name="discovered_title">PC di jaringan ini</string>
-    <string name="discovered_empty">Belum ada PC ditemukan. Pastikan PhoneCam Desktop berjalan di jaringan yang sama, atau pindai kode pairing-nya.</string>
-    <string name="discovered_empty_not_found">Tidak ada yang menjawab pencarian tersebut. Periksa apakah PhoneCam Desktop berjalan di jaringan yang sama, atau pindai kode pairing-nya.</string>
+    <string name="discovered_empty">Belum ada PC ditemukan. Pastikan CamWisp Desktop berjalan di jaringan yang sama, atau pindai kode pairing-nya.</string>
+    <string name="discovered_empty_not_found">Tidak ada yang menjawab pencarian tersebut. Periksa apakah CamWisp Desktop berjalan di jaringan yang sama, atau pindai kode pairing-nya.</string>
     <string name="search_status_searching">Mencari PC Anda...</string>
     <string name="search_status_not_found">Tidak ada PC yang menjawab pencarian.</string>
     <plurals name="search_status_found">
@@ -76,7 +76,7 @@
     <string name="manual_hint">Gunakan ini jika penemuan otomatis diblokir di jaringan Wi-Fi Anda. Port default adalah 48721. Untuk kabel USB, gunakan 127.0.0.1.</string>
     <string name="error_invalid_host">Masukkan alamat PC Anda, misalnya 192.168.1.24.</string>
     <string name="error_invalid_port">Masukkan port antara 1 dan 65535.</string>
-    <string name="error_invalid_qr">Kode tersebut bukan kode pairing PhoneCam.</string>
+    <string name="error_invalid_qr">Kode tersebut bukan kode pairing CamWisp.</string>
     <string name="qr_scan_prompt">Arahkan kamera ke kode di PC Anda</string>
     <string name="paired_message">Memasangkan dengan %1$s</string>
     <string name="forgotten_message">PC ini telah dilupakan.</string>
@@ -152,7 +152,7 @@
     <string name="quality_ladder_title">Tingkat kualitas</string>
     <string name="quality_ladder_note">Tingkat yang terisi adalah yang sedang dikirim. Tingkat bergaris tepi didukung tetapi tidak digunakan.</string>
     <string name="settings_title">Pengaturan gambar</string>
-    <string name="settings_note">Pengaturan ini mengikuti permintaan PC Anda. Ubah di PhoneCam Desktop.</string>
+    <string name="settings_note">Pengaturan ini mengikuti permintaan PC Anda. Ubah di CamWisp Desktop.</string>
     <string name="capability_available">Didukung</string>
     <string name="capability_unavailable">Tidak didukung</string>
     <string name="token_state_in_use">Digunakan</string>
@@ -169,7 +169,7 @@
     <string name="camera_external_main">Eksternal Utama</string>
     <string name="camera_external_numbered">Eksternal #%1$d (ID %2$s)</string>
     <string name="camera_id">Kamera %1$s</string>
-    <string name="video_controls_note">Pilih resolusi dan frame rate secara terpisah; perubahan langsung disinkronkan dengan PhoneCam Desktop.</string>
+    <string name="video_controls_note">Pilih resolusi dan frame rate secara terpisah; perubahan langsung disinkronkan dengan CamWisp Desktop.</string>
     <string name="resolution_auto">Otomatis</string>
     <string name="resolution_4k">4K</string>
     <string name="resolution_1440p">1440p</string>
@@ -221,7 +221,7 @@
     <!-- Notices and errors -->
     <string name="banner_notice_title">Menggunakan pengaturan yang didukung</string>
     <string name="banner_approval_title">Menunggu PC Anda</string>
-    <string name="banner_error_title">PhoneCam tidak dapat melanjutkan</string>
+    <string name="banner_error_title">CamWisp tidak dapat melanjutkan</string>
     <string name="banner_local_title">Perhatian</string>
     <string name="action_retry">Coba lagi</string>
 
@@ -247,7 +247,7 @@
     <string name="action_copy_report">Salin laporan</string>
     <string name="action_send_report">Kirim laporan</string>
     <string name="diagnostics_report_copied">Laporan disalin. Tempelkan di mana pun Anda ingin memperbaikinya.</string>
-    <string name="report_subject">Laporan bug PhoneCam</string>
+    <string name="report_subject">Laporan bug CamWisp</string>
 
     <!-- Toasts -->
     <string name="toast_camera_switched">Beralih ke %1$s</string>
@@ -282,7 +282,7 @@
     <string name="reconnecting_lan">Menghubungkan ulang lewat Wi-Fi ke %1$s…</string>
     <string name="action_cancel">Batal</string>
     <string name="crash_dialog_title">Crash Sesi Terdeteksi</string>
-    <string name="crash_dialog_body">PhoneCam berhenti tiba-tiba pada sesi sebelumnya. Anda dapat melaporkannya ke GitHub untuk membantu kami memperbaikinya dengan cepat.</string>
+    <string name="crash_dialog_body">CamWisp berhenti tiba-tiba pada sesi sebelumnya. Anda dapat melaporkannya ke GitHub untuk membantu kami memperbaikinya dengan cepat.</string>
     <string name="action_report_github">Laporkan ke GitHub</string>
     <string name="action_copy_dismiss">Salin &amp; Tutup</string>
     <string name="action_close">Tutup</string>
@@ -293,11 +293,11 @@
     <string name="anti_flicker_off">Mati</string>
     <string name="clipboard_crash_report">Laporan Crash</string>
     <string name="clipboard_diagnostics_report">Laporan Diagnostik</string>
-    <string name="clipboard_log">Log PhoneCam</string>
+    <string name="clipboard_log">Log CamWisp</string>
 
     <!-- Software updates (manual, user-initiated only) -->
     <string name="section_updates">Pembaruan Perangkat Lunak</string>
-    <string name="updates_subtitle">Hanya memeriksa GitHub Releases saat Anda mengetuk tombol di bawah. PhoneCam tidak pernah memeriksa di latar belakang.</string>
+    <string name="updates_subtitle">Hanya memeriksa GitHub Releases saat Anda mengetuk tombol di bawah. CamWisp tidak pernah memeriksa di latar belakang.</string>
     <string name="updates_current_version">Versi saat ini</string>
     <string name="action_check_updates">Periksa Pembaruan</string>
     <string name="action_download_github">Unduh di GitHub</string>
@@ -312,4 +312,7 @@
     <string name="updates_error_no_release">Belum ada rilis publik yang ditemukan di GitHub.</string>
     <string name="updates_error_server">GitHub mengembalikan respons tak terduga (HTTP %1$s).</string>
     <string name="updates_error_invalid_response">Menerima respons yang tidak dapat dibaca dari GitHub.</string>
+    <string name="tls_required">TLS 1.3 diperlukan. Gunakan Android 10 atau lebih baru.</string>
+    <string name="browser_failed">GitHub tidak dapat dibuka. Salin laporan atau coba lagi.</string>
+    <string name="delete_report">Hapus laporan</string>
 </resources>

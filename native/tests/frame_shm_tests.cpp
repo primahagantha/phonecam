@@ -76,7 +76,7 @@ bool TestFrameReaderSeqlockAndSddl() {
     CHECK(writer.Open(path, kWidth, kHeight));
 
     // Verify SDDL excludes Authenticated Users (AU) to prevent cross-user eavesdropping,
-    // and grants Interactive Users (IU) and LocalService (LS) read+write (GRGW) without GENERIC_ALL.
+    // and excludes Interactive Users, grants LocalService (LS) read+write (GRGW) without GENERIC_ALL.
     PSECURITY_DESCRIPTOR sd = nullptr;
     PACL dacl = nullptr;
     const DWORD secErr = GetNamedSecurityInfoW(
@@ -107,8 +107,6 @@ bool TestFrameReaderSeqlockAndSddl() {
             foundAuAce = true;
           } else if (EqualSid(&allowed->SidStart, iuSidBuf)) {
             foundIuAce = true;
-            CHECK((allowed->Mask & (FILE_GENERIC_READ | FILE_GENERIC_WRITE)) ==
-                  (FILE_GENERIC_READ | FILE_GENERIC_WRITE));
           } else if (EqualSid(&allowed->SidStart, lsSidBuf)) {
             foundLsAce = true;
             CHECK((allowed->Mask & (FILE_GENERIC_READ | FILE_GENERIC_WRITE)) ==
@@ -119,7 +117,9 @@ bool TestFrameReaderSeqlockAndSddl() {
     }
     LocalFree(sd);
     CHECK(!foundAuAce);
-    CHECK(foundIuAce);
+    CHECK(!foundIuAce);
+    FrameWriter competitor;
+    CHECK(!competitor.Open(path, kWidth, kHeight));
     CHECK(foundLsAce);
 
     std::vector<uint8_t> payload(nv12Bytes);

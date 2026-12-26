@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.6.5] — Live Score
+
+- PhoneCam becomes CamWisp. The desktop executable is `camwisp.exe` and the Windows device is **CamWisp Camera**. Existing Android package identity, data directories and download filenames are retained.
+- QR pairing now requires desktop approval. Automatic APK upgrades check the bundled package and never uninstall the app on failure.
+- Face focus can operate independently of framing. Hand calibration stages five samples. Finger pointer pauses gesture commands. Halo, Cat ears and Focus frame use local landmarks.
+- New profiles cover video when the segmentation mask expires. The desktop distinguishes an active cutout from a visible room.
+- Camera output requires a committed frame. Frame sharing restricts file access to the owner, privileged accounts and LocalService. Other processes under the owner account can still access frames.
+- Vision remains experimental. Physical-device performance, multi-session use and compatibility across call apps are pending verification.
+
 ## [1.6.4] - 2026-12-20 — "Nice Score"
 
 ### Security
@@ -35,6 +44,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `DesktopToPhone::SetFocusRegion` (with `auto_ae` flag) and `DesktopToPhone::RequestKeyframe` wire messages on both Rust and Kotlin, wired with Android `CONTROL_AF_REGIONS`/`CONTROL_AE_REGIONS` and new unit tests (`ControlMessagesV164Test`, `DiscoveryRateLimiterTest`).
 - **Website & Visual Showcase Refresh (`assets/`, `website/`, `README.md`)**:
   - Replaced legacy demo captures with studio-grade `assets/hero-showcase.png`, `assets/optics-compare.png`, and real measured SVG benchmark charts (`--release` data).
+
+---
+
+## [1.6.3] - 2026-12-18
+
+### Fixed
+- **Desktop UI Rail Layout (`phonecam-ui`)**:
+  - Prevented rail rows from collapsing to min-content width (`c69a624`).
 
 ---
 

@@ -1,5 +1,5 @@
 name: "🐛 Bug Report"
-description: "File a bug report to help us improve PhoneCam"
+description: "File a bug report to help us improve CamWisp"
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -11,8 +11,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: PhoneCam Desktop Version
-      description: What version of PhoneCam are you running? (e.g., v1.0.0, Git commit hash)
+      label: CamWisp Desktop Version
+      description: What version of CamWisp are you running? (e.g., v1.0.0, Git commit hash)
       placeholder: "e.g. 1.0.0"
     validations:
       required: true
@@ -21,7 +21,7 @@ body:
     id: os
     attributes:
       label: Operating System
-      description: What OS are you running the PhoneCam desktop app on?
+      description: What OS are you running the CamWisp desktop app on?
       options:
         - Windows 11
         - Windows 10
@@ -34,7 +34,7 @@ body:
     id: phone_info
     attributes:
       label: Phone Model & Android Version
-      description: What Android device and OS version is the PhoneCam camera app running on?
+      description: What Android device and OS version is the CamWisp camera app running on?
       placeholder: "e.g. Google Pixel 7 (Android 14) / Samsung Galaxy S23 (One UI 6.0)"
     validations:
       required: true
@@ -66,8 +66,8 @@ body:
       label: Steps to Reproduce
       description: Exact steps to reproduce the behavior.
       placeholder: |
-        1. Open PhoneCam desktop app
-        2. Launch PhoneCam on Android device
+        1. Open CamWisp desktop app
+        2. Launch CamWisp on Android device
         3. Connect via USB / Wi-Fi
         4. See error...
     validations:
@@ -87,7 +87,7 @@ body:
     attributes:
       label: Logs / Diagnostics Output
       description: |
-        Paste relevant log entries from the PhoneCam Diagnostics panel or log file (`%LOCALAPPDATA%\PhoneCam\logs\phonecam.log` or `adb logcat`).
+        Include only the relevant CamWisp Diagnostics message. Remove pairing codes, names and device identifiers.
       render: shell
     validations:
       required: false

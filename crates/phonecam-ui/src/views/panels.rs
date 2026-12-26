@@ -116,6 +116,11 @@ pub fn tone_of(tone: crate::theme::rules::StatusTone) -> Tone {
 /// `VisionSnapshot.portrait_bokeh_status` (phonecam-media); this side only
 /// decides when it is worth showing.
 pub(crate) fn portrait_bokeh_status_text(state: &AppState) -> Option<&str> {
+    if state.settings.portrait_blur {
+        if let Some(output) = state.background_output {
+            return Some(output);
+        }
+    }
     state
         .portrait_bokeh_status
         .as_deref()
@@ -126,7 +131,9 @@ pub(crate) fn portrait_bokeh_status_text(state: &AppState) -> Option<&str> {
 /// The fallback (oval) bokeh notice is a warning; an active segmentation
 /// status is informational.
 pub(crate) fn portrait_bokeh_badge_tone(text: &str) -> Tone {
-    if text.to_ascii_lowercase().contains("fallback") {
+    if text.to_ascii_lowercase().contains("fallback")
+        || matches!(text, "Room visible" | "Video covered")
+    {
         Tone::Warn
     } else {
         Tone::Accent
@@ -332,7 +339,7 @@ pub fn status_strip_with_ui(
         .items_center()
         .gap(px(Space::LG));
 
-    // Sleek PhoneCam Camera pill
+    // Sleek CamWisp Camera pill
     let mut vcam_pill = div()
         .flex()
         .flex_row()
@@ -1124,7 +1131,7 @@ pub fn connect_panel_with_ui(
                         .text_size(px(Type::XS))
                         .line_height(px(Type::LINE_XS))
                         .text_color(Text::BODY)
-                        .child("Point PhoneCam on your phone at the QR code on the left."),
+                        .child("Point CamWisp on your phone at the QR code on the left."),
                 )
                 .into_any_element(),
         );
@@ -1200,7 +1207,7 @@ pub fn connect_panel_with_ui(
                 ))
                 .child(wifi_step_row(
                     "2.",
-                    "Scan the QR code on the left, or enter the address above in PhoneCam Android.",
+                    "Android 10+ with TLS 1.3. Scan the QR, match the code and approve here. Check video in your call.",
                 )),
         )
         .child(prose(
@@ -1363,14 +1370,14 @@ pub fn connect_panel_with_ui(
                         ))
                         .child(checklist_row(
                             "3.",
-                            "Select \"PhoneCam Camera\" in Zoom, Meet, or OBS",
+                            "Select \"CamWisp Camera\" in Zoom, Meet, or OBS",
                             consumers > 0,
                             if consumers > 0 { "In use" } else { "Waiting" },
                             if consumers > 0 { Tone::Ok } else { Tone::Neutral },
                         )),
                 )
                 .child(prose(
-                    "If \"PhoneCam Camera\" does not appear in a running app, restart that app so it re-enumerates cameras.",
+                    "If \"CamWisp Camera\" does not appear in a running app, restart that app so it re-enumerates cameras.",
                 ))
                 .into_any_element(),
         );
@@ -1491,9 +1498,9 @@ pub fn usb_list_summary(
     let has_usb = devices.iter().any(|d| !is_wireless_adb_serial(&d.serial));
     if forwarding {
         return if has_wireless && !has_usb {
-            "ADB tunnel is open. Open PhoneCam on the phone to connect."
+            "ADB tunnel is open. Open CamWisp on the phone to connect."
         } else {
-            "The cable tunnel is open. Open PhoneCam on the phone to connect."
+            "The cable tunnel is open. Open CamWisp on the phone to connect."
         };
     }
     let ready_count = devices
@@ -1708,7 +1715,7 @@ fn wireless_adb_optional_drawer(
 
         section_col = section_col
             .child(prose(
-                "Optional: pair or connect Android 11+ Wireless Debugging over ADB. Standard PhoneCam Wi-Fi above works without ADB.",
+                "Optional: pair or connect Android 11+ Wireless Debugging over ADB. Standard CamWisp Wi-Fi above works without ADB.",
             ))
             .child(crate::views::widgets::field(
                 "Pair address (ip:port)",
@@ -1805,7 +1812,7 @@ pub fn usb_tethering_status_text(endpoint: Option<&UsbTetheringEndpoint>) -> Str
 /// One-line phone-side guidance shown next to a detected tethering endpoint.
 pub fn usb_tethering_guide_text(endpoint: &UsbTetheringEndpoint) -> String {
     format!(
-        "Enable \"USB tethering\" in your phone's settings, then connect PhoneCam on the phone to {}:{}.",
+        "Enable \"USB tethering\" in your phone's settings, then connect CamWisp on the phone to {}:{}.",
         endpoint.ip,
         phonecam_protocol::SERVICE_PORT
     )
@@ -2096,7 +2103,7 @@ fn usb_list_with_ui(
     let (chip_label, summary_copy) = match readiness {
         rules::UsbReadiness::ToolsMissing => (
             "Tools missing",
-            "Android platform-tools are missing from this copy. Reinstall PhoneCam or download platform-tools.",
+            "Android platform-tools are missing from this copy. Reinstall CamWisp or download platform-tools.",
         ),
         rules::UsbReadiness::Unknown => (
             "Not checked",
@@ -2377,6 +2384,9 @@ enum GesturePoseDiagram {
     OpenPalm,
     PeaceV,
     ShakaCall,
+    Index,
+    Pinch,
+    Thumb,
 }
 
 /// Renders a crisp 44x44 pure-GPUI vector hand-pose silhouette (zero Unicode/emoji font issues).
@@ -2461,6 +2471,47 @@ fn gesture_pose_diagram(kind: GesturePoseDiagram, highlighted: bool) -> AnyEleme
                     .bg(palm_bg),
             )
             .into_any_element(),
+        GesturePoseDiagram::Index | GesturePoseDiagram::Pinch | GesturePoseDiagram::Thumb => {
+            let mut fingers = div().flex().flex_row().items_end().gap(px(2.0));
+            if matches!(kind, GesturePoseDiagram::Pinch) {
+                fingers = fingers.child(
+                    div()
+                        .w(px(11.))
+                        .h(px(11.))
+                        .rounded(px(Radius::PILL))
+                        .border_1()
+                        .border_color(fg),
+                );
+                for height in [17., 15., 12.] {
+                    fingers = fingers.child(bar(3., height, fg));
+                }
+            } else {
+                let raised = usize::from(matches!(kind, GesturePoseDiagram::Index));
+                for n in 0..5 {
+                    fingers = fingers.child(if n == raised {
+                        bar(4., 18., fg)
+                    } else {
+                        bar(3., 4., curled)
+                    });
+                }
+            }
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.))
+                .child(fingers)
+                .child(
+                    div()
+                        .w(px(24.))
+                        .h(px(11.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(fg)
+                        .bg(palm_bg),
+                )
+                .into_any_element()
+        }
         GesturePoseDiagram::ShakaCall => div()
             .flex()
             .flex_col()
@@ -2545,15 +2596,19 @@ fn hand_gesture_guide_card_with_ui(
     let master_toggle = Toggle::new("Enable Hand Gestures", gestures_enabled)
         .id("labs-hand-gestures")
         .focus_with(focus.as_deref_mut(), "labs-hand-gestures")
-        .detail(Some(if gestures_enabled {
-            if is_all_six {
-                "Hold any of the 6 poses for 0.5s, then lower your hand to reset"
+        .detail(Some(
+            if state.settings.ar_overlay_mode == phonecam_media::ArOverlayMode::Pointer {
+                "Gesture commands paused while Finger pointer is on."
+            } else if gestures_enabled {
+                if is_all_six {
+                    "Hold 0.5s, then lower your hand. Index: 1.5x. Pinch: 2.2x. Thumb: toggle zoom."
+                } else {
+                    "Hold Palm (Lock), V-Sign (2.0x Zoom), or Shaka (Reset) for 0.5s"
+                }
             } else {
-                "Hold Palm (Lock), V-Sign (2.0x Zoom), or Shaka (Reset) for 0.5s"
-            }
-        } else {
-            "Off. Enable to trigger zoom or tracking lock with hand poses"
-        }))
+                "Off. Enable to trigger zoom or tracking lock with hand poses"
+            },
+        ))
         .on_change(|enabled, _window, _cx| push_effect(SideEffect::SetHandGestures(enabled)))
         .into_element();
 
@@ -2594,6 +2649,33 @@ fn hand_gesture_guide_card_with_ui(
             action: "Reset Framing & Zoom (1.0x)",
             requires_auto_framing: false,
             gesture: phonecam_media::HandGesture::ShakaCall,
+        },
+        GestureInfo {
+            diagram: GesturePoseDiagram::Index,
+            name: "Index",
+            pose_instruction: "Raise only your index finger",
+            pose_detail: "Fold the other fingers and hold your hand away from your face.",
+            action: "Zoom to 1.5×",
+            requires_auto_framing: false,
+            gesture: phonecam_media::HandGesture::IndexPoint,
+        },
+        GestureInfo {
+            diagram: GesturePoseDiagram::Pinch,
+            name: "Pinch / OK",
+            pose_instruction: "Touch your index finger to your thumb",
+            pose_detail: "Make a visible circle and extend the other three fingers.",
+            action: "Show detail at 2.2×",
+            requires_auto_framing: false,
+            gesture: phonecam_media::HandGesture::PinchOk,
+        },
+        GestureInfo {
+            diagram: GesturePoseDiagram::Thumb,
+            name: "Thumbs up",
+            pose_instruction: "Raise your thumb",
+            pose_detail: "Close your fingers into a fist with your thumb pointing up.",
+            action: "Switch between 1× and 2×",
+            requires_auto_framing: false,
+            gesture: phonecam_media::HandGesture::ThumbsUp,
         },
     ];
 
@@ -2696,18 +2778,18 @@ fn hand_gesture_guide_card_with_ui(
                                 .text_size(px(Type::XS))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(Text::BODY)
-                                .child("Personal Calibration"),
+                                .child(match state.keypoint_gestures {Some(true) => "Hand landmarks", Some(false) => "Hand silhouette", None => "Personal Calibration"}),
                         )
                         .child(if let Some(cal_name) = calibrating_label {
-                            chip(format!("Recording {cal_name}..."), Tone::Accent)
+                            chip(format!("{cal_name} {}/5", state.calibration_samples), Tone::Accent)
                         } else if total_saved > 0 {
-                            chip(format!("{total_saved} samples saved"), Tone::Ok)
+                            chip(format!("{total_saved} samples"), Tone::Ok)
                         } else {
                             chip("Default", Tone::Neutral)
                         }),
                 )
                 .child(prose(
-                    "Optional: record a 1-second sample of your own hand in this lighting if default detection misses a pose.",
+                    "Show one hand. Slowly vary its angle until all five samples register, then lower it. Gesture commands pause during practice.",
                 ))
                 .child(
                     div()
@@ -2753,18 +2835,32 @@ fn hand_gesture_guide_card_with_ui(
                                 ))
                             },
                         ))
-                        .children((total_saved > 0).then(|| {
-                            Button::ghost("Reset").id("calibrate-clear-all").on_click(
+                        .children((total_saved > 0 && calibrating.is_none()).then(|| {
+                            Button::ghost("Reset all poses").id("calibrate-clear-all").on_click(
                                 |_window, _cx| {
                                     push_effect(SideEffect::ClearGestureCalibration(None))
                                 },
                             )
                         })),
                 );
+            if calibrating.is_none() && total_saved>0 {
+                let mut clear=div().flex().flex_row().flex_wrap().gap(px(Space::XS));
+                for (n,(id,label,g)) in [
+                    ("clear-palm","Reset palm",phonecam_media::HandGesture::OpenPalm),
+                    ("clear-v","Reset V",phonecam_media::HandGesture::PeaceV),
+                    ("clear-shaka","Reset shaka",phonecam_media::HandGesture::ShakaCall)
+                ].into_iter().enumerate() {
+                    if counts[n]>0 {
+                        clear=clear.child(pill_button_compact(id,label,false,false,focus.as_deref_mut(),move |_,_|push_effect(SideEffect::ClearGestureCalibration(Some(g)))));
+                    }
+                }
+                row=row.child(clear);
+            }
             if calibrating.is_some() {
-                row = row.child(prose(
-                    "Hold the selected hand pose in front of the camera for 1 second...",
-                ));
+                if state.keypoint_gestures==Some(true) {
+                    row=row.child(prose("Hold a fist for half a second to cancel practice."));
+                }
+                row=row.child(pill_button_compact("cancel-practice","Cancel practice",false,false,focus.as_deref_mut(),|_,_|push_effect(SideEffect::CancelGesturePractice)));
             }
             row
         })
@@ -2808,134 +2904,139 @@ fn hand_gesture_guide_card_with_ui(
         );
 
     if ref_expanded {
-        let gesture_cards = gesture_catalog.iter().map(|item| {
-            let is_detected = gestures_enabled
-                && state
-                    .active_gesture
-                    .is_some_and(|active| active == item.gesture);
-            let border_color = if is_detected {
-                Tone::Ok.border()
-            } else {
-                SHELL.border.alpha(0.45)
-            };
-            let bg_color = if is_detected {
-                Tone::Ok.fill()
-            } else {
-                SHELL.recessed
-            };
-            let framing_off_note = item.requires_auto_framing && !state.settings.auto_framing;
+        let gesture_cards = gesture_catalog
+            .iter()
+            .take(if is_all_six { 6 } else { 3 })
+            .map(|item| {
+                let is_detected = gestures_enabled
+                    && state
+                        .active_gesture
+                        .is_some_and(|active| active == item.gesture);
+                let border_color = if is_detected {
+                    Tone::Ok.border()
+                } else {
+                    SHELL.border.alpha(0.45)
+                };
+                let bg_color = if is_detected {
+                    Tone::Ok.fill()
+                } else {
+                    SHELL.recessed
+                };
+                let framing_off_note = item.requires_auto_framing && !state.settings.auto_framing;
 
-            let mut card = div()
-                .w_full()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .rounded(px(Radius::MD))
-                .border_1()
-                .border_color(border_color)
-                .bg(bg_color)
-                .p(px(Space::MD))
-                .gap(px(Space::SM))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap(px(Space::MD))
-                        .child(gesture_pose_diagram(item.diagram, is_detected))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(Space::SM))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .font(Fonts::sans())
-                                                .text_size(px(Type::TWO_SM))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(Text::HEADING)
-                                                .child(item.name),
-                                        )
-                                        .child(if is_detected {
-                                            chip("Detected", Tone::Ok)
-                                        } else if gestures_enabled {
-                                            chip("Ready", Tone::Neutral)
-                                        } else {
-                                            chip("Off", Tone::Neutral)
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .font(Fonts::sans())
-                                        .text_size(px(Type::XS))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(Accent::HOVER)
-                                        .child(item.action),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .font(Fonts::mono())
-                                        .text_size(px(Type::TWO_XS))
-                                        .text_color(Text::MUTED)
-                                        .child("Hold 0.5s · Cooldown 1.5s"),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .font(Fonts::sans())
-                        .text_size(px(Type::XS))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .line_height(px(Type::LINE_XS))
-                        .text_color(Text::PRIMARY)
-                        .child(item.pose_instruction),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .font(Fonts::sans())
-                        .text_size(px(Type::XS))
-                        .line_height(px(Type::LINE_XS))
-                        .text_color(Text::MUTED)
-                        .child(item.pose_detail),
-                );
+                let mut card = div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(Radius::MD))
+                    .border_1()
+                    .border_color(border_color)
+                    .bg(bg_color)
+                    .p(px(Space::MD))
+                    .gap(px(Space::SM))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(Space::MD))
+                            .child(gesture_pose_diagram(item.diagram, is_detected))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(Space::SM))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .font(Fonts::sans())
+                                                    .text_size(px(Type::TWO_SM))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(Text::HEADING)
+                                                    .child(item.name),
+                                            )
+                                            .child(if is_detected {
+                                                chip("Detected", Tone::Ok)
+                                            } else if gestures_enabled {
+                                                chip("Ready", Tone::Neutral)
+                                            } else {
+                                                chip("Off", Tone::Neutral)
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .font(Fonts::sans())
+                                            .text_size(px(Type::XS))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(Accent::HOVER)
+                                            .child(item.action),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .font(Fonts::mono())
+                                            .text_size(px(Type::TWO_XS))
+                                            .text_color(Text::MUTED)
+                                            .child("Hold 0.5s · Cooldown 1.5s"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .font(Fonts::sans())
+                            .text_size(px(Type::XS))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .line_height(px(Type::LINE_XS))
+                            .text_color(Text::PRIMARY)
+                            .child(item.pose_instruction),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .font(Fonts::sans())
+                            .text_size(px(Type::XS))
+                            .line_height(px(Type::LINE_XS))
+                            .text_color(Text::MUTED)
+                            .child(item.pose_detail),
+                    );
 
-            if framing_off_note {
-                card = card.child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .font(Fonts::sans())
-                        .text_size(px(Type::TWO_XS))
-                        .text_color(Status::WARN)
-                        .child("Note: Turn Auto-Framing ON above to lock/unlock face tracking."),
-                );
-            }
+                if framing_off_note {
+                    card = card.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .font(Fonts::sans())
+                            .text_size(px(Type::TWO_XS))
+                            .text_color(Status::WARN)
+                            .child(
+                                "Note: Turn Auto-Framing ON above to lock/unlock face tracking.",
+                            ),
+                    );
+                }
 
-            card.into_any_element()
-        });
+                card.into_any_element()
+            });
 
         container = container
             .child(prose(
@@ -2952,7 +3053,7 @@ fn hand_gesture_guide_card_with_ui(
             )
             .child(prose(
                 if is_all_six {
-                    "All 6 mode also enables Index Point (1.5x zoom), Pinch/OK (2.2x macro), and Thumbs Up (1.0x/2.0x toggle). Tips: Use good front lighting, stay 0.4-1.2m from the camera, and release each pose before repeating."
+                    "Lower your hand between poses. When the Finger pointer is on, gesture commands pause."
                 } else {
                     "Tips: Use good front lighting, stay 0.4-1.2m from the camera, keep your hand clear of your face, and release each pose before triggering again."
                 },
@@ -3248,7 +3349,7 @@ pub fn capture_panel_with_ui(
             .and_then(highest_60fps_resolution_label)
             .map(|tier| {
                 SharedString::from(format!(
-                    "With Auto resolution and 60 fps, PhoneCam targets {tier} or lower when needed."
+                    "With Auto resolution and 60 fps, CamWisp targets {tier} or lower when needed."
                 ))
             })
     } else {
@@ -4309,7 +4410,7 @@ pub fn capture_panel_with_ui(
                     .disabled(!blur_enabled)
                     .focus_with(focus.as_deref_mut(), "labs-seg-privacy")
                     .detail(Some(
-                        "Show a solid dark backdrop instead of your real room when cutout is unavailable",
+                        "Cover the entire video when the cutout is missing or stale. Turning this off can expose your room.",
                     ))
                     .on_change(|privacy, _window, _cx| {
                         push_effect(SideEffect::SetSegFailurePolicy(if privacy {
@@ -4408,6 +4509,31 @@ pub fn capture_panel_with_ui(
                         }))
                         .on_change(|enabled, _window, _cx| {
                             push_effect(SideEffect::SetAutoFraming(enabled))
+                        })
+                        .into_element(),
+                )
+                .child(
+                    Toggle::new("Focus on person", state.settings.person_focus)
+                        .id("labs-person-focus")
+                        .focus_with(focus.as_deref_mut(), "labs-person-focus")
+                        .detail(Some(if state.settings.focus_distance.is_some() {
+                            "Paused during manual focus"
+                        } else {
+                            "Works with a fixed frame on supported lenses"
+                        }))
+                        .on_change(|enabled, _, _| push_effect(SideEffect::SetPersonFocus(enabled)))
+                        .into_element(),
+                )
+                .child(
+                    Toggle::new("Meter face exposure", state.settings.face_exposure)
+                        .id("labs-face-exposure")
+                        .focus_with(focus.as_deref_mut(), "labs-face-exposure")
+                        .disabled(
+                            !state.settings.person_focus || state.settings.focus_distance.is_some(),
+                        )
+                        .detail(Some("Use the focus target for auto exposure"))
+                        .on_change(|enabled, _, _| {
+                            push_effect(SideEffect::SetFaceExposure(enabled))
                         })
                         .into_element(),
                 )
@@ -4656,7 +4782,9 @@ pub fn capture_panel_with_ui(
                         })),
                 )
                 .into_any_element(),
-            Some("Overlays lightweight graphics tracked to your face. Hides automatically when no face is detected (works best with ONNX AI enabled).".into()),
+            Some(if ar_mode==phonecam_media::ArOverlayMode::Pointer {
+                "Point with one index finger. The ring appears in your call. Zoom and lock gestures pause. Requires local hand models."
+            } else { "Face effects require local landmarks. The tinted visor is decorative and cannot hide your identity." }.into()),
         );
 
         let labs_block = |content: AnyElement| -> AnyElement {
@@ -4964,12 +5092,12 @@ pub fn publish_panel_with_focus(
             {
                 (
                     "Virtual camera cannot write frames",
-                    "Windows denied write access to the shared camera buffer (often left over from an administrator install). Click Re-register Virtual Camera below, or restart PhoneCam as administrator.",
+                    "Windows denied write access to the shared camera buffer (often left over from an administrator install). Click Re-register Virtual Camera below, or restart CamWisp as administrator.",
                 )
             } else if lower.contains("not registered") || lower.contains("register") {
                 (
                     "Virtual camera driver is not registered",
-                    "Click Register Virtual Camera below and approve the Windows prompt so OBS, Zoom, and Meet can see PhoneCam Camera.",
+                    "Click Register Virtual Camera below and approve the Windows prompt so OBS, Zoom, and Meet can see CamWisp Camera.",
                 )
             } else {
                 (
@@ -5007,7 +5135,7 @@ pub fn publish_panel_with_focus(
             )
         }
         None => prose(if running && streaming {
-            "Ready in OBS, Zoom, Meet, and Discord. Pick \"PhoneCam Camera\" as your webcam."
+            "Ready in OBS, Zoom, Meet, and Discord. Pick \"CamWisp Camera\" as your webcam."
         } else if running {
             "Camera is active and ready. Apps see a stand-in screen until you start streaming from your phone."
         } else {
@@ -5032,7 +5160,7 @@ pub fn publish_panel_with_focus(
     .on_click(|_window, _cx| push_effect(SideEffect::RestartVcam));
 
     children.push(well(vec![
-        Toggle::new("PhoneCam Camera", running || starting)
+        Toggle::new("CamWisp Camera", running || starting)
             .id("publish-vcam-toggle")
             .focus_with(focus.as_deref_mut(), "publish-vcam-toggle")
             .detail(rules::vcam_usage_detail(
@@ -5974,7 +6102,7 @@ pub fn diagnostics_panel_with_ui(
             [
                 (None, "All", "log-src-all"),
                 (Some(LogSource::Core), "Service", "log-src-core"),
-                (Some(LogSource::App), "PhoneCam", "log-src-app"),
+                (Some(LogSource::App), "CamWisp", "log-src-app"),
                 (Some(LogSource::Renderer), "App", "log-src-ui"),
                 (Some(LogSource::Media), "Media", "log-src-media"),
                 (Some(LogSource::Phone), "Phone", "log-src-phone"),
@@ -6120,7 +6248,7 @@ pub fn software_updates_card(
         UpdateStatus::UpToDate { current } => (
             "Up to date".to_string(),
             Tone::Ok,
-            format!("PhoneCam v{current} is the latest release."),
+            format!("CamWisp v{current} is the latest release."),
             "Check Again",
             false,
         ),
@@ -6231,7 +6359,7 @@ pub fn updates_modal_with_scroll(
         UpdateStatus::Idle => (
             crate::theme::EMPTY_VALUE.to_string(),
             Tone::Neutral,
-            prose("Click Check for Updates to query GitHub Releases. PhoneCam never checks automatically in the background."),
+            prose("Click Check for Updates to query GitHub Releases. CamWisp never checks automatically in the background."),
         ),
         UpdateStatus::Checking => (
             "Checking...".to_string(),
@@ -6674,7 +6802,7 @@ fn preferences_panel_with_focus(
             .detail(Some(if state.settings.minimize_to_tray {
                 "Keeps Virtual Camera running in the system tray"
             } else {
-                "Closes PhoneCam when you close the window"
+                "Closes CamWisp when you close the window"
             }))
             .on_change(|val, _window, _cx| push_effect(SideEffect::SetMinimizeToTray(val)))
             .into_element(),
@@ -7028,7 +7156,7 @@ fn app_metadata_summary() -> String {
     } else {
         "Linux"
     };
-    format!("PhoneCam v{} · {os} · Rust/GPUI", env!("CARGO_PKG_VERSION"))
+    format!("CamWisp v{} · {os} · Rust/GPUI", env!("CARGO_PKG_VERSION"))
 }
 
 fn zoom_presets_for(min_zoom: f32, max_zoom: f32) -> Vec<f32> {
@@ -7390,7 +7518,7 @@ mod tests {
         );
         assert_eq!(
             usb_list_summary(&ready, true),
-            "The cable tunnel is open. Open PhoneCam on the phone to connect."
+            "The cable tunnel is open. Open CamWisp on the phone to connect."
         );
 
         let unauth = vec![phonecam_protocol::AdbDevice {
@@ -7800,7 +7928,7 @@ mod tests {
             }),
             vcam: Some(phonecam_protocol::VcamStatus {
                 state: phonecam_protocol::VcamState::Running,
-                name: "PhoneCam Camera".into(),
+                name: "CamWisp Camera".into(),
                 registered: true,
                 consumers: 1,
                 error: None,
@@ -7843,6 +7971,17 @@ mod tests {
         assert!(vu_segment_threshold_db(10) > -12.0 && vu_segment_threshold_db(10) < -3.0);
         assert!(vu_segment_threshold_db(14) >= -3.0);
         assert!(vu_segment_threshold_db(15) > -3.0);
+    }
+
+    #[test]
+    fn background_output_overrides_model_status() {
+        let mut s = AppState::default();
+        s.settings.portrait_blur = true;
+        s.background_output = Some("Room visible");
+        s.portrait_bokeh_status = Some("Model ready".into());
+        assert_eq!(portrait_bokeh_status_text(&s), Some("Room visible"));
+        s.settings.portrait_blur = false;
+        assert_eq!(portrait_bokeh_status_text(&s), Some("Model ready"));
     }
 
     #[test]
@@ -8224,7 +8363,7 @@ mod tests {
             version: "1.6.0".into(),
             tag: "v1.6.0".into(),
             url: "https://github.com/primahagantha/phonecam/releases/tag/v1.6.0".into(),
-            changelog: "# PhoneCam v1.6.0\n\n## Highlights\n1. Added `openh264` [docs](https://example.com)\n2. **Fixed** modal scroll\n\n---\n-   Indented sub-item".into(),
+            changelog: "# CamWisp v1.6.0\n\n## Highlights\n1. Added `openh264` [docs](https://example.com)\n2. **Fixed** modal scroll\n\n---\n-   Indented sub-item".into(),
             published_at: Some("2026-11-29".into()),
         });
         let handle = ScrollHandle::new();
@@ -8243,7 +8382,7 @@ mod tests {
             state.core = Some(phonecam_protocol::CoreState {
                 vcam: Some(phonecam_protocol::VcamStatus {
                     state: phonecam_protocol::VcamState::Error,
-                    name: "PhoneCam Camera".into(),
+                    name: "CamWisp Camera".into(),
                     registered: true,
                     consumers: 0,
                     error: Some(err.into()),

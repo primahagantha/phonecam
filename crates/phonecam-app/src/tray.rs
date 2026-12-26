@@ -111,7 +111,7 @@ pub fn build_menu(state: &AppState) -> TrayMenu {
                     .as_ref()
                     .and_then(|c| c.vcam.as_ref())
                     .map(|v| v.name.clone())
-                    .unwrap_or_else(|| "PhoneCam Camera".into())
+                    .unwrap_or_else(|| "CamWisp Camera".into())
             ),
             _ => "Virtual camera: off".to_string(),
         },
@@ -151,8 +151,8 @@ pub fn tooltip(state: &AppState) -> String {
         state.core.as_ref().map(|c| c.phase).unwrap_or_default(),
     );
     match state.device_name() {
-        Some(name) => format!("PhoneCam: {name} ({status})"),
-        None => format!("PhoneCam: {status}"),
+        Some(name) => format!("CamWisp: {name} ({status})"),
+        None => format!("CamWisp: {status}"),
     }
 }
 
@@ -358,10 +358,7 @@ pub fn set_window_icon(hwnd: isize) {
         }
     }
     if icon_path.is_some() {
-        tracing::info!(
-            "Applied PhoneCam window & taskbar icon from {:?}",
-            icon_path
-        );
+        tracing::info!("Applied CamWisp window & taskbar icon from {:?}", icon_path);
     }
 }
 
@@ -386,7 +383,7 @@ impl Drop for SingleInstanceGuard {
 #[cfg(not(windows))]
 pub struct SingleInstanceGuard;
 
-/// Acquires the single-instance lock, or focuses the already-running PhoneCam
+/// Acquires the single-instance lock, or focuses the already-running CamWisp
 /// window and returns `None` if another instance is active.
 #[cfg(windows)]
 pub fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
@@ -450,7 +447,7 @@ fn focus_existing_window() {
         let len = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
         if len > 0 {
             let title = String::from_utf16_lossy(&title_buf[..len as usize]);
-            if title == "PhoneCam" || title.starts_with("PhoneCam - ") {
+            if title == "CamWisp" || title.starts_with("CamWisp - ") {
                 // SAFETY: `lparam` was passed by `focus_existing_window` pointing to a stack `HWND`
                 // alive for the synchronous `EnumWindows` call.
                 let target = unsafe { &mut *(lparam.0 as *mut HWND) };
@@ -461,7 +458,7 @@ fn focus_existing_window() {
         BOOL(1)
     }
 
-    let exact_title: Vec<u16> = "PhoneCam\0".encode_utf16().collect();
+    let exact_title: Vec<u16> = "CamWisp\0".encode_utf16().collect();
     // SAFETY: `exact_title` is a null-terminated UTF-16 string alive across `FindWindowW`.
     let mut found = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(exact_title.as_ptr())) }
         .unwrap_or(HWND::default());
@@ -583,7 +580,7 @@ pub fn save_diagnostics_dialog(hwnd: Option<isize>) -> SaveDialogResult {
     let filter: Vec<u16> = "Text files (*.txt)\0*.txt\0All files (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
-    let title: Vec<u16> = "Export PhoneCam diagnostics\0".encode_utf16().collect();
+    let title: Vec<u16> = "Export CamWisp diagnostics\0".encode_utf16().collect();
     let def_ext: Vec<u16> = "txt\0".encode_utf16().collect();
 
     let owner = hwnd
@@ -728,7 +725,7 @@ pub fn find_icon_path() -> Option<std::path::PathBuf> {
             candidates.push(dir.join("assets").join("icon.ico"));
             let mut curr = dir.parent();
             while let Some(parent) = curr {
-                candidates.push(parent.join("assets").join("icon.ico"));
+                candidates.push(parent.join("assets").join("camwisp.ico"));
                 candidates.push(parent.join("resources").join("icon.ico"));
                 candidates.push(parent.join("dist").join("unpacked").join("icon.ico"));
                 candidates.push(parent.join("icon.ico"));
@@ -737,13 +734,13 @@ pub fn find_icon_path() -> Option<std::path::PathBuf> {
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("assets").join("icon.ico"));
+        candidates.push(cwd.join("assets").join("camwisp.ico"));
         candidates.push(cwd.join("resources").join("icon.ico"));
         candidates.push(cwd.join("dist").join("unpacked").join("icon.ico"));
         candidates.push(cwd.join("icon.ico"));
         let mut curr = cwd.parent();
         while let Some(parent) = curr {
-            candidates.push(parent.join("assets").join("icon.ico"));
+            candidates.push(parent.join("assets").join("camwisp.ico"));
             candidates.push(parent.join("resources").join("icon.ico"));
             candidates.push(parent.join("dist").join("unpacked").join("icon.ico"));
             candidates.push(parent.join("icon.ico"));
@@ -893,7 +890,7 @@ mod imp {
             return None;
         }
         let class = wide("PhoneCamTrayWindow");
-        let title = wide("PhoneCam tray");
+        let title = wide("CamWisp tray");
         // SAFETY: `class` and `title` are valid null-terminated UTF-16 strings for `CreateWindowExW`.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -1044,11 +1041,11 @@ mod imp {
                 let status = wide(&menu.status);
                 let device = wide(&menu.device);
                 let vcam = wide(&menu.vcam);
-                let show = wide("Show PhoneCam");
+                let show = wide("Show CamWisp");
                 let stream = wide(&menu.stream_label);
                 let toggle = wide("Virtual camera");
                 let qr = wide("Show QR code");
-                let quit = wide("Quit PhoneCam");
+                let quit = wide("Quit CamWisp");
 
                 // The first three are readouts, not actions.
                 let _ = AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, PCWSTR(status.as_ptr()));
@@ -1246,7 +1243,7 @@ mod tests {
         assert_eq!(menu.device, "No phone connected");
         assert_eq!(menu.vcam, "Virtual camera: off");
         assert!(!menu.vcam_checked);
-        assert_eq!(tooltip(&state), "PhoneCam: Idle");
+        assert_eq!(tooltip(&state), "CamWisp: Idle");
     }
 
     #[test]
@@ -1256,7 +1253,7 @@ mod tests {
         state.core = Some(CoreState {
             vcam: Some(VcamStatus {
                 state: VcamState::Running,
-                name: "PhoneCam Camera".into(),
+                name: "CamWisp Camera".into(),
                 registered: true,
                 consumers: 0,
                 error: None,
@@ -1265,7 +1262,7 @@ mod tests {
         });
         let menu = build_menu(&state);
         assert!(menu.vcam_checked);
-        assert!(menu.vcam.contains("PhoneCam Camera"));
+        assert!(menu.vcam.contains("CamWisp Camera"));
     }
 
     #[test]
@@ -1292,7 +1289,7 @@ mod tests {
             "status was {}",
             menu.status
         );
-        assert_eq!(tooltip(&state), "PhoneCam: Redmi Note 11 (Streaming)");
+        assert_eq!(tooltip(&state), "CamWisp: Redmi Note 11 (Streaming)");
     }
 
     #[test]
@@ -1302,7 +1299,7 @@ mod tests {
         state.core = Some(CoreState {
             vcam: Some(VcamStatus {
                 state: VcamState::Error,
-                name: "PhoneCam Camera".into(),
+                name: "CamWisp Camera".into(),
                 registered: false,
                 consumers: 0,
                 error: Some("not registered".into()),

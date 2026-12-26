@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "phonecam-app"
 version.workspace = true
 edition.workspace = true
@@ -11,10 +11,11 @@ name = "phonecam_app"
 path = "src/lib.rs"
 
 [[bin]]
-name = "phonecam"
+name = "camwisp"
 path = "src/main.rs"
 
 [dependencies]
+sha2.workspace = true
 phonecam-protocol = { workspace = true }
 phonecam-core = { workspace = true }
 phonecam-media = { workspace = true }
