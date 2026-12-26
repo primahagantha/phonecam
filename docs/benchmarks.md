@@ -1,10 +1,18 @@
-# PhoneCam Benchmarks & Measurement Methodology
+# CamWisp Benchmarks & Measurement Methodology
 
-PhoneCam separates **verified measurements** (recorded with exact hardware, build profile, and reproduction commands) from **reproducible measurement protocols** for end-to-end metrics that depend on a physical Windows + Android rig.
+CamWisp separates **verified measurements** (recorded with exact hardware, build profile, and reproduction commands) from **reproducible measurement protocols** for end-to-end metrics that depend on a physical Windows + Android rig.
 
 > **Honesty Rule:** Never publish estimated latency, CPU%, or memory numbers without an actual recorded run using the methodology below. Unmeasured cells must remain explicitly marked as not yet measured.
 
 ---
+
+## Local call lab
+
+Run `python scripts/call_lab.py --init target/call-lab` once. Use non-identifying machine and phone labels. Keep raw records local.
+
+- In `calls.csv`, use `measured` with at least 100 space-separated optical latencies in milliseconds per run, or `skip` with a reason. Record unique FPS, CPU normalized to logical cores (0–100), RSS, startup and signed audio minus video skew. Record at least 60 minutes and ten reconnects. Use `pass` or `fail` for writer crash recovery and new reader checks.
+- In `setup.csv`, use the eight assigned IDs, `yes` or `no` for keyboard use and completion, elapsed seconds and the blocking step for unfinished attempts.
+- Run `python scripts/call_lab.py target/call-lab --report target/call-lab/report.txt`. Use a new output filename each time. Missing evidence, skipped runs or failed recovery checks return a nonzero status. A recorded setup failure still counts as an observation. Check the completion count and timings before making any product claim.
 
 ## 1. Recorded Baselines
 
@@ -98,13 +106,13 @@ Before publishing release numbers for v1.6.0+, run all four suites against a **r
 ### 2.1 Glass-to-Glass Latency (Stopwatch Dual-Clock Rig)
 1. Display a high-refresh-rate millisecond stopwatch (e.g., 120 Hz / 240 Hz monitor or hardware LED timer) on a primary screen.
 2. Mount the Android phone on a tripod aimed at the stopwatch.
-3. Stream to `PhoneCam Desktop` (`1080p60` USB, then `1080p60` Wi-Fi, then `4K30` USB) and display `PhoneCam Camera` full-screen in OBS Studio / Windows Camera side-by-side with the stopwatch.
+3. Stream to `CamWisp Desktop` (`1080p60` USB, then `1080p60` Wi-Fi, then `4K30` USB) and display `CamWisp Camera` full-screen in OBS Studio / Windows Camera side-by-side with the stopwatch.
 4. Capture **at least 20 high-shutter-speed photographs** framing both the physical stopwatch and the virtual camera preview simultaneously.
 5. For each capture, compute `delta_ms = T_source - T_vcam_preview`.
 6. Report **median, p95, min, and max** across all 20+ frames (never cherry-pick a single best frame).
 
 ### 2.2 Host CPU Usage
-1. Stream continuously for **60 seconds** at `1080p60` (Labs Off) and `1080p60` (LUT + Auto-Framing On), plus `4K30` (Labs Off), with OBS actively consuming `PhoneCam Camera`.
+1. Stream continuously for **60 seconds** at `1080p60` (Labs Off) and `1080p60` (LUT + Auto-Framing On), plus `4K30` (Labs Off), with OBS actively consuming `CamWisp Camera`.
 2. Sample normalized process CPU usage at 1 Hz in PowerShell:
    ```powershell
    $cores = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
