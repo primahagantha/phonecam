@@ -67,6 +67,7 @@ class ReleaseTests(unittest.TestCase):
         script = Path("scripts/installer.nsi").read_text(encoding="utf-8")
         core, usb = script.split('Section /o "Android USB tools (ADB)"')
         self.assertIn("MUI_PAGE_COMPONENTS", core)
+        self.assertIn("IDRETRY check_running", core)
         for name in ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"):
             self.assertNotIn(name, core)
             self.assertIn(name, usb.split("SectionEnd")[0])

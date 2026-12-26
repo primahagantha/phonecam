@@ -304,7 +304,13 @@ pub fn toolbar(view: &AppView, focus: &mut FocusContext<'_>) -> AnyElement {
     ));
     if view.inputs.is_some() {
         bar = bar.child(button(
-            Button::ghost("About"),
+            Button::ghost(
+                if matches!(view.state.update_status, super::UpdateStatus::Available(_)) {
+                    "Update available"
+                } else {
+                    "About"
+                },
+            ),
             "about",
             SideEffect::ToggleAbout,
             focus,

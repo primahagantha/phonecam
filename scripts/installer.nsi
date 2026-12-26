@@ -43,11 +43,12 @@ Section "CamWisp Core (required)" SecCore
   SectionIn RO
   SetRegView 64
 
-  DetailPrint "Android 10 or later with TLS 1.3 is required."
+  DetailPrint "Phone input requires Android 10 or later. Windows webcam input works without a phone."
   ; Preserve the user's live session if either version is running.
+  check_running:
   FindWindow $0 "PhoneCamTrayWindow"
   ${If} $0 != 0
-    MessageBox MB_OK|MB_ICONEXCLAMATION "Quit CamWisp or PhoneCam from the system tray, then run setup again." /SD IDOK
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Quit CamWisp from the system tray, then choose Retry. Setup will leave your current session running until you quit." /SD IDCANCEL IDRETRY check_running
     Abort
   ${EndIf}
 

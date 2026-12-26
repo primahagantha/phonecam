@@ -102,9 +102,12 @@ fn main() {
                 },
             )
             .expect("open CamWisp UI");
-        #[cfg(windows)]
         window
-            .update(cx, |_, w, _| {
+            .update(cx, |app, w, _| {
+                if let Some(handle) = app.focus_handle.as_ref() {
+                    w.focus(handle);
+                }
+                #[cfg(windows)]
                 if let Some(hwnd) = phonecam_app::tray::hwnd_of(w) {
                     phonecam_app::tray::set_window_icon(hwnd);
                 }

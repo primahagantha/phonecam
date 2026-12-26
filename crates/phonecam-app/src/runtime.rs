@@ -6159,8 +6159,6 @@ impl Runtime {
         self.broadcast_state();
     }
 
-    /// User-initiated software update check against GitHub Releases.
-    ///
     /// Run Windows Setup only after an explicit request and verification.
     #[cfg(windows)]
     pub fn install_update(self: &Arc<Self>) {
