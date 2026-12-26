@@ -377,6 +377,7 @@ pub struct PublishScratch {
     pub last_published_candidate: Option<&'static str>,
     /// Timestamp (`now_us()`) of the last remote `SetFocusRegion` sent to the phone.
     pub last_af_sent_us: i64,
+    af_candidate_at_us: i64,
     af_candidate: Option<phonecam_media::FaceRect>,
     af_exposure: bool,
     /// Timestamp (`now_us()`) when a face was last observed for remote AF/AE metering.
@@ -396,7 +397,8 @@ impl PublishScratch {
         observed: bool,
     ) -> Option<DesktopToPhone> {
         let age = now.saturating_sub(self.last_af_seen_us);
-        if !enabled || age >= 1_500_000 || (self.last_af_rect.is_some() && self.af_exposure != ae) {
+        if !enabled || (self.last_af_rect.is_some() && (age >= 1_500_000 || self.af_exposure != ae))
+        {
             self.af_candidate = None;
             if self.last_af_rect.take().is_some() {
                 self.last_af_sent_us = now;
@@ -418,9 +420,9 @@ impl PublishScratch {
             0.65
         };
         let Some(f) = face.filter(|f| {
-            f.confidence >= threshold
-                && f.width >= 0.04
-                && f.height >= 0.04
+            (threshold..=1.).contains(&f.confidence)
+                && (0.04..=1.).contains(&f.width)
+                && (0.04..=1.).contains(&f.height)
                 && (0.0..=1.).contains(&f.center_x)
                 && (0.0..=1.).contains(&f.center_y)
         }) else {
@@ -428,12 +430,20 @@ impl PublishScratch {
             return None;
         };
         let prior = self.af_candidate.replace(f);
-        self.last_af_seen_us = now;
-        if age > 300_000
-            || !prior
-                .is_some_and(|p| (p.center_x - f.center_x).hypot(p.center_y - f.center_y) < 0.12)
-            || now.saturating_sub(self.last_af_sent_us) < 350_000
+        let interval = now.saturating_sub(self.af_candidate_at_us);
+        self.af_candidate_at_us = now;
+        if !(1..=300_000).contains(&interval)
+            || !prior.is_some_and(|p| {
+                (p.center_x - f.center_x).hypot(p.center_y - f.center_y) < 0.12
+                    && (0.6..=1.67).contains(&(p.width / f.width))
+                    && (0.6..=1.67).contains(&(p.height / f.height))
+            })
         {
+            return None;
+        }
+        // Unconfirmed candidates must not keep a stale focus region alive.
+        self.last_af_seen_us = now;
+        if now.saturating_sub(self.last_af_sent_us) < 350_000 {
             return None;
         }
         if let Some((x, y, w, h)) = self.last_af_rect {
@@ -457,6 +467,35 @@ impl PublishScratch {
             auto_ae: ae,
         })
     }
+}
+
+#[test]
+fn person_metering_expires_during_unstable_observations() {
+    let mut s = PublishScratch::default();
+    let f = |x| Some(phonecam_media::FaceRect::new(x, 0.3, 0.2, 0.2, 0.9));
+    for now in [3_000_000, 3_100_000] {
+        s.meter_subject(now, true, true, None, false);
+        let cmd = s.meter_subject(now, true, true, f(0.5), true);
+        assert_eq!(cmd.is_some(), now == 3_100_000);
+    }
+    for i in 1..15 {
+        assert!(s
+            .meter_subject(
+                3_100_000 + i * 100_000,
+                true,
+                true,
+                f(if i % 2 == 0 { 0.2 } else { 0.8 }),
+                true
+            )
+            .is_none());
+    }
+    assert!(matches!(
+        s.meter_subject(4_600_000, true, true, None, false),
+        Some(DesktopToPhone::SetFocusRegion { x: None, .. })
+    ));
+    assert!(s
+        .meter_subject(4_700_000, true, true, None, false)
+        .is_none());
 }
 
 #[test]
@@ -530,6 +569,7 @@ impl Default for PublishScratch {
             af_candidate: None,
             af_exposure: false,
             last_af_seen_us: 0,
+            af_candidate_at_us: 0,
             last_af_rect: None,
         }
     }
@@ -3216,9 +3256,12 @@ impl Runtime {
                 });
                 snap_rot = snap.source_rotation_deg;
                 snap_face = snap.face.filter(|_| fresh).map(|f| f.unrotate(snap_rot));
-                snap_landmarks = snap
-                    .landmarks
-                    .filter(|_| fresh && snap.focus_face.is_some());
+                snap_landmarks = snap.landmarks.filter(|_| {
+                    fresh
+                        && snap.focus_face.is_some()
+                        && (!snap.face_occluded
+                            || ar_mode == phonecam_media::ArOverlayMode::PrivacyVisor)
+                });
                 let valid = snap_rot == rotation
                     && snap.source_size == (planes.width, planes.height)
                     && snap

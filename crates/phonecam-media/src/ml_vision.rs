@@ -265,6 +265,7 @@ pub struct VisionSnapshot {
     /// Smoothed 5 YuNet facial landmarks `[right_eye, left_eye, nose_tip, right_mouth, left_mouth]`
     /// in normalized upright `[0.0, 1.0]` frame coordinates (present only when YuNet detects a face).
     pub landmarks: Option<FaceLandmarks5>,
+    pub face_occluded: bool,
     /// Calibrated prototype counts for CoreThree `[OpenPalm, PeaceV, ShakaCall]`.
     pub prototype_counts: [u16; 3],
     pub calibration_samples: u8,
@@ -315,6 +316,7 @@ impl Default for VisionSnapshot {
             last_inference_us: 0,
             active_compute_mode: VisionComputeMode::CpuOnly,
             landmarks: None,
+            face_occluded: false,
             prototype_counts: [0, 0, 0],
             keypoint_gestures: false,
             prototype_total: 0,
@@ -2189,6 +2191,27 @@ impl HandPoseModel {
     }
 }
 
+// Reuse hand inference only when requested. Two points near the eyes or nose
+// reject stray fingertip noise and avoid drawing glasses over a raised hand.
+fn hand_over_face(hands: &[HandKeypoints], lm: FaceLandmarks5) -> bool {
+    hands.iter().any(|hand| {
+        if !(0.8..=1.).contains(&hand.confidence) || !(0.1..=10.).contains(&hand.img_aspect) {
+            return false;
+        }
+        let dist = |x: f32, y: f32| (x * hand.img_aspect).hypot(y);
+        let radius = 0.55 * dist(lm[0].0 - lm[1].0, lm[0].1 - lm[1].1);
+        hand.lm_img_norm
+            .iter()
+            .filter(|p| {
+                lm[..3]
+                    .iter()
+                    .any(|&(x, y)| dist(p[0] - x, p[1] - y) < radius)
+            })
+            .nth(1)
+            .is_some()
+    })
+}
+
 // This gesture is deliberately scoped to practice. It cannot change camera settings.
 fn closed_fist(hands: &[HandKeypoints]) -> bool {
     let [h] = hands else {
@@ -2426,6 +2449,7 @@ pub struct LocalVisionEngine {
     primary: Option<FaceRect>,
     last_landmarks: Option<FaceLandmarks5>,
     frames_without_face: usize,
+    last_primary_at: Option<Instant>,
     tracked_palms: Vec<PalmDetection>,
     palm_scratch: Vec<PalmDetection>,
     hand_kp_scratch: Vec<HandKeypoints>,
@@ -2475,6 +2499,7 @@ impl LocalVisionEngine {
             primary: None,
             last_landmarks: None,
             frames_without_face: 100,
+            last_primary_at: None,
             tracked_palms: Vec::with_capacity(2),
             palm_scratch: Vec::with_capacity(2),
             hand_kp_scratch: Vec::with_capacity(2),
@@ -2758,8 +2783,47 @@ impl LocalVisionEngine {
         self.last_face = None;
         self.last_landmarks = None;
         self.frames_without_face = 100;
+        self.last_primary_at = None;
         self.tracked_palms.clear();
         self.palm_refresh_countdown = 0;
+    }
+
+    // Keep composition through short occlusions without transferring AR or metering
+    // to a bystander. Measure elapsed time independently of inference cadence.
+    fn track_detection(
+        &mut self,
+        detected: Option<(FaceRect, FaceRect, Option<FaceLandmarks5>)>,
+        now: Instant,
+    ) -> (Option<FaceRect>, Option<FaceLandmarks5>) {
+        let recent = self
+            .last_primary_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(300));
+        if !recent {
+            self.primary = None;
+            self.last_face = None;
+            self.last_landmarks = None;
+        }
+        if let Some((framing, primary, raw)) = detected {
+            let switched = self.primary.is_some_and(|p| {
+                let distance = (p.center_x - primary.center_x).hypot(p.center_y - primary.center_y);
+                distance > (0.85 * p.width.max(primary.width)).clamp(0.12, 0.28)
+                    && face_iou(p, primary) < 0.05
+            });
+            if !switched {
+                self.primary = Some(primary);
+                self.last_primary_at = Some(now);
+                self.last_face = Some(framing);
+                self.frames_without_face = 0;
+                return (Some(framing), self.smooth_landmarks(raw));
+            }
+        }
+        self.frames_without_face = self.frames_without_face.saturating_add(1);
+        self.last_landmarks = None;
+        let held = self.last_face.map(|mut f| {
+            f.confidence *= 0.85;
+            f
+        });
+        (held, None)
     }
 
     fn smooth_landmarks(&mut self, raw: Option<FaceLandmarks5>) -> Option<FaceLandmarks5> {
@@ -2814,32 +2878,7 @@ impl LocalVisionEngine {
                 self.primary,
                 self.config.group_framing,
             );
-            if let Some((f, primary, raw_lm)) = detected {
-                self.primary = Some(primary);
-                self.frames_without_face = 0;
-                self.last_face = Some(f);
-                let lm = self.smooth_landmarks(raw_lm);
-                return (Some(f), lm);
-            }
-            self.frames_without_face += 1;
-            // Brief 4-frame (~130 ms @ 30 Hz) hold for framing, 2-frame hold for landmarks.
-            if self.frames_without_face <= 4 {
-                if let Some(mut prev) = self.last_face {
-                    prev.confidence *= 0.85;
-                    self.last_face = Some(prev);
-                    let lm = if self.frames_without_face <= 2 {
-                        self.last_landmarks
-                    } else {
-                        self.last_landmarks = None;
-                        None
-                    };
-                    return (Some(prev), lm);
-                }
-            }
-            self.primary = None;
-            self.last_face = None;
-            self.last_landmarks = None;
-            return (None, None);
+            return self.track_detection(detected, Instant::now());
         }
 
         self.last_landmarks = None;
@@ -2901,28 +2940,7 @@ impl LocalVisionEngine {
                 self.primary,
                 self.config.group_framing,
             );
-            if let Some((f, primary, raw_lm)) = detected {
-                self.primary = Some(primary);
-                self.frames_without_face = 0;
-                self.last_face = Some(f);
-                self.smooth_landmarks(raw_lm);
-                return Some(f);
-            }
-            self.frames_without_face += 1;
-            if self.frames_without_face > 2 {
-                self.last_landmarks = None;
-            }
-            if self.frames_without_face <= 4 {
-                if let Some(mut prev) = self.last_face {
-                    prev.confidence *= 0.85;
-                    self.last_face = Some(prev);
-                    return Some(prev);
-                }
-            }
-            self.primary = None;
-            self.last_face = None;
-            self.last_landmarks = None;
-            return None;
+            return self.track_detection(detected, Instant::now()).0;
         }
         None
     }
@@ -3456,6 +3474,7 @@ impl AsyncVisionPipeline {
             snap.focus_face = None;
             snap.pointer = None;
             snap.landmarks = None;
+            snap.face_occluded = false;
             snap.matte = None;
             snap.gesture = None;
             snap.active_candidate = None;
@@ -3854,6 +3873,10 @@ fn vision_worker_loop(
                 face
             };
             snap.face = if consumer.want_face { face } else { None };
+            snap.face_occluded = consumer.want_face
+                && consumer.want_gesture
+                && engine.has_hand_models()
+                && landmarks.is_some_and(|lm| hand_over_face(&engine.hand_kp_scratch, lm));
             snap.landmarks = if consumer.want_face { landmarks } else { None };
             snap.submitted = Some(consumer.submitted);
             snap.source_size = consumer.source_size;
@@ -3921,6 +3944,20 @@ mod tests {
             img_aspect: 1.,
             handedness: 0.5,
         };
+        let lm = [
+            (0.45, 0.4),
+            (0.55, 0.4),
+            (0.5, 0.45),
+            (0.46, 0.5),
+            (0.54, 0.5),
+        ];
+        let mut covering = hand(0.2);
+        covering.lm_img_norm[8] = [0.45, 0.4];
+        assert!(!hand_over_face(&[covering], lm));
+        covering.lm_img_norm[7] = [0.46, 0.41];
+        assert!(hand_over_face(&[covering], lm));
+        covering.confidence = 0.4;
+        assert!(!hand_over_face(&[covering], lm));
         let prev = [hand(0.2), hand(0.8)];
         let mut cur = [hand(0.79), hand(0.19)];
         assert!(align_palms(&mut cur, &prev));
@@ -3982,6 +4019,35 @@ mod tests {
             MlBackendStatus::FastCpuFallback.status_label(),
             "Fast CPU Fallback"
         );
+    }
+
+    #[test]
+    fn occlusion_holds_only_composition_until_reacquisition() {
+        let mut engine = LocalVisionEngine::new(&VisionConfig {
+            disable_onnx: true,
+            ..Default::default()
+        });
+        let start = Instant::now();
+        let a = FaceRect::new(0.2, 0.4, 0.15, 0.2, 0.9);
+        let b = FaceRect::new(0.8, 0.4, 0.15, 0.2, 0.9);
+        let lm = [(0.2, 0.4); 5];
+        for step in [16, 33, 66] {
+            engine.reset();
+            engine.track_detection(Some((a, a, Some(lm))), start);
+            for ms in (step..300).step_by(step as usize) {
+                let (held, ar) = engine
+                    .track_detection(Some((b, b, Some(lm))), start + Duration::from_millis(ms));
+                assert_eq!(held.unwrap().center_x, a.center_x);
+                assert!(ar.is_none() && engine.frames_without_face > 0);
+            }
+            let (fresh, _) =
+                engine.track_detection(Some((b, b, None)), start + Duration::from_millis(300));
+            assert_eq!(fresh.unwrap().center_x, b.center_x);
+            assert!(engine
+                .track_detection(None, start + Duration::from_millis(600))
+                .0
+                .is_none());
+        }
     }
 
     #[test]

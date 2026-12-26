@@ -1097,6 +1097,7 @@ pub enum SegFailurePolicy {
 #[derive(Debug, Clone)]
 pub struct MatteSmoother {
     prev_matte: Vec<u8>,
+    prev_raw: Vec<u8>,
     prev_luma: Vec<u8>,
     prev_chroma: Vec<u16>,
     width: usize,
@@ -1120,9 +1121,13 @@ impl Default for MatteSmoother {
 // Reduce low-amplitude shimmer along stationary edges. When foreground disappears
 // abruptly, don't blend a ghost into a similarly coloured background.
 #[inline]
-fn edge_alpha(old: u8, raw: u8, diff: u32, alpha: u32) -> u32 {
+fn edge_alpha(old: u8, raw: u8, previous: u8, diff: u32, alpha: u32) -> u32 {
     if raw <= 16 && old >= 160 {
         return 256;
+    }
+    // Two consistent masks confirm motion even when foreground matches the wall.
+    if old.abs_diff(raw) >= 48 && raw.abs_diff(previous) <= 10 {
+        return alpha.max(224);
     }
     if diff <= 2 && (32..=223).contains(&old) && old.abs_diff(raw) <= 18 {
         return alpha.div_ceil(2);
@@ -1136,6 +1141,7 @@ impl MatteSmoother {
     pub fn new() -> Self {
         Self {
             prev_matte: Vec::new(),
+            prev_raw: Vec::new(),
             prev_luma: Vec::new(),
             prev_chroma: Vec::new(),
             width: 0,
@@ -1198,6 +1204,8 @@ impl MatteSmoother {
         if !self.initialized || self.width != w || self.height != h || self.last_rotation_deg != rot
         {
             self.prev_matte.resize(len, 0);
+            self.prev_raw.resize(len, 0);
+            self.prev_raw.copy_from_slice(&raw_matte[..len]);
             self.prev_luma.resize(len, 0);
             self.prev_matte[..len].copy_from_slice(&raw_matte[..len]);
             self.prev_luma[..len].copy_from_slice(&luma[..len]);
@@ -1250,7 +1258,8 @@ impl MatteSmoother {
                 } else {
                     stat_q8 + (span_q8 * diff) / gate
                 };
-                let alpha_q8 = edge_alpha(prev_m[i], raw_m[i], diff, alpha_q8);
+                let alpha_q8 = edge_alpha(prev_m[i], raw_m[i], self.prev_raw[i], diff, alpha_q8);
+                self.prev_raw[i] = raw_m[i];
                 let inv_q8 = 256 - alpha_q8;
 
                 let m = ((prev_m[i] as u32 * inv_q8 + raw_m[i] as u32 * alpha_q8 + 128) >> 8) as u8;
@@ -1271,7 +1280,8 @@ impl MatteSmoother {
                 } else {
                     stat_q8 + (span_q8 * ldiff) / gate
                 };
-                let alpha_q8 = edge_alpha(prev_m[i], raw_m[i], diff, alpha_q8);
+                let alpha_q8 = edge_alpha(prev_m[i], raw_m[i], self.prev_raw[i], diff, alpha_q8);
+                self.prev_raw[i] = raw_m[i];
                 let inv_q8 = 256 - alpha_q8;
 
                 let m = ((prev_m[i] as u32 * inv_q8 + raw_m[i] as u32 * alpha_q8 + 128) >> 8) as u8;
@@ -5343,6 +5353,23 @@ mod tests {
         assert!((129..=131).contains(&m[0]));
         assert_eq!(m[1], 0);
         assert_eq!(s.smooth(&[144, 0], &[150, 80], 2, 1)[0], 143);
+    }
+
+    #[test]
+    fn matte_smoother_confirms_isoluminant_edges_only_on_new_masks() {
+        let mut s = MatteSmoother::new();
+        let y = [100; 4];
+        s.smooth(&[210, 40, 128, 128], &y, 2, 2);
+        let next = [40, 210, 139, 117];
+        let first = s.smooth(&next, &y, 2, 2).to_vec();
+        assert!(first[0] > 140 && first[1] < 110 && first[2] <= 131 && first[3] >= 125);
+        assert_eq!(s.smooth_with_gate(&next, &y, 2, 2, 0, false), first);
+        let confirmed = s.smooth(&next, &y, 2, 2);
+        assert!(confirmed[0] < 60 && confirmed[1] > 190);
+        assert_eq!(
+            s.smooth_with_gate(&[120; 4], &y, 2, 2, 180, true),
+            &[120; 4]
+        );
     }
 
     #[test]

@@ -1543,6 +1543,17 @@ impl GestureDetector {
             if ambiguous && gesture == HandGesture::None {
                 any_ambiguous = true;
             }
+            // Never resolve conflicting commands by detector order or tiny score differences.
+            if gesture != HandGesture::None
+                && best_gesture != HandGesture::None
+                && gesture != best_gesture
+            {
+                self.interrupt_hold();
+                return GestureEvent {
+                    ambiguous: true,
+                    ..Default::default()
+                };
+            }
             if gesture != HandGesture::None && confidence > best_conf {
                 best_conf = confidence;
                 best_gesture = gesture;
@@ -4329,7 +4340,26 @@ mod tests {
         println!("const FEAT_STD: [f32; N_FEATURES] = {std:?};");
         println!("const CLF_BIAS: [f32; N_CLASSES] = {bias:?};");
         println!("const CLF_WEIGHTS: [[f32; N_FEATURES]; N_CLASSES] = {weights:?};");
-        let _ = (val, holdout);
+        let fitted = mean
+            .iter()
+            .chain(&std)
+            .chain(&bias)
+            .chain(weights.iter().flatten());
+        let shipped = FEAT_MEAN
+            .iter()
+            .chain(&FEAT_STD)
+            .chain(&CLF_BIAS)
+            .chain(CLF_WEIGHTS.iter().flatten());
+        let drift = fitted
+            .zip(shipped)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!(
+            "fit={} validation={} holdout={} max_parameter_drift={drift}",
+            x_train.len(),
+            val.len(),
+            holdout.len()
+        );
     }
 
     fn eval_macro_f1(samples: &[SampleSpec], mode: GestureMode) -> (f32, f32) {
@@ -4624,6 +4654,43 @@ mod tests {
             lm_world: w,
             confidence: 0.95,
             handedness: 0.5,
+        }
+    }
+
+    #[test]
+    fn conflicting_hands_cancel_partial_hold_regardless_of_order() {
+        let palm =
+            make_test_hand_keypoints(true, true, true, true, true, false, false, [0.25, 0.42]);
+        let peace =
+            make_test_hand_keypoints(false, true, true, false, false, false, false, [0.72, 0.42]);
+        for dt in [16, 33, 66] {
+            let mut det = GestureDetector::with_mode(GestureMode::CoreThree);
+            for _ in 0..(400 / dt) {
+                assert!(
+                    !det.detect_from_keypoints_dt(&[palm], None, None, dt)
+                        .triggered
+                );
+            }
+            for n in 0..100 {
+                let pair = if n % 2 == 0 {
+                    [palm, peace]
+                } else {
+                    [peace, palm]
+                };
+                let event = det.detect_from_keypoints_dt(&pair, None, None, dt);
+                assert!(event.ambiguous && !event.triggered);
+            }
+            let mut count = 0;
+            for n in 1..=200 {
+                if det
+                    .detect_from_keypoints_dt(&[palm], None, None, dt)
+                    .triggered
+                {
+                    assert!(n * dt >= 500);
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 1);
         }
     }
 
