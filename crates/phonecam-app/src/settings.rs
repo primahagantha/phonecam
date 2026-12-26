@@ -12,16 +12,39 @@ use phonecam_protocol::{AntiFlickerMode, LogLevel, QualityMode, ScreenMode};
 use phonecam_ui::views::state::Settings;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+thread_local! {
+    // Unit tests run in parallel. Each worker gets its own disposable settings,
+    // including while another test overrides its directory for migration checks.
+    static UNIT_DIR: tempfile::TempDir = tempfile::tempdir().expect("isolated test directory");
+    static UNIT_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+// Integration tests may explicitly share one isolated directory across threads.
+#[cfg(not(test))]
 static TEST_DATA_DIR_OVERRIDE: parking_lot::RwLock<Option<PathBuf>> =
     parking_lot::RwLock::new(None);
 
 /// Overrides the PhoneCam app-data directory for tests so test runs never
 /// read or mutate the user's real `%APPDATA%\PhoneCam` directory.
 pub fn set_data_dir_override_for_test(dir: Option<PathBuf>) {
-    *TEST_DATA_DIR_OVERRIDE.write() = dir;
+    #[cfg(test)]
+    UNIT_OVERRIDE.with(|slot| *slot.borrow_mut() = dir);
+    #[cfg(not(test))]
+    {
+        *TEST_DATA_DIR_OVERRIDE.write() = dir;
+    }
 }
 
 /// Base directory where PhoneCam persists settings, paired devices, and logs.
+#[cfg(test)]
+pub fn data_dir() -> PathBuf {
+    UNIT_OVERRIDE
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| UNIT_DIR.with(|dir| dir.path().to_owned()))
+}
+
+#[cfg(not(test))]
 pub fn data_dir() -> PathBuf {
     if let Some(override_dir) = TEST_DATA_DIR_OVERRIDE.read().clone() {
         return override_dir;
@@ -1229,6 +1252,14 @@ fn save_devices_at(path: &std::path::Path, devices: &[StoredDevice]) -> std::io:
 #[cfg(test)]
 mod dpapi_and_isolation_tests {
     use super::*;
+
+    #[test]
+    fn simultaneous_settings_writers_use_distinct_directories() {
+        let here = settings_path();
+        let sibling = std::thread::spawn(settings_path).join().unwrap();
+        assert_ne!(here, sibling);
+        assert_eq!(settings_path(), here);
+    }
 
     #[test]
     fn data_dir_override_isolates_settings_and_devices_paths() {

@@ -5,7 +5,7 @@
 ## Setup and compatibility
 
 - [Setup guide](https://primahagantha.github.io/camwisp/docs.html) covers pairing and Windows virtual camera setup.
-- [Compatibility data](https://primahagantha.github.io/camwisp/compatibility.json) describes the development build. Gesture controls and background replacement are experimental.
+- [Compatibility data](https://primahagantha.github.io/camwisp/compatibility.json) describes CamWisp 1.6.5 Live Score. Gesture controls and background replacement are experimental.
 - [Published releases](https://github.com/primahagantha/camwisp/releases/latest) identify available binaries and checksums. Use the Windows installer and universal Android APK from the same release.
 - [Source and license](https://github.com/primahagantha/camwisp) includes build instructions and known limitations.
 

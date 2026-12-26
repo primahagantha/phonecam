@@ -58,6 +58,7 @@ windows = { version = "0.61", features = [
 
 
 [dev-dependencies]
+tempfile = "3"
 rustls-pki-types = { workspace = true }
 serde_json = { workspace = true }
 
