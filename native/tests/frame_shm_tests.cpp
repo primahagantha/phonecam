@@ -1,4 +1,5 @@
 #include "phonecam/frame_shm.hpp"
+#include "phonecam/camera_identity.hpp"
 #include "phonecam/staleness_tracker.hpp"
 #include "../virtual-camera/placeholder_generator.hpp"
 
@@ -397,6 +398,14 @@ bool TestOddSeqReturnsLastGood() {
 }
 
 }  // namespace
+
+static_assert(phonecam::MatchesMfCameraName(L"CamWisp Camera", true));
+static_assert(phonecam::MatchesMfCameraName(L"CamWisp Camera (Windows Virtual Camera)", true));
+static_assert(!phonecam::MatchesMfCameraName(L"CamWisp Camera", false));
+static_assert(!phonecam::MatchesMfCameraName(L"PhoneCam Camera (Windows Virtual Camera)", true));
+static_assert(!phonecam::MatchesMfCameraName(L"CamWisp Camera Pro", true));
+static_assert(!phonecam::MatchesMfCameraName(L"Other CamWisp Camera", true));
+static_assert(!phonecam::MatchesMfCameraName(L"CamWisp Camera (Windows) copy", true));
 
 int main() {
   if (!TestFrameHeaderLayout()) return 1;

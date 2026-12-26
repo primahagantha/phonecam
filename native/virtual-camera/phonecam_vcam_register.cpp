@@ -20,6 +20,7 @@
 
 #include <windows.h>
 #include "phonecam/frame_shm.hpp"
+#include "phonecam/camera_identity.hpp"
 #include <dshow.h>
 #include <mfapi.h>
 #include <mferror.h>
@@ -285,6 +286,15 @@ bool ContainsCaseInsensitive(const wchar_t* haystack, const wchar_t* needle) {
 }
 
 bool MfDeviceIsEnumerable() {
+  // A VIDCAP activation need not expose an MFT CLSID. Its symbolic link
+  // can also contain only a software-device instance ID (Windows 11).
+  const std::wstring key = std::wstring(L"Software\\Classes\\CLSID\\") +
+                           kClsidMfVirtualCameraString + L"\\InprocServer32";
+  wchar_t server[MAX_PATH] = {};
+  DWORD bytes = sizeof(server);
+  const bool serverPresent =
+      RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), nullptr, RRF_RT_REG_SZ,
+                   nullptr, server, &bytes) == ERROR_SUCCESS && FileExists(server);
   HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
   if (FAILED(hr)) return false;
 
@@ -319,6 +329,13 @@ bool MfDeviceIsEnumerable() {
               if (ContainsCaseInsensitive(symLink, kClsidMfVirtualCameraString)) {
                 found = true;
               }
+            }
+          }
+          if (!found && serverPresent) {
+            wchar_t name[256] = {};
+            if (SUCCEEDED(devices[i]->GetString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+                                                 name, 256, nullptr))) {
+              found = phonecam::MatchesMfCameraName(name, serverPresent);
             }
           }
         }
@@ -485,7 +502,10 @@ int RegisterMediaFoundation(const MfVirtualCameraApi& mfApi) {
   pVirtualCamera->Release();
   MFShutdown();
 
-  if (MfDeviceIsEnumerable()) {
+  // Device arrival can trail Start. Retry only registration, never --status.
+  for (unsigned attempt = 0; attempt < 6; ++attempt) {
+    if (attempt != 0) Sleep(200);
+    if (!MfDeviceIsEnumerable()) continue;
     std::wcout << L"Successfully registered '" << kVirtualCameraFriendlyName
                << L"' via Media Foundation (backend: media_foundation, device is enumerable).\n";
     return 0;
