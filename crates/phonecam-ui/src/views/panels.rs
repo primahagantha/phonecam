@@ -5083,7 +5083,11 @@ pub fn publish_panel_with_focus(
 
     let mut children: Vec<AnyElement> = Vec::new();
 
+    let pending = vcam_error
+        .as_deref()
+        .is_some_and(super::state::vcam_visibility_pending);
     let vcam_status_el = match vcam_error.as_deref() {
+        Some(_) if pending => prose("If CamWisp Camera is still missing after you reopen your video app, retry registration. See System logs for details."),
         Some(error) => {
             let lower = error.to_ascii_lowercase();
             let (err_title, err_guidance) = if lower.contains("access is denied")
@@ -5094,7 +5098,7 @@ pub fn publish_panel_with_focus(
                     "Virtual camera cannot write frames",
                     "Windows denied write access to the shared camera buffer (often left over from an administrator install). Click Re-register Virtual Camera below, or restart CamWisp as administrator.",
                 )
-            } else if lower.contains("not registered") || lower.contains("register") {
+            } else if lower.contains("not registered") {
                 (
                     "Virtual camera driver is not registered",
                     "Click Register Virtual Camera below and approve the Windows prompt so OBS, Zoom, and Meet can see CamWisp Camera.",
@@ -5143,7 +5147,7 @@ pub fn publish_panel_with_focus(
         }),
     };
 
-    let vcam_btn_label = if vcam_error.is_some() && state.vcam_registered() {
+    let vcam_btn_label = if pending || (vcam_error.is_some() && state.vcam_registered()) {
         "Re-register Virtual Camera"
     } else if state.vcam_registered() {
         "Restart Virtual Camera"
@@ -8376,6 +8380,7 @@ mod tests {
         for err in [
             "Could not open the virtual camera frame bus: could not open the frame buffer file: Access is denied.",
             "Virtual camera driver is not registered.",
+            "Registered CamWisp Camera, but the device is still not enumerable.",
             "Unexpected driver failure",
         ] {
             let mut state = AppState::default();

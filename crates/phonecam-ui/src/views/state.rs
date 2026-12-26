@@ -53,6 +53,13 @@ pub enum FailureCode {
     PhoneAppMissing,
 }
 
+// Match both registrar outputs, including the elevated status check.
+// Keep the full diagnostic in the logs instead of repeating it in the UI.
+pub(super) fn vcam_visibility_pending(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("not enumerable") || lower.contains("not yet enumerable")
+}
+
 impl FailureCode {
     /// The banner's title. Sentence case, no em-dashes.
     pub fn title(self) -> &'static str {
@@ -119,7 +126,9 @@ impl FailureCode {
             }
             Self::VcamUnavailable => {
                 let msg = get("message");
-                if msg.is_empty() {
+                if vcam_visibility_pending(&msg) {
+                    "CamWisp Camera hasn't appeared in the Windows camera list yet. Reopen your video app and check its camera menu.".into()
+                } else if msg.is_empty() {
                     "Virtual camera could not start. Click Re-register camera or restart CamWisp as administrator.".into()
                 } else if msg.to_ascii_lowercase().contains("access is denied") {
                     format!(
@@ -1415,6 +1424,19 @@ mod tests {
         assert!(!is_wireless_adb_serial("USB_TEST_DEVICE_01"));
         assert!(!is_wireless_adb_serial("emulator-5554"));
         assert!(!is_wireless_adb_serial(""));
+    }
+
+    #[test]
+    fn vcam_registration_and_visibility_are_distinct() {
+        for message in [
+            "Registering Media Foundation COM server... COM server registered machine-wide (HKLM). Registered 'CamWisp Camera', but the device is still not enumerable.",
+            "Elevated registration executed, but camera is not yet enumerable.",
+        ] {
+            let body = FailureCode::VcamUnavailable.body(&[("message".into(),message.into())]);
+            assert!(body.contains("Windows camera list"));
+            assert!(!body.contains("HKLM") && !body.contains("not registered"));
+        }
+        assert!(!vcam_visibility_pending("Driver not registered"));
     }
 
     #[test]
