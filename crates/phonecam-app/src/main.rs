@@ -25,6 +25,9 @@
     clippy::unnecessary_cast
 )]
 
+#[cfg(windows)]
+mod local_window;
+
 use phonecam_app::{console, logging, runtime, settings, tray};
 
 use std::future::Future;
@@ -93,6 +96,12 @@ fn main() -> anyhow::Result<()> {
     }
     logging::init(settings.log_level);
     tracing::info!("CamWisp starting");
+
+    #[cfg(windows)]
+    if std::env::args().any(|arg| arg == "--local-camera") {
+        local_window::run(settings);
+        return Ok(());
+    }
 
     Application::new().run(move |cx: &mut App| {
         if let Err(err) = cx.text_system().add_fonts(phonecam_ui::bundled_fonts()) {

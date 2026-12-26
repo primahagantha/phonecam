@@ -2690,6 +2690,15 @@ impl Runtime {
         self.log_info("audio channel closed");
     }
 
+    /// Feed an already-decoded local source through the same compositor.
+    /// Only the local-only session calls this, without any phone listeners.
+    #[cfg(windows)]
+    pub fn publish_local(&self, planes: YuvPlanes<'_>, scratch: &mut PublishScratch) -> bool {
+        scratch.commit = None;
+        self.publish_planes(planes, now_us() as u64, scratch);
+        matches!(scratch.commit, Some(Ok(())))
+    }
+
     #[cfg(test)]
     fn publish(&self, frame: phonecam_media::DecodedFrame, scratch: &mut PublishScratch) {
         if let Some(planes) = frame.as_planes() {

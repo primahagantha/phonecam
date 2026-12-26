@@ -113,6 +113,7 @@ Section "CamWisp Core (required)" SecCore
   ; Shortcuts
   CreateDirectory "$SMPROGRAMS\CamWisp"
   CreateShortcut "$SMPROGRAMS\CamWisp\CamWisp.lnk" "$INSTDIR\camwisp.exe" "" "$INSTDIR\camwisp.ico" 0
+  CreateShortcut "$SMPROGRAMS\CamWisp\CamWisp - Local camera.lnk" "$INSTDIR\camwisp.exe" "--local-camera" "$INSTDIR\camwisp.ico" 0
   CreateShortcut "$SMPROGRAMS\CamWisp\Uninstall CamWisp.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\camwisp.ico" 0
   CreateShortcut "$DESKTOP\CamWisp.lnk" "$INSTDIR\camwisp.exe" "" "$INSTDIR\camwisp.ico" 0
 
@@ -145,6 +146,7 @@ Section "Uninstall"
   ; Remove shortcuts
   Delete "$DESKTOP\CamWisp.lnk"
   Delete "$SMPROGRAMS\CamWisp\CamWisp.lnk"
+  Delete "$SMPROGRAMS\CamWisp\CamWisp - Local camera.lnk"
   Delete "$SMPROGRAMS\CamWisp\Uninstall CamWisp.lnk"
   RMDir "$SMPROGRAMS\CamWisp"
 

@@ -27,6 +27,12 @@ Windows desktop UI in offline mode and Android 16 in BlueStacks. [View Android c
 
 Start at 720p30. Higher frame rates depend on the encoder, Windows camera backend and receiving app. For phone audio in a call use a separate route such as VB-Cable. Linux support, hand gestures, face tracking and background replacement are experimental.
 
+### Windows webcam input (development builds only)
+
+After quitting CamWisp from the tray, run `camwisp.exe --local-camera` from a Windows source build. Choose **Start camera** next to a USB webcam or a virtual source such as NVIDIA Broadcast, then select **CamWisp Camera** in your call. Use **Stop camera** to end output. This mode does not start phone discovery, USB polling or audio.
+
+This experimental mode is absent from the 1.6.6 installer. It needs a Windows Media Foundation source that can deliver NV12. Saved desktop effects apply. Physical webcam and NVIDIA Broadcast compatibility still need live testing. Avoid routing CamWisp Camera back into the selected source.
+
 ## Local controls
 
 These features are experimental. Availability depends on the camera, models and installed version.
