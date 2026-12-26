@@ -358,10 +358,22 @@ fn a_video_channel_with_garbage_does_not_crash_the_app() {
     let payload: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
     let token = payload["token"].as_str().unwrap().to_string();
 
-    // Open a video channel and feed it nonsense.
+    // Complete approval on Control before opening the paired video channel.
+    let mut control = Phone::dial(port, runtime.tls_cert_sha256());
+    control.read_greeting();
+    control.approve_qr(&runtime, port, 1, &token);
+    let paired = control.read_response();
+    assert_eq!(paired.status as u8, 0);
     let mut video = Phone::dial(port, runtime.tls_cert_sha256());
-    video.read_greeting();
-    video.handshake(ChannelRole::Video, AuthMode::PairingToken, 2, &token);
+    let greeting = video.read_greeting();
+    let auth = phonecam_protocol::device_secret_auth(
+        paired.json["deviceId"].as_str().unwrap(),
+        paired.json["deviceSecret"].as_str().unwrap(),
+        &greeting.server_nonce,
+        2,
+    )
+    .unwrap();
+    video.handshake(ChannelRole::Video, AuthMode::DeviceSecret, 2, &auth);
     let response = video.read_response();
     assert_eq!(response.status as u8, 0, "the video channel must open");
 
