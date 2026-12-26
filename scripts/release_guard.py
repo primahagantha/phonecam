@@ -36,8 +36,8 @@ def manifests(version):
     root = Path("release-assets")
     hashes = {file: digest for digest, file in
               (line.split() for line in (root / "SHA256SUMS.txt").read_text(encoding="utf-8-sig").splitlines())}
-    exe = f"PhoneCam-Setup-{version}.exe"
-    portable = f"PhoneCam-v{version}-windows-x64.zip"
+    exe = f"CamWisp-Setup-{version}.exe"
+    portable = f"CamWisp-v{version}-windows-x64.zip"
     base = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{version}/"
     output = Path("release-manifests")
     output.mkdir(exist_ok=True)
@@ -60,7 +60,7 @@ def manifests(version):
     obtainium = json.loads(Path("packaging/obtainium.json").read_text(encoding="utf-8-sig"))
     (output / "obtainium.json").write_text(json.dumps(obtainium, indent=2))
     pattern = json.loads(obtainium["additionalSettings"])["apkFilterRegEx"]
-    for apk in ("PhoneCam.apk", "PhoneCam-arm64-v8a.apk", "PhoneCam-armeabi-v7a.apk", "PhoneCam-x86_64.apk"):
+    for apk in ("CamWisp.apk", "CamWisp-arm64-v8a.apk", "CamWisp-armeabi-v7a.apk", "CamWisp-x86_64.apk"):
         if apk not in hashes or not re.fullmatch(pattern, apk):
             raise ValueError(apk)
 

@@ -208,14 +208,14 @@ mod tests {
         drain_effects();
         push_effect(SideEffect::CheckForUpdates);
         push_effect(SideEffect::OpenUpdateUrl(
-            "https://github.com/primahagantha/phonecam/releases/tag/v1.5.0".into(),
+            "https://github.com/primahagantha/camwisp/releases/tag/v1.5.0".into(),
         ));
         assert_eq!(
             drain_effects(),
             vec![
                 SideEffect::CheckForUpdates,
                 SideEffect::OpenUpdateUrl(
-                    "https://github.com/primahagantha/phonecam/releases/tag/v1.5.0".into()
+                    "https://github.com/primahagantha/camwisp/releases/tag/v1.5.0".into()
                 ),
             ]
         );

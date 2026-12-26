@@ -813,3 +813,20 @@ pre code {
   .docs-layout { gap: 20px; padding-block-start: 16px; }
   #guide-contents { border-bottom: 1px solid var(--border-hairline); }
 }
+
+.hero-media { margin: 0; padding: 0; overflow: hidden; }
+.hero-media img { display: block; }
+.hero-media figcaption, .grade figcaption { padding: 12px; text-align: center; font-size: 14px; color: var(--text-secondary); }
+.grade { margin: 0 0 36px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(240px, 27%); background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: 16px; overflow: hidden; }
+.grade-stage { display: grid; align-items: center; }
+.grade-stage img { width: 100%; height: auto; display: block; }
+.grade fieldset { margin: auto 0; border: none; padding: 8px 22px 16px; min-width: 0; }
+.grade legend { padding-top: 16px; font-weight: 700; }
+.grade label { display: flex; align-items: center; gap: 12px; min-height: 44px; cursor: pointer; }
+.grade input { accent-color: #51e5c2; }
+.grade input:focus-visible { outline: 2px solid #51e5c2; outline-offset: 3px; }
+.grade label:has(:checked) { color: #51e5c2; }
+.grade .strength { display: grid; grid-template-columns: 1fr auto; padding-top: 14px; border-top: 1px solid var(--border-strong); }
+.strength input { grid-column: 1/-1; grid-row: 2; width: 100%; height: 28px; }
+.grade figcaption { grid-column: 1/-1; }
+@media (max-width: 800px) { .grade { grid-template-columns: 1fr; } .grade fieldset { display: flex; flex-wrap: wrap; gap: 0 16px; } .grade .strength { width: 100%; } }

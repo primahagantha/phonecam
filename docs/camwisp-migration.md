@@ -2,7 +2,7 @@
 
 **Your phone. Your webcam. Effortlessly.**
 
-CamWisp is the development name. The target repository is `primahagantha/camwisp`. Continue using [the current repository](https://github.com/primahagantha/phonecam) for downloads until cutover.
+CamWisp is the development name. The target repository is `primahagantha/camwisp`. Continue using [the current repository](https://github.com/primahagantha/camwisp) for downloads until cutover.
 
 | Surface | Migration rule |
 | --- | --- |

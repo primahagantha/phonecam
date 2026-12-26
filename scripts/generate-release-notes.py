@@ -120,8 +120,8 @@ def generate_markdown(version, commits):
         short_hash = c["hash"][:7]
         
         # Link PR if #123 is present in desc
-        linked_desc = re.sub(r'#(\d+)', r'[#\1](https://github.com/primahagantha/phonecam/pull/\1)', desc)
-        entry = f"- {f'**({scope})** ' if scope else ''}{linked_desc} ([`{short_hash}`](https://github.com/primahagantha/phonecam/commit/{c['hash']})) - @{gh_user}"
+        linked_desc = re.sub(r'#(\d+)', r'[#\1](https://github.com/primahagantha/camwisp/pull/\1)', desc)
+        entry = f"- {f'**({scope})** ' if scope else ''}{linked_desc} ([`{short_hash}`](https://github.com/primahagantha/camwisp/commit/{c['hash']})) - @{gh_user}"
         categorized[ctype].append(entry)
 
     md = []
@@ -129,20 +129,23 @@ def generate_markdown(version, commits):
     md.append(f"## {title}\n")
     md.append("Your phone. Your webcam. Effortlessly.\n")
     if version.lstrip("v") == "1.6.5":
-        md.append("PhoneCam is now CamWisp. Existing package names remain compatible. Select CamWisp Camera in your calling app.\n")
+        md.append("PhoneCam is now CamWisp. Download filenames now start with CamWisp. The Android package ID and signing identity are unchanged. If the old update checker no longer finds releases after the move, download manually from https://github.com/primahagantha/camwisp/releases/latest. Select CamWisp Camera in your calling app.\n")
         md.append("This build separates face focus from framing and adds gesture practice, Finger pointer and new face overlays. New profiles cover the video on mask loss. Vision is experimental. Hardware quality, multi-session behavior and application compatibility still require validation.\n")
     
         md.append("### Validation limits")
         md.append("- No physical Android phone or USB upgrade test. Camera2 focus, thermal behavior, gesture accuracy, mask edges and AR tracking need device validation.")
         md.append("- Windows multi-user sessions, upgrades and end-to-end video call compatibility remain unverified. Windows packages may be unsigned.")
+        md.append("- Cargo audit during release preparation reported 14 unmaintained dependency warnings and one soundness warning for rustix 1.1.5. These remain under review.")
         md.append("- The 20-run call lab, eight-person setup study and screen reader checks are pending. Live Score is the release name, not a measured performance score.\n")
     raw_ver = version.lstrip('v')
+    if raw_ver == "1.6.5":
+        md.append("![CamWisp desktop and Android interface illustration](https://raw.githubusercontent.com/primahagantha/camwisp/v1.6.5/assets/camwisp-preview.png)\n")
     # Highlights / Summary table
     md.append("### Release Assets & Artifacts")
-    md.append(f"- **Windows 10/11 x64 Installer**: `PhoneCam-Setup-{raw_ver}.exe` (NSIS installer including desktop app, open-source Win11 Media Foundation & Win10 DirectShow virtual camera binaries, bundled ADB, firewall rules, and Android APK)")
-    md.append(f"- **Windows 64-bit Portable**: `PhoneCam-v{raw_ver}-windows-x64.zip` (Standalone bundle with `run-portable.bat` and virtual camera registration scripts)")
-    md.append(f"- **Linux 64-bit Binary (Experimental)**: `PhoneCam-v{raw_ver}-linux-x64.tar.gz` (Experimental native binary with `v4l2loopback` NV12 writer)")
-    md.append("- **Android APKs**: Universal package (`PhoneCam.apk`) + Multi-ABI splits (`arm64-v8a`, `armeabi-v7a`, `x86_64`)")
+    md.append(f"- **Windows 10/11 x64 Installer**: `CamWisp-Setup-{raw_ver}.exe` (NSIS installer including desktop app, open-source Win11 Media Foundation & Win10 DirectShow virtual camera binaries, bundled ADB, firewall rules, and Android APK)")
+    md.append(f"- **Windows 64-bit Portable**: `CamWisp-v{raw_ver}-windows-x64.zip` (Standalone bundle with `run-portable.bat` and virtual camera registration scripts)")
+    md.append(f"- **Linux 64-bit Binary (Experimental)**: `CamWisp-v{raw_ver}-linux-x64.tar.gz` (Experimental native binary with `v4l2loopback` NV12 writer)")
+    md.append("- **Android APKs**: Universal package (`CamWisp.apk`) + Multi-ABI splits (`arm64-v8a`, `armeabi-v7a`, `x86_64`)")
     md.append("")
 
     # Categories
@@ -190,7 +193,7 @@ def generate_markdown(version, commits):
     md.append("")
 
     md.append("---")
-    md.append(f"**Full Changelog**: https://github.com/primahagantha/phonecam/commits/{version}")
+    md.append(f"**Full Changelog**: https://github.com/primahagantha/camwisp/commits/{version}")
     return "\n".join(md)
 
 def main():

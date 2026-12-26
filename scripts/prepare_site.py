@@ -11,6 +11,7 @@ def render(site, release):
         raise ValueError("Expected a published stable release")
     version = tag[1:]
     sizes = {a["name"]: a["size"] for a in release["assets"]}
+    brand = "CamWisp" if "CamWisp.apk" in sizes else "PhoneCam"
     pages = {}
     seen = set()
 
@@ -25,10 +26,11 @@ def render(site, release):
 
     for file in ("index.html", "docs.html"):
         page = (site / file).read_text(encoding="utf-8")
+        page = re.sub(r"(?:PhoneCam|CamWisp)(?=-Setup-|-v(?:\d|&lt;)|-arm|-x86|\.apk)", brand, page)
         old = re.search(r'id="nav-version-text">v([\d.]+)<', page)[1]
         page = re.sub(r'(/releases/download/)v[\d.]+/([^"]+)"(.*?</a>)', download, page, flags=re.S)
         for prefix in ('"softwareVersion": "', 'id="nav-version-text">v',
-                       'id="download-version-text">v', 'PhoneCam-Setup-', 'PhoneCam-v'):
+                       'id="download-version-text">v', brand + '-Setup-', brand + '-v'):
             page = page.replace(prefix + old, prefix + version)
         pages[file] = page
     if len(seen) != 8 or "SHA256SUMS.txt" not in seen:

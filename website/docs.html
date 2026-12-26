@@ -10,23 +10,23 @@
     "@context": "https://schema.org",
     "@type": "TechArticle",
     "headline": "Set up CamWisp on Windows and Android",
-    "url": "https://primahagantha.github.io/phonecam/docs.html",
+    "url": "https://primahagantha.github.io/camwisp/docs.html",
     "inLanguage": "en",
     "about": {"@type": "SoftwareApplication", "name": "CamWisp", "alternateName": "PhoneCam"}
   }
   </script>
   <meta name="robots" content="index, follow" />
-  <link rel="canonical" href="https://primahagantha.github.io/phonecam/docs.html" />
+  <link rel="canonical" href="https://primahagantha.github.io/camwisp/docs.html" />
   <meta property="og:site_name" content="CamWisp" />
   <meta property="og:title" content="CamWisp Documentation — Setup, Features, Architecture &amp; Security" />
   <meta property="og:description" content="Complete CamWisp documentation: consumer setup guide, Camera2 manual controls, 3D .cube LUTs, Rust + GPUI architecture, 68-byte seqlock framebus, TLS 1.3 security, and troubleshooting." />
   <meta property="og:type" content="article" />
-  <meta property="og:url" content="https://primahagantha.github.io/phonecam/docs.html" />
-  <meta property="og:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
+  <meta property="og:url" content="https://primahagantha.github.io/camwisp/docs.html" />
+  <meta property="og:image" content="https://primahagantha.github.io/camwisp/assets/camwisp-preview.png" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="CamWisp Documentation — Setup, Features &amp; Architecture" />
   <meta name="twitter:description" content="Consumer setup guide and deep technical reference for CamWisp." />
-  <meta name="twitter:image" content="https://primahagantha.github.io/phonecam/assets/hero-showcase.png" />
+  <meta name="twitter:image" content="https://primahagantha.github.io/camwisp/assets/camwisp-preview.png" />
   <meta name="theme-color" content="#080B10" />
   <link rel="icon" href="assets/camwisp.svg" type="image/svg+xml" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -57,7 +57,7 @@
         <a href="index.html#download" class="version-badge">
           <span class="mono" id="nav-version-text">v1.6.4</span>
         </a>
-        <a class="btn btn-secondary btn-sm" href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">
+        <a class="btn btn-secondary btn-sm" href="https://github.com/primahagantha/camwisp" target="_blank" rel="noopener noreferrer">
           GitHub
         </a>
         <button type="button" class="menu-toggle" id="mobile-menu-toggle" aria-expanded="false" aria-controls="mobile-nav-drawer" aria-label="Navigation menu">
@@ -114,7 +114,7 @@
         <summary>Panduan singkat dalam Bahasa Indonesia</summary>
         <p>Gunakan Android 10 atau lebih baru dengan TLS 1.3. Pasang aplikasi Windows dan APK dari rilis resmi yang sama.</p>
         <p>Wi-Fi: pindai QR pada PC di jaringan yang sama, cocokkan kode, lalu setujui di PC. USB: gunakan kabel data, aktifkan USB debugging dan izinkan hanya PC sendiri. Jika tanda tangan APK berbeda, hentikan pembaruan agar data tetap aman.</p>
-        <p>Pilih CamWisp Camera di aplikasi rapat. Versi lama bernama PhoneCam Camera. Gerakkan tangan dan pastikan gambar di aplikasi rapat ikut bergerak.</p>
+        <p>Pilih CamWisp Camera di aplikasi rapat. Gerakkan tangan dan pastikan gambar di aplikasi rapat ikut bergerak.</p>
       </details>
       <section class="docs-section" id="getting-started">
         <h2>Getting Started</h2>
@@ -125,27 +125,27 @@
 
         <h3>1. Install CamWisp Desktop (Windows 10 1809+ / Windows 11)</h3>
         <ul>
-          <li><strong>Installer (<code>PhoneCam-Setup-&lt;version&gt;.exe</code>)</strong>: Installs <code>camwisp.exe</code>, both user-mode virtual cameras (Windows 11 Media Foundation + Windows 10 DirectShow), <code>adb.exe</code>, and <code>PhoneCam.apk</code>. Automatically registers the right virtual camera and configures local firewall rules (<code>TCP 48721</code>, <code>UDP 48720</code>).</li>
-          <li><strong>Portable ZIP (<code>PhoneCam-v&lt;version&gt;-windows-x64.zip</code>)</strong>: Extract, run <code>phonecam-vcam-register.exe --register</code> (or right-click <code>install-virtual-camera.bat</code> → Run as administrator), then launch <code>camwisp.exe</code>.</li>
+          <li><strong>Installer (<code>CamWisp-Setup-&lt;version&gt;.exe</code>)</strong>: Installs <code>camwisp.exe</code>, both user-mode virtual cameras (Windows 11 Media Foundation + Windows 10 DirectShow), <code>adb.exe</code>, and <code>CamWisp.apk</code>. Automatically registers the right virtual camera and configures local firewall rules (<code>TCP 48721</code>, <code>UDP 48720</code>).</li>
+          <li><strong>Portable ZIP (<code>CamWisp-v&lt;version&gt;-windows-x64.zip</code>)</strong>: Extract, run <code>phonecam-vcam-register.exe --register</code> (or right-click <code>install-virtual-camera.bat</code> → Run as administrator), then launch <code>camwisp.exe</code>.</li>
         </ul>
 
         <h3>2. Install CamWisp Android</h3>
         <ul>
-          <li><strong>Obtainium (Recommended)</strong>: Import <code>packaging/obtainium.json</code> or add <code>https://github.com/primahagantha/phonecam</code> for automatic ABI updates.</li>
-          <li><strong>GitHub Releases</strong>: Sideload <code>PhoneCam.apk</code> (universal), or pick your device's ABI: <code>PhoneCam-arm64-v8a.apk</code> (most modern phones), <code>PhoneCam-armeabi-v7a.apk</code> (older 32-bit phones), or <code>PhoneCam-x86_64.apk</code> (emulators/tablets).</li>
+          <li><strong>Obtainium (Recommended)</strong>: Import <code>packaging/obtainium.json</code> or add <code>https://github.com/primahagantha/camwisp</code> for automatic ABI updates.</li>
+          <li><strong>GitHub Releases</strong>: Sideload <code>CamWisp.apk</code> (universal), or pick your device's ABI: <code>CamWisp-arm64-v8a.apk</code> (most modern phones), <code>CamWisp-armeabi-v7a.apk</code> (older 32-bit phones), or <code>CamWisp-x86_64.apk</code> (emulators/tablets).</li>
           <li><strong>One-Click USB Install</strong>: Enable USB Debugging on Android, plug in USB, and click <strong>Install app on phone</strong> in the desktop Setup tab.</li>
         </ul>
 
         <h3>Verify Downloads (SHA-256)</h3>
         <p>Windows releases are currently unsigned on GitHub Releases. Verify integrity against <code>SHA256SUMS.txt</code> from the release page:</p>
-        <pre><code>Get-FileHash .\PhoneCam-Setup-1.6.4.exe -Algorithm SHA256
-Get-FileHash .\PhoneCam-v1.6.4-windows-x64.zip -Algorithm SHA256</code></pre>
+        <pre><code>Get-FileHash .\CamWisp-Setup-1.6.4.exe -Algorithm SHA256
+Get-FileHash .\CamWisp-v1.6.4-windows-x64.zip -Algorithm SHA256</code></pre>
 
         <h3>3. Connect &amp; Go Live</h3>
         <ul>
           <li><strong>USB</strong>: Connect a data cable, enable USB debugging, unlock your phone and authorize this PC. CamWisp automatically bridges <code>adb reverse tcp:48721 tcp:48721</code>.</li>
           <li><strong>Wi-Fi</strong>: Keep PC and phone on the same LAN and scan the desktop QR code from the Android app. Verify the request code and approve it on the desktop.</li>
-          <li>Select <strong>CamWisp Camera</strong> (PhoneCam Camera on earlier releases) in OBS Studio, Zoom, Discord, Microsoft Teams, or Google Meet. Move your hand and check the receiving preview.</li>
+          <li>Select <strong>CamWisp Camera</strong> in OBS Studio, Zoom, Discord, Microsoft Teams, or Google Meet. Move your hand and check the receiving preview.</li>
         </ul>
       </section>
 
@@ -301,8 +301,8 @@ cargo build --release -p phonecam-app
       <div>CamWisp · Open-Source Android Webcam · MIT / Apache-2.0</div>
       <div class="footer-links">
         <a href="index.html">Home</a>
-        <a href="https://github.com/primahagantha/phonecam" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a href="https://github.com/primahagantha/phonecam/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/primahagantha/camwisp" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/primahagantha/camwisp/releases" target="_blank" rel="noopener noreferrer">Releases</a>
       </div>
     </div>
   </footer>

@@ -83,7 +83,7 @@ class UpdateCardMarkdownTest {
     @Test
     fun `parseInlineMarkdown parses bold, inline code, markdown links, and bare https urls`() {
         val spans = parseInlineMarkdown(
-            "Use **60 FPS** via `CameraController` ([Release Notes](https://github.com/primahagantha/phonecam/releases/tag/v1.6.0)) or https://github.com/primahagantha/phonecam.",
+            "Use **60 FPS** via `CameraController` ([Release Notes](https://github.com/primahagantha/camwisp/releases/tag/v1.6.0)) or https://github.com/primahagantha/camwisp.",
         )
 
         assertEquals(
@@ -95,12 +95,12 @@ class UpdateCardMarkdownTest {
                 ChangelogInlineSpan.Text(" ("),
                 ChangelogInlineSpan.Link(
                     label = "Release Notes",
-                    url = "https://github.com/primahagantha/phonecam/releases/tag/v1.6.0",
+                    url = "https://github.com/primahagantha/camwisp/releases/tag/v1.6.0",
                 ),
                 ChangelogInlineSpan.Text(") or "),
                 ChangelogInlineSpan.Link(
-                    label = "https://github.com/primahagantha/phonecam",
-                    url = "https://github.com/primahagantha/phonecam",
+                    label = "https://github.com/primahagantha/camwisp",
+                    url = "https://github.com/primahagantha/camwisp",
                 ),
                 ChangelogInlineSpan.Text("."),
             ),
@@ -125,9 +125,9 @@ class UpdateCardMarkdownTest {
 
     @Test
     fun `isSafeMarkdownHttpsUrl only allows well-formed https urls`() {
-        assertTrue(isSafeMarkdownHttpsUrl("https://github.com/primahagantha/phonecam"))
+        assertTrue(isSafeMarkdownHttpsUrl("https://github.com/primahagantha/camwisp"))
         assertTrue(isSafeMarkdownHttpsUrl("https://example.com/path?a=1#frag"))
-        assertFalse(isSafeMarkdownHttpsUrl("http://github.com/primahagantha/phonecam"))
+        assertFalse(isSafeMarkdownHttpsUrl("http://github.com/primahagantha/camwisp"))
         assertFalse(isSafeMarkdownHttpsUrl("javascript:alert(1)"))
         assertFalse(isSafeMarkdownHttpsUrl("file:///etc/passwd"))
         assertFalse(isSafeMarkdownHttpsUrl("https://user:pass@github.com/foo"))

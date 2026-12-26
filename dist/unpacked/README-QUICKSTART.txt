@@ -28,7 +28,7 @@ Step 2: Install CamWisp on your Android phone
     OR connect via USB with USB Debugging enabled and click "Install app on phone"
     in the CamWisp desktop Setup tab.
   - Note: If `PhoneCam.apk` is missing or empty in a dev build, download the latest
-    APK from https://github.com/primahagantha/phonecam/releases
+    APK from https://github.com/primahagantha/camwisp/releases
 
 Step 3: Allow Firewall Ports (Wi-Fi Mode) & Connect
   - USB: Plug in your phone with USB Debugging ON. CamWisp runs

@@ -1417,7 +1417,7 @@ pub fn connect_panel_with_ui(
                             .focus_with(focus, "setup-get-android-app")
                             .on_click(|_window, _cx| {
                                 push_effect(SideEffect::OpenUpdateUrl(
-                                    "https://github.com/primahagantha/phonecam/releases/latest"
+                                    "https://github.com/primahagantha/camwisp/releases/latest"
                                         .to_string(),
                                 ))
                             }),
@@ -8102,7 +8102,7 @@ mod tests {
         state.update_status = UpdateStatus::Available(crate::views::state::ReleaseInfo {
             version: "2.0.0".into(),
             tag: "v2.0.0".into(),
-            url: "https://github.com/primahagantha/phonecam/releases/tag/v2.0.0".into(),
+            url: "https://github.com/primahagantha/camwisp/releases/tag/v2.0.0".into(),
             changelog: "## What's New\n- Studio UI overhaul\n- Bundled Inter fonts".into(),
             published_at: Some("2026-11-26".into()),
         });
@@ -8252,7 +8252,7 @@ mod tests {
         );
 
         let parsed = parse_inline_markdown(
-            "Added `openh264` **LUT** via [Release Notes](https://github.com/primahagantha/phonecam/releases) and https://example.com/docs.",
+            "Added `openh264` **LUT** via [Release Notes](https://github.com/primahagantha/camwisp/releases) and https://example.com/docs.",
         );
         assert_eq!(
             parsed.plain,
@@ -8265,7 +8265,7 @@ mod tests {
         assert_eq!(&parsed.plain[parsed.spans[1].range.clone()], "LUT");
         assert_eq!(
             parsed.spans[2].kind,
-            InlineMdKind::Link("https://github.com/primahagantha/phonecam/releases".into())
+            InlineMdKind::Link("https://github.com/primahagantha/camwisp/releases".into())
         );
         assert_eq!(
             &parsed.plain[parsed.spans[2].range.clone()],
@@ -8362,7 +8362,7 @@ mod tests {
         state.update_status = UpdateStatus::Available(crate::views::state::ReleaseInfo {
             version: "1.6.0".into(),
             tag: "v1.6.0".into(),
-            url: "https://github.com/primahagantha/phonecam/releases/tag/v1.6.0".into(),
+            url: "https://github.com/primahagantha/camwisp/releases/tag/v1.6.0".into(),
             changelog: "# CamWisp v1.6.0\n\n## Highlights\n1. Added `openh264` [docs](https://example.com)\n2. **Fixed** modal scroll\n\n---\n-   Indented sub-item".into(),
             published_at: Some("2026-11-29".into()),
         });

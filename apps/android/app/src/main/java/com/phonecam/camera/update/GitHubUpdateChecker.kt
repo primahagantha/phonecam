@@ -153,7 +153,7 @@ internal data class SemVer(
  * device identifiers or telemetry.
  */
 object GitHubUpdateChecker {
-    const val RELEASES_API_URL = "https://api.github.com/repos/primahagantha/phonecam/releases/latest"
+    const val RELEASES_API_URL = "https://api.github.com/repos/primahagantha/camwisp/releases/latest"
     const val TIMEOUT_MS = 8_000
     private const val MAX_RESPONSE_BYTES = 512 * 1024
 
@@ -225,7 +225,7 @@ object GitHubUpdateChecker {
         )
     }
 
-    internal const val ALLOWED_RELEASE_URL_PREFIX = "https://github.com/primahagantha/phonecam/"
+    internal const val ALLOWED_RELEASE_URL_PREFIX = "https://github.com/primahagantha/camwisp/"
 
     internal fun isSafeReleaseUrl(url: String): Boolean {
         val trimmed = url.trim()
@@ -237,7 +237,7 @@ object GitHubUpdateChecker {
                 uri.userInfo == null &&
                 uri.port == -1 &&
                 uri.path != null &&
-                uri.path.startsWith("/primahagantha/phonecam/", ignoreCase = true) &&
+                uri.path.startsWith("/primahagantha/camwisp/", ignoreCase = true) &&
                 !uri.path.contains("..")
         }.getOrDefault(false)
     }

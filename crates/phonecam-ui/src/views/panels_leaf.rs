@@ -328,7 +328,7 @@ pub(crate) struct ParsedInlineMarkdown {
 }
 
 fn open_markdown_url_effect(url: &str) -> SideEffect {
-    if url.starts_with("https://github.com/primahagantha/phonecam") {
+    if url.starts_with("https://github.com/primahagantha/camwisp") {
         SideEffect::OpenUpdateUrl(url.to_string())
     } else {
         SideEffect::OpenExternalUrl(url.to_string())

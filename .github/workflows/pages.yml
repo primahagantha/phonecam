@@ -42,7 +42,7 @@ jobs:
       - name: Copy root assets into website
         run: |
           mkdir -p website/assets
-          cp assets/demo.gif assets/hero-showcase.png assets/optics-compare.png assets/benchmarks-v1.6.4.svg assets/camwisp.png assets/camwisp.svg assets/screenshot-android.png assets/screenshot-desktop.png website/assets/
+          cp assets/camwisp-sample.png assets/camwisp-preview.png assets/benchmarks-v1.6.4.svg assets/camwisp.png assets/camwisp.svg website/assets/
 
       - name: Upload website artifact
         uses: actions/upload-pages-artifact@v3

@@ -13,14 +13,14 @@ use serde::Deserialize;
 pub const GITHUB_API_HOST: &str = "api.github.com";
 
 /// GitHub API path for the latest PhoneCam release.
-pub const GITHUB_API_PATH: &str = "/repos/primahagantha/phonecam/releases/latest";
+pub const GITHUB_API_PATH: &str = "/repos/primahagantha/camwisp/releases/latest";
 
 /// Full HTTPS endpoint queried when the user clicks "Check for Updates".
 pub const GITHUB_LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/primahagantha/phonecam/releases/latest";
+    "https://api.github.com/repos/primahagantha/camwisp/releases/latest";
 
 /// Required URL prefix for any browser launch triggered by the update UI.
-pub const ALLOWED_UPDATE_URL_PREFIX: &str = "https://github.com/primahagantha/phonecam";
+pub const ALLOWED_UPDATE_URL_PREFIX: &str = "https://github.com/primahagantha/camwisp";
 
 /// Network timeout (milliseconds) applied to resolve, connect, send, and receive.
 const REQUEST_TIMEOUT_MS: i32 = 8_000;
@@ -685,7 +685,7 @@ mod tests {
     fn parse_release_json_extracts_fields_and_validates_url() {
         let sample = r###"{
             "tag_name": "v1.5.0",
-            "html_url": "https://github.com/primahagantha/phonecam/releases/tag/v1.5.0",
+            "html_url": "https://github.com/primahagantha/camwisp/releases/tag/v1.5.0",
             "body": "## What's New\n- Ultra-low latency video\n- Bundled fonts",
             "published_at": "2026-04-20T18:30:00Z"
         }"###;
@@ -694,7 +694,7 @@ mod tests {
         assert_eq!(info.version, "1.5.0");
         assert_eq!(
             info.url,
-            "https://github.com/primahagantha/phonecam/releases/tag/v1.5.0"
+            "https://github.com/primahagantha/camwisp/releases/tag/v1.5.0"
         );
         assert!(info.changelog.contains("Ultra-low latency video"));
         assert_eq!(info.published_at.as_deref(), Some("2026-04-20"));
@@ -711,7 +711,7 @@ mod tests {
 
         let bad_tag = r#"{
             "tag_name": "not-a-semver",
-            "html_url": "https://github.com/primahagantha/phonecam/releases/tag/not-a-semver"
+            "html_url": "https://github.com/primahagantha/camwisp/releases/tag/not-a-semver"
         }"#;
         assert!(parse_release_json(bad_tag).is_err());
     }
@@ -719,22 +719,22 @@ mod tests {
     #[test]
     fn safe_update_url_enforces_repo_prefix_and_no_injection() {
         assert!(is_safe_update_url(
-            "https://github.com/primahagantha/phonecam"
+            "https://github.com/primahagantha/camwisp"
         ));
         assert!(is_safe_update_url(
-            "https://github.com/primahagantha/phonecam/releases/tag/v1.5.0"
+            "https://github.com/primahagantha/camwisp/releases/tag/v1.5.0"
         ));
         assert!(!is_safe_update_url(
-            "https://github.com/primahagantha/phonecam-evil/releases"
+            "https://github.com/primahagantha/camwisp-evil/releases"
         ));
         assert!(!is_safe_update_url(
-            "http://github.com/primahagantha/phonecam/releases"
+            "http://github.com/primahagantha/camwisp/releases"
         ));
         assert!(!is_safe_update_url(
-            "https://github.com/primahagantha/phonecam/releases & calc.exe"
+            "https://github.com/primahagantha/camwisp/releases & calc.exe"
         ));
         assert!(!is_safe_update_url(
-            "https://github.com/primahagantha/phonecam/releases\"calc"
+            "https://github.com/primahagantha/camwisp/releases\"calc"
         ));
     }
 

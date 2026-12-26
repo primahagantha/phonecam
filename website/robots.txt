@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://primahagantha.github.io/phonecam/sitemap.xml
+Sitemap: https://primahagantha.github.io/camwisp/sitemap.xml

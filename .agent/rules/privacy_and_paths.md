@@ -18,7 +18,7 @@ The following elements must **never** appear hardcoded in source code, unit/inte
 
 ### 1.3 Personal Usernames & Accounts
 - **Prohibited**: Personal account usernames (e.g., `Prima`), local login identities, or private workspace paths.
-- **Allowed Exception**: The public GitHub repository namespace (`github.com/primahagantha/phonecam`) and release author metadata in `release-gate.json` are legitimate repository URLs.
+- **Allowed Exception**: The public GitHub repository namespace (`github.com/primahagantha/camwisp`) and release author metadata in `release-gate.json` are legitimate repository URLs.
 
 ### 1.4 Single-Device Hardware Serials
 - **Prohibited**: Hardcoding physical hardware serials (e.g., `79134849`) into tests, scripts, or runtime configs.

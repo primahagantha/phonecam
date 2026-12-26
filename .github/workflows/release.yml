@@ -702,11 +702,19 @@ jobs:
             exit 1
           fi
 
+      - name: Apply CamWisp names to public downloads
+        working-directory: release-assets
+        run: |
+          for package in PhoneCam*.apk PhoneCam-*.exe PhoneCam-*.zip PhoneCam-*.tar.gz; do
+            test -s "$package"
+            mv -- "$package" "CamWisp${package#PhoneCam}"
+          done
+
       - name: Generate SHA256 checksums for release assets
         shell: bash
         working-directory: release-assets
         run: |
-          sha256sum PhoneCam-Setup-*.exe PhoneCam-*-windows-x64.zip PhoneCam-*-linux-x64.tar.gz PhoneCam*.apk > SHA256SUMS.txt
+          sha256sum CamWisp-Setup-*.exe CamWisp-*-windows-x64.zip CamWisp-*-linux-x64.tar.gz CamWisp*.apk > SHA256SUMS.txt
           echo "--- SHA256SUMS.txt ---"
           cat SHA256SUMS.txt
 
@@ -728,10 +736,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            release-assets/PhoneCam-Setup-*.exe
-            release-assets/PhoneCam-*-windows-x64.zip
-            release-assets/PhoneCam-*-linux-x64.tar.gz
-            release-assets/PhoneCam*.apk
+            release-assets/CamWisp-Setup-*.exe
+            release-assets/CamWisp-*-windows-x64.zip
+            release-assets/CamWisp-*-linux-x64.tar.gz
+            release-assets/CamWisp*.apk
             release-assets/SHA256SUMS.txt
           name: ${{ needs.check-gate.outputs.is_prerelease == 'true' && format('CamWisp Pre-Release {0}', needs.check-gate.outputs.tag_name) || (needs.check-gate.outputs.tag_name == 'v1.6.5' && 'CamWisp v1.6.5 — Live Score' || format('CamWisp Release {0}', needs.check-gate.outputs.tag_name)) }}
           target_commitish: ${{ github.sha }}

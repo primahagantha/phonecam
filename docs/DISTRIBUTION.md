@@ -15,7 +15,7 @@ Shipping unsigned Windows installers (`.exe`) and virtual camera `.dll` files tr
    - Public repository with OSI-approved license (`MIT OR Apache-2.0`, present in `LICENSE`).
    - Transparent CI build from source (`.github/workflows/release.yml`) with zero closed-source `.dll`/`.exe` blobs committed to Git.
    - Public privacy policy / zero-telemetry statement (`README.md`, `SECURITY.md`, `AGENTS.md §1.9`) and third-party license notices (`THIRD-PARTY-NOTICES.md`).
-2. Submit an Open Source application at [signpath.org](https://signpath.org/) pointing to `https://github.com/primahagantha/phonecam`.
+2. Submit an Open Source application at [signpath.org](https://signpath.org/) pointing to `https://github.com/primahagantha/camwisp`.
 3. Once approved, create a SignPath project (`phonecam`), a release signing policy (`release-signing`), and two artifact configurations:
    - `windows-binaries-zip`: signs `phonecam.exe`, `PhoneCamVirtualCamera.dll`, `PhoneCamDirectShowCam.dll`, and `phonecam-vcam-register.exe`.
    - `windows-installer-exe`: signs the final `PhoneCam-Setup-<version>.exe` NSIS installer.
@@ -100,9 +100,9 @@ Manifest template: [`packaging/scoop/phonecam.json`](../packaging/scoop/phonecam
 ### 3.3 Obtainium (Android — Works Immediately)
 Config template: [`packaging/obtainium.json`](../packaging/obtainium.json).
 
-- Points to `https://github.com/primahagantha/phonecam` with `autoApkFilterByArch: true` so Obtainium automatically selects `PhoneCam-arm64-v8a.apk`, `PhoneCam-armeabi-v7a.apk`, `PhoneCam-x86_64.apk`, or `PhoneCam.apk`.
+- Points to `https://github.com/primahagantha/camwisp` with `autoApkFilterByArch: true` so Obtainium automatically selects `PhoneCam-arm64-v8a.apk`, `PhoneCam-armeabi-v7a.apk`, `PhoneCam-x86_64.apk`, or `PhoneCam.apk`.
 - Users can either:
-  1. Open Obtainium -> **Add App** -> paste `https://github.com/primahagantha/phonecam`, or
+  1. Open Obtainium -> **Add App** -> paste `https://github.com/primahagantha/camwisp`, or
   2. Download/import `packaging/obtainium.json` via **Import/Export**.
 
 ### 3.4 IzzyOnDroid (Android — Fast Turnaround)

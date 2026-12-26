@@ -179,7 +179,7 @@ class GitHubUpdateCheckerTest {
               "tag_name": "v1.5.0",
               "name": "PhoneCam Release v1.5.0",
               "body": "## What's Changed\n- Added update checker\n- Polished UI",
-              "html_url": "https://github.com/primahagantha/phonecam/releases/tag/v1.5.0",
+              "html_url": "https://github.com/primahagantha/camwisp/releases/tag/v1.5.0",
               "published_at": "2026-11-26T12:00:00Z",
               "draft": false,
               "prerelease": false,
@@ -192,7 +192,7 @@ class GitHubUpdateCheckerTest {
         assertEquals("v1.5.0", release!!.tagName)
         assertEquals("PhoneCam Release v1.5.0", release.name)
         assertTrue(release.body.contains("Added update checker"))
-        assertEquals("https://github.com/primahagantha/phonecam/releases/tag/v1.5.0", release.htmlUrl)
+        assertEquals("https://github.com/primahagantha/camwisp/releases/tag/v1.5.0", release.htmlUrl)
         assertEquals("2026-11-26T12:00:00Z", release.publishedAt)
     }
 
@@ -201,7 +201,7 @@ class GitHubUpdateCheckerTest {
         val minimal = """
             {
               "tag_name": "v1.5.0",
-              "html_url": "https://github.com/primahagantha/phonecam/releases/tag/v1.5.0"
+              "html_url": "https://github.com/primahagantha/camwisp/releases/tag/v1.5.0"
             }
         """.trimIndent()
         val parsed = GitHubUpdateChecker.parseReleaseJson(minimal)
@@ -221,7 +221,7 @@ class GitHubUpdateCheckerTest {
         val invalidTag = """
             {
               "tag_name": "not-semver",
-              "html_url": "https://github.com/primahagantha/phonecam/releases/tag/bad"
+              "html_url": "https://github.com/primahagantha/camwisp/releases/tag/bad"
             }
         """.trimIndent()
         assertNull(GitHubUpdateChecker.parseReleaseJson(invalidTag))
@@ -230,17 +230,17 @@ class GitHubUpdateCheckerTest {
 
     @Test
     fun `isSafeReleaseUrl strictly enforces official GitHub repository allowlist`() {
-        assertTrue(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/primahagantha/phonecam/releases/tag/v1.5.2"))
-        assertTrue(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/primahagantha/phonecam/releases/latest"))
+        assertTrue(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/primahagantha/camwisp/releases/tag/v1.5.2"))
+        assertTrue(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/primahagantha/camwisp/releases/latest"))
 
         // Reject non-HTTPS, foreign hosts, other repos, userinfo spoofing, and path traversal
-        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("http://github.com/primahagantha/phonecam/releases/tag/v1.5.2"))
-        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://evil.example/primahagantha/phonecam/releases/tag/v1.5.2"))
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("http://github.com/primahagantha/camwisp/releases/tag/v1.5.2"))
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://evil.example/primahagantha/camwisp/releases/tag/v1.5.2"))
         assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/otheruser/phonecam/releases/tag/v1.5.2"))
-        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/primahagantha/phonecam-evil/releases/tag/v1.5.2"))
-        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/primahagantha/phonecam/../../evil"))
-        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://user@github.com/primahagantha/phonecam/releases/tag/v1.5.2"))
-        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com:8443/primahagantha/phonecam/releases/tag/v1.5.2"))
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/primahagantha/camwisp-evil/releases/tag/v1.5.2"))
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com/primahagantha/camwisp/../../evil"))
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://user@github.com/primahagantha/camwisp/releases/tag/v1.5.2"))
+        assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("https://github.com:8443/primahagantha/camwisp/releases/tag/v1.5.2"))
         assertFalse(GitHubUpdateChecker.isSafeReleaseUrl("javascript:alert(1)"))
     }
 
@@ -269,7 +269,7 @@ class GitHubUpdateCheckerTest {
               "tag_name": "v1.5.0",
               "name": "PhoneCam v1.5.0",
               "body": "- Faster camera switching\n- Update checker",
-              "html_url": "https://github.com/primahagantha/phonecam/releases/tag/v1.5.0",
+              "html_url": "https://github.com/primahagantha/camwisp/releases/tag/v1.5.0",
               "published_at": "2026-11-26T10:00:00Z"
             }
         """.trimIndent()
@@ -295,7 +295,7 @@ class GitHubUpdateCheckerTest {
               "tag_name": "v1.4.0",
               "name": "PhoneCam v1.4.0",
               "body": "Initial release",
-              "html_url": "https://github.com/primahagantha/phonecam/releases/tag/v1.4.0",
+              "html_url": "https://github.com/primahagantha/camwisp/releases/tag/v1.4.0",
               "published_at": "2026-11-20T10:00:00Z"
             }
         """.trimIndent()

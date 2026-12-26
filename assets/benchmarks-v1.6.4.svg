@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 440" width="920" height="440" role="img" aria-labelledby="title desc">
-  <title id="title">PhoneCam v1.6.4 Measured Release Benchmarks (Single-Threaded CPU)</title>
-  <desc id="desc">Actual --release microbenchmark timings measured on PhoneCam v1.6.4 using publish_bench and vision_bench against the 16.67 ms 60 fps frame budget.</desc>
+  <title id="title">v1.6.4 Measured Release Benchmarks (Single-Threaded CPU)</title>
+  <desc id="desc">Actual --release microbenchmark timings measured on v1.6.4 using publish_bench and vision_bench against the 16.67 ms 60 fps frame budget.</desc>
   <defs>
     <style>
       .bg { fill: #0a0d12; }
@@ -24,7 +24,7 @@
   <rect class="bg" width="920" height="440" rx="14" />
   <rect class="panel" x="20" y="20" width="880" height="400" rx="10" />
 
-  <text class="title" x="44" y="56">PhoneCam v1.6.4 — Measured CPU Frame Cost (--release)</text>
+  <text class="title" x="44" y="56">v1.6.4 — Measured CPU Frame Cost (--release)</text>
   <text class="sub" x="44" y="77">Single-threaded Rust microbenchmarks (publish_bench &amp; vision_bench). Lower is faster. Scale: 0–65 ms.</text>
 
   <!-- X-axis gridlines: plot x from 300 to 840 (width = 540 for 65 ms -> 8.3077 px/ms) -->

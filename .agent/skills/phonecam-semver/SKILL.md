@@ -264,6 +264,6 @@ git commit -m "chore(release): close release gate after v1.1.1 publish authoriza
 git push upstream master
 
 # 9. Verify GitHub Actions Release
-gh run view --repo primahagantha/phonecam
-gh release view v1.1.1 --repo primahagantha/phonecam
+gh run view --repo primahagantha/camwisp
+gh release view v1.1.1 --repo primahagantha/camwisp
 ```

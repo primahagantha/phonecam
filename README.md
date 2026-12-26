@@ -1,28 +1,30 @@
 <img src="assets/camwisp.svg" width="72" height="72" alt="CamWisp" />
 
-# CamWisp
+# CamWisp · Android webcam for Windows
 
 **Your phone. Your webcam. Effortlessly.**
 
-Use your Android camera in Windows video calls over USB or Wi-Fi. Adjust framing, focus and colour from the desktop. Video processing stays on your PC and phone.
+**CamWisp** turns your Android phone into a free, open-source webcam for Windows 10 and 11. Connect over USB or Wi-Fi and select **CamWisp Camera** in OBS Studio, Zoom, Microsoft Teams or Google Meet. No watermark or cloud account.
 
-[Get both apps](https://github.com/primahagantha/phonecam/releases/latest) · [Setup and recovery](https://primahagantha.github.io/phonecam/docs.html) · [Build from source](#building-from-source)
+Mount your phone once. Change focus, switch lenses and frame your shot from the PC. Your video stays on your devices until you share it through a calling or streaming app.
 
-**1.6.5 · Live Score** is the current release candidate. See the [changes and known limits](CHANGELOG.md).
+[Get both apps](https://github.com/primahagantha/camwisp/releases/latest) · [Setup and recovery](https://primahagantha.github.io/camwisp/docs.html) · [Build from source](#building-from-source)
 
-Previously **PhoneCam**. Public downloads still use PhoneCam names. Keep your existing pairing and install updates from the same publisher. Never uninstall to work around a signing warning.
+**1.6.5 · Live Score** · Formerly PhoneCam. See the [changes and known limits](CHANGELOG.md).
+
+![CamWisp desktop and Android interface illustration](assets/camwisp-preview.png)
 
 ## First call
 
 1. Install the Windows x64 desktop app and register the virtual camera. Install the companion APK on Android 10 or later. TLS 1.3 is required.
 2. On Wi-Fi, scan the desktop QR and approve the matching code on your PC. For USB, use a data cable, enable USB debugging and authorize only your own computer.
-3. Select **CamWisp Camera** in the receiving app (PhoneCam Camera on older releases). Move your hand and verify that the picture changes there.
+3. Select **CamWisp Camera** in the receiving app. Move your hand and verify that the picture changes there.
 
 Start at 720p30. Higher frame rates depend on the encoder, Windows camera backend and receiving app. For phone audio in a call use a separate route such as VB-Cable. Linux support, hand gestures, face tracking and background replacement are experimental.
 
 ## Local controls
 
-These experiments are in the CamWisp development build. Public PhoneCam releases may have fewer controls.
+These features are experimental. Availability depends on the camera, models and installed version.
 
 | Task | Desktop control | What to expect |
 | --- | --- | --- |
@@ -41,7 +43,7 @@ Face accessories and the pointer need the corresponding local landmark models. V
 - Gestures start off. Use V for zoom and shaka to reset. All Six adds index for 1.5×, pinch for 2.2× and thumbs up for zoom.
 - Use a colour LUT or background effect and check the result in the receiving app before joining a meeting. Background masking can miss details.
 
-[Migration checklist](docs/camwisp-migration.md) · [Vision guide](https://primahagantha.github.io/phonecam/docs.html#vision-controls) · [Try the gesture demo](https://primahagantha.github.io/phonecam/#gesture-demo) · [Gesture evaluation](docs/gesture-evaluation.md) · [Measurement methods](docs/benchmarks.md) · [Architecture](docs/architecture.md) · [Compatibility](docs/platform-support.md)
+[Migration checklist](docs/camwisp-migration.md) · [Vision guide](https://primahagantha.github.io/camwisp/docs.html#vision-controls) · [Try the gesture demo](https://primahagantha.github.io/camwisp/#gesture-demo) · [Gesture evaluation](docs/gesture-evaluation.md) · [Measurement methods](docs/benchmarks.md) · [Architecture](docs/architecture.md) · [Compatibility](docs/platform-support.md)
 
 ## Building from Source
 

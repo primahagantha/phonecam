@@ -1,12 +1,12 @@
 # CamWisp
 
-> CamWisp (formerly PhoneCam) turns an Android phone into a webcam for Windows 10 and 11 over USB or Wi-Fi. The Rust desktop app processes video locally.
+> CamWisp (formerly PhoneCam) turns an Android phone into a webcam for Windows 10 and 11 over USB or Wi-Fi. Select CamWisp Camera in OBS Studio, Zoom, Teams or Google Meet. The Rust desktop app processes video locally without a watermark.
 
 ## Setup and compatibility
 
-- [Setup guide](https://primahagantha.github.io/phonecam/docs.html) covers pairing and Windows virtual camera setup.
-- [Compatibility data](https://primahagantha.github.io/phonecam/compatibility.json) describes the development build. Gesture controls and background replacement are experimental.
-- [Published releases](https://github.com/primahagantha/phonecam/releases/latest) identify available binaries and checksums. Package filenames retain PhoneCam for compatibility.
-- [Source and license](https://github.com/primahagantha/phonecam) includes build instructions and known limitations.
+- [Setup guide](https://primahagantha.github.io/camwisp/docs.html) covers pairing and Windows virtual camera setup.
+- [Compatibility data](https://primahagantha.github.io/camwisp/compatibility.json) describes the development build. Gesture controls and background replacement are experimental.
+- [Published releases](https://github.com/primahagantha/camwisp/releases/latest) identify available binaries and checksums. Use the Windows installer and universal Android APK from the same release.
+- [Source and license](https://github.com/primahagantha/camwisp) includes build instructions and known limitations.
 
 Use the release notes for version-specific claims. Linux support is experimental. There is no iOS or macOS client. Microphone routing on Windows requires a separate virtual audio cable.

@@ -1,11 +1,11 @@
 {
     "version": "1.6.1",
     "description": "Free, open-source native Rust + GPUI Android-to-PC webcam with user-mode Windows 10/11 virtual camera.",
-    "homepage": "https://github.com/primahagantha/phonecam",
+    "homepage": "https://github.com/primahagantha/camwisp",
     "license": "MIT|Apache-2.0",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/primahagantha/phonecam/releases/download/v1.6.1/PhoneCam-v1.6.1-windows-x64.zip",
+            "url": "https://github.com/primahagantha/camwisp/releases/download/v1.6.1/PhoneCam-v1.6.1-windows-x64.zip",
             "hash": "d0427d4423c6470d5ce4e1017292d0277eb8af3ab13a6a78ec5c3fb13762f2b0"
         }
     },
@@ -26,12 +26,12 @@
         "Before uninstalling, unregister cleanly as Administrator: phonecam-vcam-register.exe --unregister"
     ],
     "checkver": {
-        "github": "https://github.com/primahagantha/phonecam"
+        "github": "https://github.com/primahagantha/camwisp"
     },
     "autoupdate": {
         "architecture": {
             "64bit": {
-                "url": "https://github.com/primahagantha/phonecam/releases/download/v$version/PhoneCam-v$version-windows-x64.zip"
+                "url": "https://github.com/primahagantha/camwisp/releases/download/v$version/PhoneCam-v$version-windows-x64.zip"
             }
         },
         "hash": {

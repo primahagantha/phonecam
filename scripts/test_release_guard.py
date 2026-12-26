@@ -16,7 +16,7 @@ class ReleaseTests(unittest.TestCase):
 
         metadata = json.loads(read("website/compatibility.json"))
         self.assertEqual(metadata["product"], "CamWisp")
-        self.assertEqual(metadata["plannedRepository"], "primahagantha/camwisp")
+        self.assertEqual(metadata["repository"], "https://github.com/primahagantha/camwisp")
         self.assertEqual(metadata["windowsExecutable"], "camwisp.exe")
         self.assertEqual(metadata["cameraName"], "CamWisp Camera")
         launcher = read("dist/unpacked/run-portable.bat")
@@ -54,8 +54,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_manifests(self):
         version = guard()
-        names = [f"PhoneCam-Setup-{version}.exe", f"PhoneCam-v{version}-windows-x64.zip",
-                 "PhoneCam.apk", "PhoneCam-arm64-v8a.apk", "PhoneCam-armeabi-v7a.apk", "PhoneCam-x86_64.apk"]
+        names = [f"CamWisp-Setup-{version}.exe", f"CamWisp-v{version}-windows-x64.zip",
+                 "CamWisp.apk", "CamWisp-arm64-v8a.apk", "CamWisp-armeabi-v7a.apk", "CamWisp-x86_64.apk"]
         with tempfile.TemporaryDirectory() as directory:
             shutil.copytree("packaging", Path(directory) / "packaging")
             with chdir(directory), patch.dict(os.environ, GITHUB_REPOSITORY="org/demo"):

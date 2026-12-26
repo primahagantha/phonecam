@@ -192,3 +192,25 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 });
+
+const grade = document.querySelector("#grade");
+if (grade) {
+  const strength = grade.querySelector("#strength");
+  const sample = grade.querySelector("img");
+  function previewColor() {
+    const amount = Number(strength.value) / 100;
+    const looks = {
+      natural: "none",
+      warm: `sepia(${amount * 0.32}) saturate(${1 + amount * 0.25})`,
+      cool: `hue-rotate(${amount * 12}deg) saturate(${1 - amount * 0.25})`,
+      vivid: `saturate(${1 + amount * 0.6}) contrast(${1 + amount * 0.1})`,
+      mono: `grayscale(${amount})`,
+    };
+    const preset = grade.querySelector(":checked").value;
+    sample.style.filter = looks[preset];
+    strength.disabled = preset === "natural";
+    grade.querySelector("output").value = strength.disabled ? "Off" : strength.value + "%";
+  }
+  grade.addEventListener("input", previewColor);
+  previewColor();
+}

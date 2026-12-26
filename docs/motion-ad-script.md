@@ -69,7 +69,7 @@
 - **On-Screen Kinetic Type:**
   - `PHONECAM — FREE. OPEN SOURCE. LOCAL.`
   - `WIN 10 (1809+) · WIN 11 (22H2+) · ANDROID 8.0+ · LINUX (EXP)`
-  - `github.com/primahagantha/phonecam`
+  - `github.com/primahagantha/camwisp`
 - **VO:** *"Built in Rust, GPUI, and C++17. No watermarks, no subscriptions, no telemetry. Download PhoneCam on GitHub."*
 
 ---
@@ -80,7 +80,7 @@ For X / Reddit / Discord / Release Hero GIFs:
 2. `0:05–0:13`: Camera2 lenses + `.cube` LUTs + OLED Blackout.
 3. `0:13–0:21`: TLS 1.3 USB/Wi-Fi + User-Mode Win10/Win11 VCam in OBS/Zoom/Teams.
 4. `0:21–0:26`: Local Labs (`Auto-Framing`, `Virtual Background`, `Eco Preview`, `Pure-Rust / ONNX CPU`).
-5. `0:26–0:30`: End card (`MIT / Apache-2.0` · `github.com/primahagantha/phonecam`).
+5. `0:26–0:30`: End card (`MIT / Apache-2.0` · `github.com/primahagantha/camwisp`).
 
 ---
 

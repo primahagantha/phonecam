@@ -7,7 +7,7 @@ CamWisp keeps media processing local. Use the private reporting channel below fo
 **Please do not report security vulnerabilities through public GitHub issues.**
 
 Instead, report vulnerabilities privately via GitHub Security Advisories:
-- Open a private advisory at: `https://github.com/primahagantha/phonecam/security/advisories/new`
+- Open a private advisory at: `https://github.com/primahagantha/camwisp/security/advisories/new`
 
 When submitting a report, please include:
 - Affected component(s) (e.g., `phonecam-protocol`, `phonecam-core`, `phonecam-framebus`, `phonecam-app`, `native/`, or `apps/android`) and version/commit.
