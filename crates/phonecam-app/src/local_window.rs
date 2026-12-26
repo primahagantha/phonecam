@@ -135,7 +135,9 @@ impl Controller {
                     super::start_android(rt);
                     self.android_started = true;
                 } else {
-                    rt.refresh_usb();
+                    if rt.state.lock().settings.auto_connect_usb {
+                        rt.refresh_usb();
+                    }
                     rt.broadcast_state();
                 }
             }
@@ -226,7 +228,13 @@ impl Controller {
                     s.stop();
                 }
             }
-            SideEffect::ToggleAppearance
+            SideEffect::ToggleAbout
+            | SideEffect::CheckForUpdates
+            | SideEffect::InstallUpdate
+            | SideEffect::SetAutoUpdateCheck(_)
+            | SideEffect::OpenExternalUrl(_)
+            | SideEffect::OpenUpdateUrl(_)
+            | SideEffect::ToggleAppearance
             | SideEffect::ToggleFocusPreview
             | SideEffect::ToggleSidebar
             | SideEffect::SaveAppearance(..) => return false,

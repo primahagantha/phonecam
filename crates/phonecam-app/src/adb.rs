@@ -1487,7 +1487,9 @@ impl Runtime {
                 tracing::info!("adb found at {}", adb.path().display());
                 *self.adb.lock() = Some(adb);
                 *self.adb_error.lock() = None;
-                self.spawn_track_devices();
+                if self.state.lock().settings.auto_connect_usb {
+                    self.spawn_track_devices();
+                }
                 self.poll_usb();
             }
             Err(error) => {

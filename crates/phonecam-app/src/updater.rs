@@ -1,8 +1,5 @@
-//! User-initiated GitHub Releases update checker.
-//!
-//! Zero-telemetry invariant: this module NEVER runs automatically on startup or
-//! on any background timer. It is invoked strictly in response to an explicit
-//! user action (`SideEffect::CheckForUpdates` / `SideEffect::OpenUpdateUrl`).
+//! Manual GitHub checks or one check per launch after explicit opt-in.
+//! Installation always needs a separate user action.
 
 use std::cmp::Ordering;
 
@@ -367,6 +364,22 @@ fn open_validated_url(url: &str) -> Result<(), String> {
 
 #[cfg(windows)]
 fn fetch_latest_release_json(current_version: &str) -> Result<String, String> {
+    let body = fetch_https(
+        current_version,
+        GITHUB_API_HOST,
+        GITHUB_API_PATH,
+        MAX_RESPONSE_BYTES,
+    )?;
+    String::from_utf8(body).map_err(|_| "Invalid GitHub response.".into())
+}
+
+#[cfg(windows)]
+fn fetch_https(
+    current_version: &str,
+    host: &str,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{w, PCWSTR};
@@ -403,8 +416,8 @@ fn fetch_latest_release_json(current_version: &str) -> Result<String, String> {
     }
 
     let user_agent = to_wide_null(&format!("CamWisp-Desktop/{current_version}"));
-    let host = to_wide_null(GITHUB_API_HOST);
-    let path = to_wide_null(GITHUB_API_PATH);
+    let host = to_wide_null(host);
+    let path = to_wide_null(path);
 
     // SAFETY: `user_agent` is null-terminated UTF-16; WinHttpOpen returns either a valid
     // HINTERNET handle or null on error.
@@ -563,7 +576,7 @@ fn fetch_latest_release_json(current_version: &str) -> Result<String, String> {
         }
 
         let to_read = (available as usize).min(64 * 1024);
-        if body.len().saturating_add(to_read) > MAX_RESPONSE_BYTES {
+        if body.len().saturating_add(to_read) > limit {
             return Err("GitHub release response exceeded size limit.".to_string());
         }
 
@@ -586,8 +599,132 @@ fn fetch_latest_release_json(current_version: &str) -> Result<String, String> {
         }
     }
 
-    String::from_utf8(body)
-        .map_err(|err| format!("GitHub release response was not valid UTF-8: {err}"))
+    Ok(body)
+}
+
+#[cfg(windows)]
+const MAX_SETUP: usize = 256 * 1024 * 1024;
+#[cfg(windows)]
+fn setup_metadata(
+    json: &str,
+    current: &str,
+    target: &str,
+) -> Result<(String, usize, String), String> {
+    let release = parse_release_json(json)?;
+    if release.version != target
+        || !is_newer_version(current, target)
+        || release.tag != format!("v{target}")
+        || !target.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return Err("Release changed. Check for updates again.".into());
+    }
+    let data: serde_json::Value = serde_json::from_str(json).map_err(|_| "Invalid metadata")?;
+    let path =
+        format!("/primahagantha/camwisp/releases/download/v{target}/CamWisp-Setup-{target}.exe");
+    let url = format!("https://github.com{path}");
+    let asset = data["assets"]
+        .as_array()
+        .and_then(|a| a.iter().find(|item| item["browser_download_url"] == url))
+        .ok_or("No official Windows installer for this version.")?;
+    let digest = asset["digest"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("GitHub did not supply a SHA-256 digest.")?;
+    let size = asset["size"]
+        .as_u64()
+        .filter(|n| *n > 0 && *n <= MAX_SETUP as u64)
+        .ok_or("Unsupported installer size.")?;
+    Ok((path, size as usize, digest.to_ascii_lowercase()))
+}
+
+#[cfg(windows)]
+fn verify_setup(bytes: &[u8], size: usize, digest: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    if bytes.len() != size
+        || !bytes.starts_with(b"MZ")
+        || Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            != digest
+    {
+        return Err("Installer verification failed. Nothing was launched.".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn install(current: &str, target: &str) -> Result<(), String> {
+    use std::{fs, io::Write, os::windows::fs::OpenOptionsExt};
+    let (path, size, digest) =
+        setup_metadata(&fetch_latest_release_json(current)?, current, target)?;
+    let bytes = fetch_https(current, "github.com", &path, size)?;
+    verify_setup(&bytes, size, &digest)?;
+    let dir = crate::settings::data_dir().join("updates");
+    fs::create_dir_all(&dir).map_err(|_| "Cannot create updates folder.")?;
+    let dest = dir.join(format!("CamWisp-Setup-{target}.exe"));
+    if !dest.exists() {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&dest)
+            .map_err(|_| "Cannot save installer.")?;
+        if file
+            .write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .is_err()
+        {
+            drop(file);
+            let _ = fs::remove_file(&dest);
+            return Err("Could not save installer.".into());
+        }
+    }
+    drop(bytes);
+    // Deny writes and deletion while verifying and passing this exact file to Windows.
+    let mut locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&dest)
+        .map_err(|_| "Cannot lock installer.")?;
+    if locked
+        .metadata()
+        .map_err(|_| "Cannot read installer.")?
+        .len()
+        != size as u64
+    {
+        return Err("Unexpected cached installer size.".into());
+    }
+    let mut data = vec![0; size];
+    std::io::Read::read_exact(&mut locked, &mut data).map_err(|_| "Cannot read installer.")?;
+    verify_setup(&data, size, &digest)?;
+    open_validated_url(dest.to_str().ok_or("Invalid setup path.")?)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn setup_requires_official_newer_release_and_matching_bytes() {
+    use sha2::{Digest, Sha256};
+    let bytes = b"MZfixture";
+    let digest = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let json=serde_json::json!({"tag_name":"v2.0.0","html_url":"https://github.com/primahagantha/camwisp/releases/tag/v2.0.0","assets":[{"browser_download_url":"https://github.com/primahagantha/camwisp/releases/download/v2.0.0/CamWisp-Setup-2.0.0.exe","size":bytes.len(),"digest":format!("sha256:{digest}")}]}).to_string();
+    let (_, size, hash) = setup_metadata(&json, "1.0.0", "2.0.0").unwrap();
+    assert!(verify_setup(bytes, size, &hash).is_ok());
+    assert!(verify_setup(b"MZfixturE", size, &hash).is_err());
+    assert!(setup_metadata(&json, "2.0.0", "2.0.0").is_err());
+    assert!(setup_metadata(
+        &json.replace(
+            "github.com/primahagantha/camwisp/releases/download",
+            "example.org"
+        ),
+        "1.0.0",
+        "2.0.0"
+    )
+    .is_err());
+    assert!(setup_metadata(&json.replace("sha256:", ""), "1.0.0", "2.0.0").is_err());
 }
 
 #[cfg(not(windows))]

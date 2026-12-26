@@ -12,4 +12,4 @@ Use Inter by default. Let the user preview a font and accent before saving. Keep
 
 ## Review
 
-Run the isolated phonecam-ui example ui_only with the default simulated source list and with --compact, --phone, --appearance, --monitor and --fullscreen. Test bars represent a fixture only. Verify real camera behavior separately.
+Run the isolated phonecam-app example ui_only with the default simulated source list and with --compact, --phone, --appearance, --about, --update, --monitor and --fullscreen. Test bars represent a fixture only. Verify real camera behavior separately.

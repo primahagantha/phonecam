@@ -104,6 +104,9 @@ fn main() -> anyhow::Result<()> {
 
         let runtime = Runtime::new(&settings);
         logging::bind_runtime(runtime.clone());
+        if settings.auto_update_check {
+            runtime.check_for_updates();
+        }
         runtime.set_preview_enabled(settings.preview_enabled);
         runtime.set_quality_mode(settings.quality_mode == phonecam_protocol::QualityMode::Auto);
 
@@ -449,7 +452,9 @@ fn start_android(runtime: &std::sync::Arc<Runtime>) {
             "core-error:port_unavailable",
         ),
     }
-    runtime.refresh_usb();
+    if runtime.state.lock().settings.auto_connect_usb {
+        runtime.refresh_usb();
+    }
     runtime.check_vcam();
     runtime.refresh_audio_devices();
     runtime.broadcast_state();
@@ -553,7 +558,12 @@ fn apply_effect(
         }
         SideEffect::ConnectUsb(serial) => {
             let rt = runtime.clone();
-            let _ = adb_tx.send(Box::new(move || rt.connect_usb_device(serial)));
+            let _ = adb_tx.send(Box::new(move || {
+                if rt.adb.lock().is_none() {
+                    rt.refresh_usb();
+                }
+                rt.connect_usb_device(serial)
+            }));
         }
         SideEffect::DisconnectUsb => {
             let rt = runtime.clone();
@@ -851,7 +861,15 @@ fn apply_effect(
         SideEffect::SetVisionComputeMode(mode) => runtime.set_vision_compute_mode(mode),
         SideEffect::SetVisionMaxFps(fps) => runtime.set_vision_max_fps(fps),
         SideEffect::SetPreviewEcoMode(enabled) => runtime.set_preview_eco_mode(enabled),
-        SideEffect::SetAutoConnectUsb(enabled) => runtime.set_auto_connect_usb(enabled),
+        SideEffect::SetAutoConnectUsb(enabled) => {
+            runtime.set_auto_connect_usb(enabled);
+            if enabled {
+                let rt = runtime.clone();
+                let _ = adb_tx.send(Box::new(move || rt.refresh_usb()));
+            } else {
+                runtime.stop_track_devices();
+            }
+        }
         SideEffect::SetMinimizeToTray(enabled) => runtime.set_minimize_to_tray(enabled),
         SideEffect::SetAudioStream(enabled) => {
             if enabled {
@@ -1023,6 +1041,45 @@ fn apply_effect(
                 }
             }
             runtime.bump_state_version();
+        }
+        SideEffect::ToggleAbout => {
+            let _ = view.update(cx, |app, cx| {
+                app.show_updates = !app.show_updates;
+                cx.notify();
+            });
+        }
+        SideEffect::SetAutoUpdateCheck(enabled) => {
+            let mut settings = runtime.state.lock().settings.clone();
+            settings.auto_update_check = enabled;
+            if settings::save(&settings).is_ok() {
+                runtime.state.lock().settings.auto_update_check = enabled;
+            } else {
+                runtime
+                    .state
+                    .lock()
+                    .set_toast("Unable to save update preference.", 3000);
+            }
+            runtime.bump_state_version();
+        }
+        SideEffect::InstallUpdate => {
+            #[cfg(windows)]
+            {
+                let busy = view
+                    .update(cx, |app, _| {
+                        app.inputs.as_ref().is_some_and(|i| i.selected.is_some())
+                            || app.state.is_streaming()
+                    })
+                    .unwrap_or(true);
+                if busy {
+                    runtime
+                        .state
+                        .lock()
+                        .set_toast("Stop video before running setup.", 3000);
+                    runtime.bump_state_version();
+                } else {
+                    runtime.install_update();
+                }
+            }
         }
         SideEffect::CheckForUpdates => runtime.check_for_updates(),
         SideEffect::RunVcamDiagnostics => runtime.run_vcam_diagnostics(),

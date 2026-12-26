@@ -3772,7 +3772,10 @@ impl Runtime {
                 // With track-devices connected this only re-reads the pushed
                 // cache (the push itself calls `poll_usb` immediately); the
                 // subprocess path runs only while no push has ever arrived.
-                if tick_count % 2 == 0 && runtime.adb.lock().is_some() {
+                if tick_count % 2 == 0
+                    && runtime.state.lock().settings.auto_connect_usb
+                    && runtime.adb.lock().is_some()
+                {
                     runtime.poll_usb();
                 }
 
@@ -6158,11 +6161,45 @@ impl Runtime {
 
     /// User-initiated software update check against GitHub Releases.
     ///
-    /// Never runs automatically in the background (preserves zero-telemetry invariant).
+    /// Run Windows Setup only after an explicit request and verification.
+    #[cfg(windows)]
+    pub fn install_update(self: &Arc<Self>) {
+        let (current, target) = {
+            let mut state = self.state.lock();
+            if state.installing_update {
+                return;
+            }
+            let phonecam_ui::UpdateStatus::Available(info) = &state.update_status else {
+                return;
+            };
+            let target = info.version.clone();
+            state.installing_update = true;
+            (state.current_version.clone(), target)
+        };
+        self.bump_state_version();
+        let rt = self.clone();
+        std::thread::spawn(move || {
+            let result = crate::updater::install(&current, &target);
+            let mut state = rt.state.lock();
+            state.installing_update = false;
+            match result {
+                Ok(()) => state.set_toast(
+                    "Setup opened. Quit CamWisp from the tray before installing.",
+                    10000,
+                ),
+                Err(e) => state.update_status = phonecam_ui::UpdateStatus::Failed(e),
+            }
+            drop(state);
+            rt.bump_state_version();
+        });
+    }
+    /// Explicit check or startup after user opt-in.
     pub fn check_for_updates(self: &Arc<Self>) {
         let current_version = {
             let mut state = self.state.lock();
-            if matches!(state.update_status, phonecam_ui::UpdateStatus::Checking) {
+            if state.installing_update
+                || matches!(state.update_status, phonecam_ui::UpdateStatus::Checking)
+            {
                 return;
             }
             state.update_status = phonecam_ui::UpdateStatus::Checking;

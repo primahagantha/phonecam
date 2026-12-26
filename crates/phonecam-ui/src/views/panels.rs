@@ -397,7 +397,7 @@ pub fn status_strip_with_ui(
         .text_size(px(Type::XS))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(Text::HEADING)
-        .child("Updates")
+        .child("About")
         .on_click(move |_ev, window, cx| {
             if let Some(ref cb) = toggle_updates_cb {
                 cb(window, cx);
@@ -2085,11 +2085,11 @@ fn usb_list_with_ui(
     let (chip_label, summary_copy) = match readiness {
         rules::UsbReadiness::ToolsMissing => (
             "Tools missing",
-            "Android platform-tools are missing from this copy. Reinstall CamWisp or download platform-tools.",
+            "For USB, rerun Setup with Android USB tools selected. Wi-Fi works without them.",
         ),
         rules::UsbReadiness::Unknown => (
             "Not checked",
-            "Plug in a USB data cable with USB debugging enabled, then click Check again.",
+            "USB checks are off. Connect a cable and choose Check USB to start ADB.",
         ),
         _ => (
             "Not connected",
@@ -2109,13 +2109,16 @@ fn usb_list_with_ui(
     }
 
     actions = actions.child(
-        Button::new("Check again")
+        Button::new("Check USB")
             .id("usb-check-again-empty")
             .focus_with(focus.as_deref_mut(), "usb-check-again-empty")
             .on_click(|_window, _cx| push_effect(SideEffect::RefreshUsb)),
     );
 
-    if !matches!(readiness, rules::UsbReadiness::ToolsMissing) {
+    if !matches!(
+        readiness,
+        rules::UsbReadiness::ToolsMissing | rules::UsbReadiness::Unknown
+    ) {
         actions = actions.child(
             Button::new("Restart ADB")
                 .id("usb-restart-adb-empty")
@@ -3127,6 +3130,15 @@ pub fn capture_panel_with_ui(
 
     let mut children: Vec<AnyElement> = Vec::new();
 
+    if state.is_streaming() && state.settings.preview_enabled {
+        children.push(
+            Button::new("Full screen   F11")
+                .id("camera-screen")
+                .focus_with(focus.as_deref_mut(), "camera-screen")
+                .on_click(|_, _| push_effect(SideEffect::ToggleFocusPreview))
+                .into_any_element(),
+        );
+    }
     // --- Framing (Mirror, Rotation, Auto-Rotate) ---
     let next_mirror = !state.settings.output_mirror;
     let quick_framing = section(
@@ -3408,7 +3420,7 @@ pub fn capture_panel_with_ui(
     children.push(section(
         "Source & Quality",
         vec![
-            if cameras.is_empty(){div().text_color(Text::MUTED).child("Lens options appear when your phone reports its cameras. You can set quality now.").into_any_element()}else{camera_tiles(
+            if cameras.is_empty(){div().text_color(Text::MUTED).child("Lens options appear when your phone reports its cameras.").into_any_element()}else{camera_tiles(
  cameras,
                 &resolved_id,
                 state.pending_camera_id.as_deref(),
@@ -6166,7 +6178,7 @@ pub fn software_updates_card(
         UpdateStatus::Idle => (
             format!("v{}", state.current_version),
             Tone::Neutral,
-            "Checks GitHub Releases only when you click below.".to_string(),
+            "Manage startup checks in About.".to_string(),
             "Check for Updates",
             false,
         ),
@@ -6242,7 +6254,7 @@ pub fn software_updates_card(
                         .text_size(px(Type::TWO_SM))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(Text::PRIMARY)
-                        .child("Software Updates"),
+                        .child("About CamWisp"),
                 )
                 .child(chip(badge_label, badge_tone)),
         )
@@ -6291,7 +6303,7 @@ pub fn updates_modal_with_scroll(
         UpdateStatus::Idle => (
             crate::theme::EMPTY_VALUE.to_string(),
             Tone::Neutral,
-            prose("Click Check for Updates to query GitHub Releases. CamWisp never checks automatically in the background."),
+            prose("Check GitHub Releases for a newer version."),
         ),
         UpdateStatus::Checking => (
             "Checking...".to_string(),
@@ -6333,7 +6345,10 @@ pub fn updates_modal_with_scroll(
                     .text_color(Text::PRIMARY)
                     .child(match info.published_at.as_deref() {
                         Some(date) if !date.is_empty() => {
-                            format!("Release {} is ready to download (published {}).", info.tag, date)
+                            format!(
+                                "Release {} is ready to download (published {}).",
+                                info.tag, date
+                            )
                         }
                         _ => format!("Release {} is ready to download.", info.tag),
                     })
@@ -6423,7 +6438,7 @@ pub fn updates_modal_with_scroll(
 
     let mut card = div()
         .w_full()
-        .max_w(px(500.0))
+        .max_w(px(580.0))
         .max_h_full()
         .my_auto()
         .overflow_hidden()
@@ -6448,9 +6463,65 @@ pub fn updates_modal_with_scroll(
                         .font(Fonts::display())
                         .text_size(px(Type::STATUS))
                         .text_color(Text::PRIMARY)
-                        .child("Software Updates"),
+                        .child("About CamWisp"),
                 )
                 .child(close_btn),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(18.))
+                .child(super::studio::mark(54.))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child("Use your Android phone or a Windows camera as a webcam.")
+                        .child(div().text_color(Text::MUTED).child(
+                            "Video processing stays on your PC. Released under MIT or Apache 2.0.",
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(12.))
+                .child(
+                    Button::new("primahagantha / camwisp")
+                        .id("about-repo")
+                        .focus_with(focus.as_deref_mut(), "about-repo")
+                        .on_click(|_, _| {
+                            push_effect(SideEffect::OpenExternalUrl(
+                                "https://github.com/primahagantha/camwisp".into(),
+                            ))
+                        }),
+                )
+                .child(
+                    Button::ghost("Report an issue")
+                        .id("about-issues")
+                        .focus_with(focus.as_deref_mut(), "about-issues")
+                        .on_click(|_, _| {
+                            push_effect(SideEffect::OpenExternalUrl(
+                                "https://github.com/primahagantha/camwisp/issues".into(),
+                            ))
+                        }),
+                ),
+        )
+        .child(
+            Toggle::new(
+                "Check for updates on launch",
+                state.settings.auto_update_check,
+            )
+            .id("auto-check")
+            .focus_with(focus.as_deref_mut(), "auto-check")
+            .detail(Some(
+                "Contacts GitHub once per launch. Installation requires approval.",
+            ))
+            .on_change(|val, _, _| push_effect(SideEffect::SetAutoUpdateCheck(val)))
+            .into_element(),
         )
         .child(div().flex_shrink_0().child(version_row))
         .child(div().flex_shrink_0().child(status_banner));
@@ -6565,15 +6636,29 @@ pub fn updates_modal_with_scroll(
                 "Check Again"
             })
             .id("updates-check-again")
-            .disabled(is_checking)
+            .disabled(is_checking || state.installing_update)
             .focus_with(focus.as_deref_mut(), "updates-check-again")
             .on_click(|_window, _cx| push_effect(SideEffect::CheckForUpdates)),
         );
 
     if let UpdateStatus::Available(info) = &state.update_status {
         let download_url = info.url.clone();
+        #[cfg(windows)]
+        {
+            footer = footer.child(
+                Button::primary(if state.installing_update {
+                    "Verifying download…"
+                } else {
+                    "Download and run setup"
+                })
+                .id("updates-install")
+                .disabled(state.installing_update)
+                .focus_with(focus.as_deref_mut(), "updates-install")
+                .on_click(|_, _| push_effect(SideEffect::InstallUpdate)),
+            );
+        }
         footer = footer.child(
-            Button::primary("Download Update on GitHub")
+            Button::ghost("View release")
                 .id("updates-download-github")
                 .focus_with(focus, "updates-download-github")
                 .on_click(move |_window, _cx| {

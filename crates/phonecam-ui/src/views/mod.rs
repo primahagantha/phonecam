@@ -430,11 +430,20 @@ pub fn modal_focus_ids(
         });
     }
     if show_updates {
-        let mut ids = vec!["updates-modal-close"];
-        if !matches!(state.update_status, UpdateStatus::Checking) {
+        let mut ids = vec![
+            "updates-modal-close",
+            "about-repo",
+            "about-issues",
+            "auto-check",
+        ];
+        if !state.installing_update && !matches!(state.update_status, UpdateStatus::Checking) {
             ids.push("updates-check-again");
         }
         if matches!(state.update_status, UpdateStatus::Available(_)) {
+            #[cfg(windows)]
+            if !state.installing_update {
+                ids.push("updates-install");
+            }
             ids.push("updates-download-github");
         }
         return Some(ids);
@@ -529,9 +538,6 @@ impl Render for AppView {
                     this.show_updates = !this.show_updates;
                     if this.show_updates {
                         this.show_preferences = false;
-                        if matches!(this.state.update_status, UpdateStatus::Idle) {
-                            push_effect(SideEffect::CheckForUpdates);
-                        }
                     }
                     cx.notify();
                 });
@@ -812,7 +818,7 @@ impl Render for AppView {
                             .absolute()
                             .top(px(16.))
                             .right(px(16.))
-                            .opacity(0.)
+                            .opacity(0.6)
                             .group_hover("cinema", |s| s.opacity(1.))
                             .child(studio::button(
                                 widgets::Button::new("Exit full screen"),
@@ -1270,13 +1276,30 @@ mod tests {
         // exists when an update is available.
         assert_eq!(
             modal_focus_ids(&state, true, false).as_deref(),
-            Some(["updates-modal-close", "updates-check-again"].as_slice())
+            Some(
+                [
+                    "updates-modal-close",
+                    "about-repo",
+                    "about-issues",
+                    "auto-check",
+                    "updates-check-again"
+                ]
+                .as_slice()
+            )
         );
         let mut checking = AppState::default();
         checking.update_status = UpdateStatus::Checking;
         assert_eq!(
             modal_focus_ids(&checking, true, false).as_deref(),
-            Some(["updates-modal-close"].as_slice())
+            Some(
+                [
+                    "updates-modal-close",
+                    "about-repo",
+                    "about-issues",
+                    "auto-check"
+                ]
+                .as_slice()
+            )
         );
         let mut available = AppState::default();
         available.update_status = UpdateStatus::Available(crate::views::state::ReleaseInfo {
@@ -1291,7 +1314,12 @@ mod tests {
             Some(
                 [
                     "updates-modal-close",
+                    "about-repo",
+                    "about-issues",
+                    "auto-check",
                     "updates-check-again",
+                    #[cfg(windows)]
+                    "updates-install",
                     "updates-download-github",
                 ]
                 .as_slice()

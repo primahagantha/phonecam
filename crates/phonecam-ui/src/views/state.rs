@@ -412,6 +412,7 @@ pub struct Settings {
     /// the user can adjust framing manually afterwards). Persisted as
     /// `preferred_framing_preset` in the settings file.
     pub preferred_framing_preset: phonecam_media::effects::FramingPreset,
+    pub auto_update_check: bool,
     pub auto_connect_usb: bool,
     pub minimize_to_tray: bool,
     pub stream_audio: bool,
@@ -474,7 +475,8 @@ impl Default for Settings {
             show_thirds_grid: false,
             show_zebra_clipping: false,
             preferred_framing_preset: phonecam_media::effects::FramingPreset::DeskSetup,
-            auto_connect_usb: true,
+            auto_connect_usb: false,
+            auto_update_check: false,
             minimize_to_tray: true,
             stream_audio: false,
             audio_output_device: None,
@@ -607,6 +609,7 @@ pub struct AppState {
     /// Serial of the specific ADB device currently holding the `adb reverse` tunnel, if any.
     pub active_forwarding_serial: Option<String>,
     /// Status of user-initiated software update check.
+    pub installing_update: bool,
     pub update_status: UpdateStatus,
     /// Running desktop app SemVer string.
     pub current_version: String,
@@ -670,6 +673,7 @@ impl Default for AppState {
             calibrating_gesture: None,
             calibration_samples: 0,
             active_forwarding_serial: None,
+            installing_update: false,
             update_status: UpdateStatus::Idle,
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             vcam: VcamState::default(),

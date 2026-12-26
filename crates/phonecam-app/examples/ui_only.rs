@@ -64,16 +64,52 @@ fn main() {
                             }
                             view.set_preview_in(data, 640, 360, None);
                         }
+                        if std::env::args().any(|s| s == "--about" || s == "--update") {
+                            view.show_updates = true;
+                            if std::env::args().any(|s| s == "--update") {
+                                view.state.update_status = phonecam_ui::UpdateStatus::Available(
+                                    phonecam_ui::ReleaseInfo {
+                                        version: "2.0.0".into(),
+                                        tag: "v2.0.0".into(),
+                                        url: String::new(),
+                                        changelog: "Simulated update. No download.".into(),
+                                        published_at: None,
+                                    },
+                                );
+                            }
+                        }
                         view.set_focus_handle(cx.focus_handle());
                         // Connected denotes the local service, not a paired phone.
                         view.state.status.connected = true;
-                        view.state.core = Some(phonecam_protocol::CoreState::default());
+                        view.state.core =
+                            Some(if view.inputs.is_none() && view.preview_image.is_some() {
+                                phonecam_protocol::CoreState {
+                                    phase: phonecam_protocol::StreamPhase::Streaming,
+                                    device: Some(phonecam_protocol::DeviceIdentity {
+                                        device_id: "fixture".into(),
+                                        name: "Test pattern".into(),
+                                        model: "Simulated".into(),
+                                        android_version: 33,
+                                    }),
+                                    ..Default::default()
+                                }
+                            } else {
+                                phonecam_protocol::CoreState::default()
+                            });
                         view.set_tab(phonecam_ui::views::Tab::Capture);
                         view
                     })
                 },
             )
             .expect("open CamWisp UI");
+        #[cfg(windows)]
+        window
+            .update(cx, |_, w, _| {
+                if let Some(hwnd) = phonecam_app::tray::hwnd_of(w) {
+                    phonecam_app::tray::set_window_icon(hwnd);
+                }
+            })
+            .expect("set CamWisp icon");
         cx.activate(true);
         if std::env::args().any(|s| s == "--fullscreen") {
             window

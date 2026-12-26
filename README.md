@@ -35,6 +35,12 @@ Use **Ctrl+B** to hide the panel and **F11** for full-screen video. **Esc** retu
 
 This experimental mode is absent from the 1.6.6 installer. It needs a Windows Media Foundation source that can deliver NV12. Saved desktop effects apply. Physical webcam and NVIDIA Broadcast compatibility still need live testing. Avoid routing CamWisp Camera back into the selected source.
 
+### Setup and updates in development builds
+
+Wi-Fi and Windows cameras work without ADB. For a USB phone, select **Android USB tools** during installation or use your installed platform tools. **Check USB** starts a manual check. Automatic USB monitoring is off by default, including after upgrading from 1.6.6. Re-enable it in Setup if desired.
+
+Open **About** to see the installed version, project repository and release notes. A GitHub check runs on request or once per launch if you opt in. On Windows, stop video before choosing **Download and run setup**. CamWisp checks the release asset size and SHA-256 against GitHub metadata before opening the installer. Approve the Windows prompt, then quit CamWisp from the tray before continuing Setup. This check does not authenticate a publisher signature.
+
 ## Local controls
 
 These features are experimental. Availability depends on the camera, models and installed version.
@@ -126,7 +132,7 @@ CamWisp streams uncompressed 48 kHz / 16 kHz PCM audio from your phone. Open the
 
 <details>
 <summary><strong>Does CamWisp collect analytics or send video to any cloud server?</strong></summary>
-Never. All H.264 decoding, 3D LUT color grading, auto-framing, portrait blur, and virtual camera streaming execute 100% locally on your LAN or USB cable. Even the built-in GitHub Release update checker only makes an HTTPS request to <code>api.github.com</code> when you explicitly click <strong>Check for Updates</strong>.
+Never. All H.264 decoding, 3D LUT color grading, auto-framing, portrait blur, and virtual camera streaming execute 100% locally on your LAN or USB cable. The optional update check contacts GitHub without sending media.
 </details>
 
 ---

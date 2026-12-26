@@ -168,6 +168,9 @@ struct SettingsFile {
     #[serde(default)]
     preferred_framing_preset: Option<String>,
     #[serde(default)]
+    auto_update_check: Option<bool>,
+    // Older builds persisted true by default, even without user consent.
+    #[serde(default, rename = "usb_auto_connect_opt_in")]
     auto_connect_usb: Option<bool>,
     #[serde(default)]
     minimize_to_tray: Option<bool>,
@@ -343,6 +346,7 @@ fn coerce(file: SettingsFile) -> Settings {
             .as_deref()
             .and_then(phonecam_media::effects::FramingPreset::from_str_opt)
             .unwrap_or(defaults.preferred_framing_preset),
+        auto_update_check: file.auto_update_check.unwrap_or(false),
         auto_connect_usb: file.auto_connect_usb.unwrap_or(defaults.auto_connect_usb),
         minimize_to_tray: file.minimize_to_tray.unwrap_or(defaults.minimize_to_tray),
         stream_audio: file.stream_audio.unwrap_or(defaults.stream_audio),
@@ -538,6 +542,7 @@ fn save_at(
         show_thirds_grid: Some(settings.show_thirds_grid),
         show_zebra_clipping: Some(settings.show_zebra_clipping),
         preferred_framing_preset: Some(settings.preferred_framing_preset.as_str().to_string()),
+        auto_update_check: Some(settings.auto_update_check),
         auto_connect_usb: Some(settings.auto_connect_usb),
         minimize_to_tray: Some(settings.minimize_to_tray),
         stream_audio: Some(settings.stream_audio),
@@ -1267,6 +1272,18 @@ fn save_devices_at(path: &std::path::Path, devices: &[StoredDevice]) -> std::io:
 mod dpapi_and_isolation_tests {
     use super::*;
 
+    #[test]
+    fn old_implicit_usb_default_does_not_start_adb() {
+        let old: SettingsFile = serde_json::from_str(r#"{"auto_connect_usb":true}"#).unwrap();
+        let current = coerce(old);
+        assert!(!current.auto_connect_usb);
+        assert!(!current.auto_update_check);
+        let explicit: SettingsFile =
+            serde_json::from_str(r#"{"usb_auto_connect_opt_in":true,"auto_update_check":true}"#)
+                .unwrap();
+        let opted_in = coerce(explicit);
+        assert!(opted_in.auto_connect_usb && opted_in.auto_update_check);
+    }
     #[test]
     fn appearance_settings_are_optional_and_validated() {
         let valid = coerce(SettingsFile {

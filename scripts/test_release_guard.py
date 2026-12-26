@@ -63,6 +63,17 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_icon(icon, b"missing resources")
 
+    def test_setup_keeps_usb_optional(self):
+        script = Path("scripts/installer.nsi").read_text(encoding="utf-8")
+        core, usb = script.split('Section /o "Android USB tools (ADB)"')
+        self.assertIn("MUI_PAGE_COMPONENTS", core)
+        for name in ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"):
+            self.assertNotIn(name, core)
+            self.assertIn(name, usb.split("SectionEnd")[0])
+        for name in ("setup-welcome.bmp", "setup-header.bmp"):
+            self.assertIn(name, core)
+            self.assertTrue((Path("assets") / name).read_bytes().startswith(b"BM"))
+
     def test_current(self):
         with patch.dict(os.environ, {}, clear=True):
             tag = guard()

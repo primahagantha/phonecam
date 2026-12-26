@@ -1,4 +1,4 @@
-; PhoneCam NSIS Installer Script
+; CamWisp NSIS Installer Script
 ; Modern UI 2
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
@@ -15,8 +15,19 @@ RequestExecutionLevel admin
 !define MUI_ICON "..\assets\camwisp.ico"
 !define MUI_UNICON "..\assets\camwisp.ico"
 
+!define MUI_WELCOMEFINISHPAGE_BITMAP "..\assets\setup-welcome.bmp"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_RIGHT
+!define MUI_HEADERIMAGE_BITMAP "..\assets\setup-header.bmp"
+!define MUI_WELCOMEPAGE_TITLE "Set up CamWisp"
+!define MUI_WELCOMEPAGE_TEXT "Use your phone or webcam in video calls.$\r$\n$\r$\nSetup installs the desktop app and CamWisp Camera. Choose USB tools only if you plan to connect an Android phone by cable.$\r$\n$\r$\nQuit CamWisp from the system tray before continuing."
+!define MUI_COMPONENTSPAGE_TEXT_TOP "Choose how you want to connect. Wi-Fi and Windows webcam input are included."
+!define MUI_FINISHPAGE_TITLE "CamWisp is installed"
+!define MUI_FINISHPAGE_TEXT "Open CamWisp and choose a camera. Once video starts, select CamWisp Camera in your call.$\r$\n$\r$\nYou can change your input at any time."
+!define MUI_FINISHPAGE_RUN_NOTCHECKED
 ; Pages
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\camwisp.exe"
@@ -50,9 +61,6 @@ Section "CamWisp Core (required)" SecCore
   File "..\dist\unpacked\PhoneCamVirtualCamera.dll"
   File "..\dist\unpacked\PhoneCamDirectShowCam.dll"
   File "..\dist\unpacked\phonecam-vcam-register.exe"
-  File "..\dist\unpacked\adb.exe"
-  File "..\dist\unpacked\AdbWinApi.dll"
-  File "..\dist\unpacked\AdbWinUsbApi.dll"
   File "..\assets\camwisp.ico"
   File "..\dist\unpacked\PhoneCam.apk"
 
@@ -118,6 +126,21 @@ Section "CamWisp Core (required)" SecCore
   CreateShortcut "$DESKTOP\CamWisp.lnk" "$INSTDIR\camwisp.exe" "" "$INSTDIR\camwisp.ico" 0
 
 SectionEnd
+
+Section /o "Android USB tools (ADB)" SecUsb
+  SetOutPath "$INSTDIR"
+  ; Never stop a running ADB server or force a reboot for a locked optional file.
+  SetOverwrite try
+  File "..\dist\unpacked\adb.exe"
+  File "..\dist\unpacked\AdbWinApi.dll"
+  File "..\dist\unpacked\AdbWinUsbApi.dll"
+  SetOverwrite on
+SectionEnd
+
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "CamWisp desktop, local effects and the virtual camera for calls."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecUsb} "Optional Android platform tools for USB. Skip this for Wi-Fi, webcams or NVIDIA Broadcast. Existing tools are left in place if busy."
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
   SetRegView 64

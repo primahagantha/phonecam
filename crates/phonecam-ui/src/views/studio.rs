@@ -246,7 +246,7 @@ pub fn toolbar(view: &AppView, focus: &mut FocusContext<'_>) -> AnyElement {
         .bg(SHELL.panel)
         .border_b_1()
         .border_color(SHELL.border)
-        .child(mark(30.))
+        .child(mark(28.))
         .child(
             div()
                 .font(Fonts::display())
@@ -302,24 +302,38 @@ pub fn toolbar(view: &AppView, focus: &mut FocusContext<'_>) -> AnyElement {
         SideEffect::ToggleAppearance,
         focus,
     ));
+    if view.inputs.is_some() {
+        bar = bar.child(button(
+            Button::ghost("About"),
+            "about",
+            SideEffect::ToggleAbout,
+            focus,
+        ));
+    }
     if active || view.inputs.is_none() {
-        bar = bar
-            .child(button(
-                Button::ghost(if view.sidebar_hidden {
-                    "Show panel"
-                } else {
-                    "Hide panel"
-                }),
-                "toggle-panel",
-                SideEffect::ToggleSidebar,
-                focus,
-            ))
-            .child(button(
-                Button::new("Full screen").disabled(view.preview_image.is_none()),
+        bar = bar.child(button(
+            Button::ghost(if view.sidebar_hidden {
+                "Show panel"
+            } else {
+                "Hide panel"
+            }),
+            "toggle-panel",
+            SideEffect::ToggleSidebar,
+            focus,
+        ));
+        let in_camera_panel = view.inputs.is_none()
+            && view.tab == super::Tab::Capture
+            && !view.sidebar_hidden
+            && view.state.is_streaming()
+            && view.state.settings.preview_enabled;
+        if view.preview_image.is_some() && !in_camera_panel {
+            bar = bar.child(button(
+                Button::new("Full screen"),
                 "fullscreen",
                 SideEffect::ToggleFocusPreview,
                 focus,
             ));
+        }
     }
     bar.into_any_element()
 }

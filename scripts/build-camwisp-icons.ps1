@@ -8,7 +8,11 @@ foreach ($size in 16, 24, 32, 48, 64, 128, 256, 512) {
     $bitmap = [Drawing.Bitmap]::new($size,$size)
     $g = [Drawing.Graphics]::FromImage($bitmap)
     $g.SmoothingMode = 'AntiAlias'
-    $g.ScaleTransform(($size/100),($size/100))
+    # Reserve a transparent gutter on Windows, including the 16px caption icon.
+    $inset = if ($size -eq 512) { 0 } else { [Math]::Max(1, [Math]::Round($size/16)) }
+    $g.TranslateTransform($inset,$inset)
+    $scale = ($size-2*$inset)/100
+    $g.ScaleTransform($scale,$scale)
     foreach ($p in $logo.svg.path) {
         $path = [Drawing.Drawing2D.GraphicsPath]::new()
         $tokens = $p.d.Split(' ')
@@ -70,6 +74,32 @@ foreach ($aliasPath in "assets/icon.ico", "dist/unpacked/icon.ico") {
     Copy-Item -LiteralPath "$root/assets/camwisp.ico" -Destination "$root/$aliasPath" -Force
 }
 
+# NSIS Modern UI artwork at its native dimensions.
+$mark = [Drawing.Image]::FromFile("$root/assets/camwisp.png")
+foreach ($layout in 'welcome','header') {
+    $welcome = $layout -eq 'welcome'
+    $width,$height = if ($welcome) { 164,314 } else { 150,57 }
+    $canvas = [Drawing.Bitmap]::new($width,$height,[Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    $surface = [Drawing.Graphics]::FromImage($canvas)
+    $surface.SmoothingMode = 'AntiAlias'
+    $surface.InterpolationMode = 'HighQualityBicubic'
+    if ($welcome) {
+        $surface.Clear([Drawing.ColorTranslator]::FromHtml('#102434'))
+        foreach ($radius in 58,80,104,132,164,201,241) {
+            $pen = [Drawing.Pen]::new([Drawing.Color]::FromArgb(40,90,224,200),1)
+            $surface.DrawEllipse($pen,(82-$radius),(94-$radius),(2*$radius),(2*$radius))
+            $pen.Dispose()
+        }
+        $surface.DrawImage($mark,42,54,80,80)
+    } else {
+        $surface.Clear([Drawing.Color]::White)
+        $surface.DrawImage($mark,88,8,40,40)
+    }
+    $canvas.Save("$root/assets/setup-$layout.bmp",[Drawing.Imaging.ImageFormat]::Bmp)
+    $surface.Dispose()
+    $canvas.Dispose()
+}
+$mark.Dispose()
 $dir = "$root/apps/android/app/src/main/res/drawable"
 $head = '<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="128" android:viewportHeight="128">'
 foreach ($kind in 'foreground','monochrome') {
