@@ -10,7 +10,7 @@ Mount your phone once. Change focus, switch lenses and frame your shot from the 
 
 [Get both apps](https://github.com/primahagantha/camwisp/releases/latest) · [Setup and recovery](https://primahagantha.github.io/camwisp/docs.html) · [Build from source](#building-from-source)
 
-**1.6.5 · Live Score** · Formerly PhoneCam. See the [changes and known limits](CHANGELOG.md).
+**1.6.6** · Formerly PhoneCam. See the [changes and known limits](CHANGELOG.md).
 
 <p align="center">
   <a href="assets/camwisp-desktop.png"><img src="assets/camwisp-desktop.png" width="66%" alt="CamWisp Windows camera settings and pairing controls"></a>

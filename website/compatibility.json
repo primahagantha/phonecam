@@ -3,8 +3,7 @@
   "product": "CamWisp",
   "previousName": "PhoneCam",
   "channel": "stable",
-  "version": "1.6.5",
-  "codename": "Live Score",
+  "version": "1.6.6",
   "windowsExecutable": "camwisp.exe",
   "cameraName": "CamWisp Camera",
   "experimentalControls": {

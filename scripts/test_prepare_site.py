@@ -50,10 +50,10 @@ class PagesTests(unittest.TestCase):
         self.assertIn("compatibility.json", (SITE / "llms.txt").read_text(encoding="utf-8"))
 
     def setUp(self):
-        self.release = dict(tag_name="v1.6.5", draft=False, prerelease=False, assets=[
+        self.release = dict(tag_name="v1.6.6", draft=False, prerelease=False, assets=[
             dict(name=name, size=12_345_678) for name in (
-                "CamWisp-Setup-1.6.5.exe", "CamWisp-v1.6.5-windows-x64.zip",
-                "CamWisp-v1.6.5-linux-x64.tar.gz", "CamWisp.apk",
+                "CamWisp-Setup-1.6.6.exe", "CamWisp-v1.6.6-windows-x64.zip",
+                "CamWisp-v1.6.6-linux-x64.tar.gz", "CamWisp.apk",
                 "CamWisp-arm64-v8a.apk", "CamWisp-armeabi-v7a.apk",
                 "CamWisp-x86_64.apk", "SHA256SUMS.txt"
             )
@@ -63,9 +63,9 @@ class PagesTests(unittest.TestCase):
         pages = render(SITE, self.release)
         home = pages["index.html"]
         self.assertNotIn("/download/v1.6.4/", home)
-        self.assertIn('"softwareVersion": "1.6.5"', home)
+        self.assertIn('"softwareVersion": "1.6.6"', home)
         self.assertIn("benchmarks-v1.6.4.svg", home)
-        self.assertIn("CamWisp-Setup-1.6.5.exe", pages["docs.html"])
+        self.assertIn("CamWisp-Setup-1.6.6.exe", pages["docs.html"])
         self.assertEqual(home.count("12.3 MB"), 11)
 
     def test_missing_asset(self):

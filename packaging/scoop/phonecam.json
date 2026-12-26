@@ -1,12 +1,12 @@
 {
-    "version": "1.6.5",
+    "version": "1.6.6",
     "description": "Free, open-source native Rust + GPUI Android-to-PC webcam with user-mode Windows 10/11 virtual camera.",
     "homepage": "https://github.com/primahagantha/camwisp",
     "license": "MIT|Apache-2.0",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/primahagantha/camwisp/releases/download/v1.6.5/CamWisp-v1.6.5-windows-x64.zip",
-            "hash": "f7d99468e7de21d0d7560989278dca9ae32cc75d07854219415ea22a5a636e65"
+            "url": "https://github.com/primahagantha/camwisp/releases/download/v1.6.6/CamWisp-v1.6.6-windows-x64.zip",
+            "hash": "79c60f29ac721d48b99ba67216b17ddf5aa107b0de6062e8df8a0dd288a53e0d"
         }
     },
     "bin": [

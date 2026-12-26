@@ -4,7 +4,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: PhoneCam.PhoneCam
-PackageVersion: 1.6.5
+PackageVersion: 1.6.6
 InstallerLocale: en-US
 Platform:
   - Windows.Desktop
@@ -19,12 +19,12 @@ ElevationRequirement: elevationRequired
 AppsAndFeaturesEntries:
   - DisplayName: CamWisp
     Publisher: CamWisp
-    DisplayVersion: 1.6.5
+    DisplayVersion: 1.6.6
     InstallerType: nullsoft
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/primahagantha/camwisp/releases/download/v1.6.5/CamWisp-Setup-1.6.5.exe
-    # SHA256 from SHA256SUMS.txt in the v1.6.5 GitHub Release
-    InstallerSha256: F8F46250F54DFC495FCFC72F8EB708D5CF9B54C8573B36170156049DC34B3463
+    InstallerUrl: https://github.com/primahagantha/camwisp/releases/download/v1.6.6/CamWisp-Setup-1.6.6.exe
+    # SHA256 from SHA256SUMS.txt in the v1.6.6 GitHub Release
+    InstallerSha256: CCA33564B4F2CD5A4016685FF06D4ACDEAC4B1C683A9CDA7DBEA5F73998B12B1
 ManifestType: installer
 ManifestVersion: 1.6.0
